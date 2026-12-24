@@ -266,6 +266,11 @@ extern "C" double car_v233_dscale(ppu_context* ctx)
 }
 
 /* exit of func_00114F60: r3 = visible?, r27 = instance, r26 = view, f31 = (scaled) d^2 */
+extern "C" int car_v233_off(void)   /* nothing of this is switched on (main_scene.h) */
+{
+    using namespace carv; if (!s_init) init();
+    return !s_vis && s_k == 1.0f && s_radius <= 0.0f && s_spmin <= 0.0f && s_spvr <= 0.0f;
+}
 extern "C" void car_v233_vis(ppu_context* ctx)
 {
     using namespace carv;

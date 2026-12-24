@@ -4,6 +4,8 @@
 *.ps1 text eol=crlf
 # Applied to the generated files byte for byte: keep them exactly as written
 installer/patches/** -text
+installer/base-patches/** -text
+installer/hand.patch -text
 installer/generated.lock -text
 *.profdata binary
 *.png binary

@@ -399,6 +399,8 @@ static void hle_guest_write(void* d, const void* srcbuf, int fill, u32 size)
     }
     if (any) spu_lockline_lock();
     if (srcbuf) memmove(d, srcbuf, size); else memset(d, fill, size);
+    { extern uint32_t* volatile g_texsf_pg; void texsf_note(uint32_t, uint32_t);   /* local TEX_SF */
+      if (g_texsf_pg) texsf_note(ea, size); }
     if (any) {
         uint32_t a0 = ea & ~127u, a1 = (ea + size - 1) & ~127u;
         for (uint32_t a = a0; ; a += 128u) { if (spu_coh_is_reserved(a)) spu_coh_notify_write(a); if (a == a1) break; }

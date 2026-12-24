@@ -497,6 +497,8 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
          * to a raw guest address interpreted as a host one, so nothing the
          * title loaded ever landed in guest memory. */
         bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
+        { extern uint32_t* volatile g_texsf_pg; void texsf_note(uint32_t, uint32_t);   /* local TEX_SF */
+          if (g_texsf_pg && bytes_read) texsf_note((uint32_t)(uintptr_t)buf, (uint32_t)bytes_read); }
     }
 
     { static int _n = 0;

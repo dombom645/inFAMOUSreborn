@@ -36,6 +36,5 @@ jobs:
           name: infamous-installer
           path: |
             installer/target/release/infamous-installer.exe
-            installer/target/release/infamous-setup.exe
             installer/target/release/infamous-launch.exe
           if-no-files-found: error

@@ -17,7 +17,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <intrin.h>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 #ifdef PS3RECOMP_NGX
@@ -35,6 +38,7 @@
 #include <dxgi1_6.h>
 #endif
 #include "rsx_dlss.h"
+#include "../../third_party/ffx_fsr1/fsr1_cs.h"   /* AMD FSR 1.0 (MIT), compiled shaders */
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -49,7 +53,8 @@ struct Cfg {
     float mipbias = -1.0f, jsign = 1.0f;
     int mipbias_set = 0;     /* DLSS_MIPBIAS given (else log2(render / output) - 1) */
     int preset = 0;          /* NVSDK_NGX_DLSS_Hint_Render_Preset value, 0 = default */
-    int backend = 0;         /* 0 NVIDIA DLSS (NGX), 1 AMD FSR (FSR API) */
+    int backend = 0;         /* 0 NVIDIA DLSS (NGX), 1 AMD FSR (FSR API), 2 AMD FSR 1.0 (spatial: this frame only, built in) */
+    float fsr1_sharp = 0.2f; /* FSR1_SHARPNESS: RCAS stops, 0 = sharpest, 2 = soft */
     float fsr_sharp = 0.0f;  /* FSR_SHARPNESS: FSR's own sharpening (RCAS), 0 off .. 1 */
     char fsr_ver[16] = {0};  /* FSR_VERSION: pick the FSR provider whose name contains this ("3.1", "4"), else the best */
     int fg = 0;              /* FSR_FG=1: AMD FSR frame generation (with DLSS or FSR upscaling) */
@@ -59,11 +64,13 @@ const float kModeRatio[5] = { 1.0f, 0.6667f, 0.58f, 0.5f, 0.3333f };
 const char* const kModeName[5] = { "DLAA", "Quality", "Balanced", "Performance", "Ultra Performance" };
 const float kFsrRatio[5] = { 1.0f, 1.0f / 1.5f, 1.0f / 1.7f, 0.5f, 1.0f / 3.0f };
 const char* const kFsrName[5] = { "Native AA", "Quality", "Balanced", "Performance", "Ultra Performance" };
+const float kFsr1Ratio[5] = { 1.0f, 1.0f / 1.5f, 1.0f / 1.7f, 0.5f, 1.0f / 1.3f };   /* FSR 1.0 (backend 2) */
+const char* const kFsr1Name[5] = { "off", "Quality", "Balanced", "Performance", "Ultra Quality" };
 Cfg g;
 int g_cfg_loaded = 0;
-inline float ratio_of(int m) { return g.backend ? kFsrRatio[m] : kModeRatio[m]; }
-inline const char* name_of(int m) { return g.backend ? kFsrName[m] : kModeName[m]; }
-#define TAG (g.backend ? "[FSR]" : "[DLSS]")
+inline float ratio_of(int m) { return g.backend == 2 ? kFsr1Ratio[m] : g.backend ? kFsrRatio[m] : kModeRatio[m]; }
+inline const char* name_of(int m) { return g.backend == 2 ? kFsr1Name[m] : g.backend ? kFsrName[m] : kModeName[m]; }
+#define TAG (g.backend == 2 ? "[FSR1]" : g.backend ? "[FSR]" : "[DLSS]")
 
 void cfg_load()
 {
@@ -75,7 +82,8 @@ void cfg_load()
         const char* d0 = getenv("DLSS"); const char* f0 = getenv("FSR");
         if (u && *u && !(d0 && *d0) && !(f0 && *f0)) {
             const char* m = strchr(u, '_');
-            if (!_stricmp(u, "dlaa") || !_strnicmp(u, "dlss", 4)) { _putenv_s("DLSS", "1"); if (m) _putenv_s("DLSS_MODE", m + 1); }
+            if (!_strnicmp(u, "fsr1", 4)) { _putenv_s("FSR1", m ? m + 1 : "quality"); }
+            else if (!_stricmp(u, "dlaa") || !_strnicmp(u, "dlss", 4)) { _putenv_s("DLSS", "1"); if (m) _putenv_s("DLSS_MODE", m + 1); }
             else if (!_strnicmp(u, "fsr", 3)) { _putenv_s("FSR", "1"); if (m && _stricmp(m + 1, "native")) _putenv_s("FSR_MODE", m + 1); }
         }
     }
@@ -114,12 +122,20 @@ void cfg_load()
         if ((e = getenv("FSR_SHARPNESS")) && *e) { g.fsr_sharp = (float)atof(e); if (g.fsr_sharp < 0) g.fsr_sharp = 0; if (g.fsr_sharp > 1) g.fsr_sharp = 1; }
         if ((e = getenv("FSR_VERSION")) && *e) { strncpy(g.fsr_ver, e, sizeof g.fsr_ver - 1); }
     }
+    /* FSR1=ultra|quality|balanced|performance: spatial upscaling of the finished frame. No history, so no jitter, no
+     * motion vectors and none of the per-draw hooks. */
+    if ((e = getenv("FSR1")) && *e && *e != '0' && _stricmp(e, "off") != 0) {
+        g.mode = 1; g.backend = 2; g.jitter = 0; g.mv = 0; g.debug_mv = 0;
+        g.up = !_stricmp(e, "balanced") ? 2 : !_stricmp(e, "performance") ? 3 : !_strnicmp(e, "ultra", 5) ? 4 : 1;
+        if ((e = getenv("FSR1_SHARPNESS")) && *e) { g.fsr1_sharp = (float)atof(e); if (!(g.fsr1_sharp >= 0)) g.fsr1_sharp = 0; if (g.fsr1_sharp > 2) g.fsr1_sharp = 2; }
+        return;
+    }
     if ((e = getenv("FSR_FG")) && *e && *e != '0' && _stricmp(e, "off") != 0) g.fg = 1;
 }
 
 /* ---------------------------------------------------------------- NGX state */
 ID3D12Device* s_dev = nullptr;
-int s_ngx_ok = 0, s_ffx_ok = 0, s_failed = 0;
+int s_ngx_ok = 0, s_ffx_ok = 0, s_fsr1_ok = 0, s_failed = 0;
 #ifdef PS3RECOMP_NGX
 NVSDK_NGX_Parameter* s_params = nullptr;
 NVSDK_NGX_Handle* s_feature = nullptr;
@@ -209,13 +225,14 @@ struct Batch {
     uint32_t last_q = 0xFFFFFFFFu;       /* record index of the batch's last main-scene draw */
     uint32_t composite = 0xFFFFFFFFu;    /* record index of the full-screen draw that puts the finished scene on the
                                           * display buffer (after it: only the HUD) */
+    uint32_t ovl[16]; int novl = 0;      /* full-screen overlays after it (rsx_dlss_exec_overlays) */
+    int comp_done = 0;                   /* the composite was in this or an earlier batch of the frame */
     uint32_t zeta = 0;                   /* main depth surface (guest offset) */
     int cam_valid = 0; float cam[16] = {0};   /* camera-relative world -> D3D clip, row-major */
     int delta_valid = 0; float delta[3] = {0}; /* camera movement since the previous presented frame */
 };
 Batch s_rec, s_exec;
 float s_prev_cam[16]; int s_prev_cam_valid = 0;
-std::map<uint32_t, uint32_t> s_zeta_votes;
 
 /* ---------------------------------------------------------------- camera (record side)
  * inFamous renders camera-relative. Its scene vertex programs compute
@@ -225,10 +242,50 @@ std::map<uint32_t, uint32_t> s_zeta_votes;
  * two frames is how far every STATIC object's c259 (its position relative to the camera) shifted: t_prev - t_cur.
  * Objects are matched across frames by program, material, vertex count and orientation (c256..c258); the shift
  * most of them agree on wins, so moving cars and people do not disturb it. */
-struct CamVote { uint32_t n; float m[16]; float zs, zo; };
-std::map<uint64_t, CamVote> s_cam_votes;
-struct ObjT { float t[3]; uint32_t n; };
-std::map<uint64_t, ObjT> s_obj_cur, s_obj_prev;
+struct CamVote { uint64_t h; uint32_t n; float raw[16]; float m[16]; float zs, zo; };   /* raw = c263..c266 as they were */
+struct ObjT { uint64_t h; float t[3]; uint32_t n; };
+
+/* What one recording thread saw. The FIFO walker and the chunk workers (CHUNK_PAR) translate draws at the same time,
+ * each into its own RecT; rsx_dlss_handoff joins them on the walker's thread while every worker is idle. */
+struct alignas(128) RecT {   /* a cache line pair of its own: several threads write theirs at every draw */
+    uint32_t qualifying = 0, last_q = 0;                  /* last_q = record index + 1 (0 = none in this batch) */
+    std::vector<uint32_t> comp;                           /* record indices of possible composites in this batch */
+    std::vector<uint32_t> ovl;                            /* ... and of full-screen overlays */
+    std::vector<std::pair<uint32_t, uint32_t>> zeta;      /* depth surface, draws */
+    std::vector<CamVote> cams; size_t cam_last = 0;
+    std::vector<ObjT> objs;
+};
+std::mutex s_recs_mx;
+std::vector<RecT*> s_recs;                                /* never freed: one per recording thread */
+thread_local RecT* t_rec = nullptr;
+inline RecT& rec_here()
+{
+    if (!t_rec) { t_rec = new RecT; std::lock_guard<std::mutex> lk(s_recs_mx); s_recs.push_back(t_rec); }
+    return *t_rec;
+}
+
+/* one frame's objects by hash (open addressing; emptied by walking its own list) */
+struct ObjTab {
+    static const uint32_t N = 1u << 16;
+    std::vector<uint32_t> idx = std::vector<uint32_t>(N, 0u);   /* position in list + 1 */
+    std::vector<uint32_t> at; std::vector<ObjT> list;
+    uint32_t slot(uint64_t h) const
+    {
+        uint32_t i = (uint32_t)((h ^ (h >> 29)) & (N - 1));
+        while (idx[i] && list[idx[i] - 1].h != h) i = (i + 1) & (N - 1);
+        return i;
+    }
+    const ObjT* find(uint64_t h) const { const uint32_t i = slot(h); return idx[i] ? &list[idx[i] - 1] : nullptr; }
+    void add(const ObjT& o)
+    {
+        const uint32_t i = slot(o.h);
+        if (idx[i]) { list[idx[i] - 1].n += o.n; return; }
+        if (list.size() >= N / 2) return;
+        list.push_back(o); at.push_back(i); idx[i] = (uint32_t)list.size();
+    }
+    void clear() { for (uint32_t i : at) idx[i] = 0; at.clear(); list.clear(); }
+};
+ObjTab s_obj_a, s_obj_b; ObjTab *s_obj_cur = &s_obj_a, *s_obj_prev = &s_obj_b;
 int s_obj_prev_valid = 0;
 
 uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull)
@@ -237,27 +294,44 @@ uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull)
     for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
     return h;
 }
-inline int uses(const uint32_t* cu, int i) { return (cu[i >> 5] >> (i & 31)) & 1u; }
 
-void cam_note(const rsx_dlss_draw_info* di)
+/* 16 bytes at a time; these run for every scene draw (~10k per frame, 0.4 us each with a byte-wise hash) */
+inline uint64_t mix(uint64_t a, uint64_t b) { uint64_t hi; const uint64_t lo = _umul128(a, b, &hi); return lo ^ hi; }
+inline uint64_t rd64(const void* p) { uint64_t v; memcpy(&v, p, 8); return v; }
+inline uint64_t hash48(const void* p, uint64_t seed)
 {
-    if (!di->cuse || !di->consts) return;
-    const float* c = di->consts;
-    if (uses(di->cuse, 263) && uses(di->cuse, 264) && uses(di->cuse, 265) && uses(di->cuse, 266)) {
-        const uint64_t h = fnv(c + 263 * 4, 64);
-        CamVote& v = s_cam_votes[h];
-        if (!v.n) {   /* columns c263..c266 -> row-major rows; z lane through the draw's viewport epilogue */
-            for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) v.m[r * 4 + k] = c[(263 + k) * 4 + r];
-            v.zs = di->posscale[2]; v.zo = di->posoffset[2];
+    const char* b = (const char*)p;
+    const uint64_t x = mix(rd64(b) ^ 0xA0761D6478BD642Full, rd64(b + 8) ^ 0xE7037ED1A0B428DBull);
+    const uint64_t y = mix(rd64(b + 16) ^ 0x8EBC6AF09C88C6E3ull, rd64(b + 24) ^ 0x589965CC75374CC3ull);
+    const uint64_t z = mix(rd64(b + 32) ^ 0x1D8E4E27C47D124Full, rd64(b + 40) ^ seed);
+    return mix(x ^ y ^ 0x9E3779B97F4A7C15ull, z ^ (y >> 32 | y << 32) ^ 0xD6E8FEB86659FD93ull);
+}
+/* Only objects whose hash has these bits 0 are followed: ~1500 of them show the camera's movement as well as all do. The
+ * same object is followed (or not) in every frame and in all its copies. Changed at the handoff only, all threads idle. */
+uint64_t s_obj_skip = 0;
+
+void cam_note(RecT& R, const uint32_t* cuse, const float* c, uint32_t vs_hash, uint32_t fp_addr, uint32_t vcount, float zs, float zo)
+{
+    if (!cuse || !c) return;
+    static_assert(256 / 32 == 8, "c256.. are the low bits of word 8");
+    const uint32_t u = cuse[8];
+    if ((u >> 7 & 15u) == 15u) {                           /* c263..c266 */
+        const float* const m = c + 263 * 4;
+        size_t k0 = R.cam_last;                            /* nearly always the draw before's camera */
+        if (k0 >= R.cams.size() || memcmp(R.cams[k0].raw, m, 64))
+            for (k0 = 0; k0 < R.cams.size() && memcmp(R.cams[k0].raw, m, 64); k0++) {}
+        if (k0 == R.cams.size()) {   /* columns c263..c266 -> row-major rows; z lane through the draw's viewport epilogue */
+            CamVote v; v.h = fnv(m, 64); v.n = 0; memcpy(v.raw, m, 64);
+            for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) v.m[r * 4 + k] = m[k * 4 + r];
+            v.zs = zs; v.zo = zo;
+            R.cams.push_back(v);
         }
-        v.n++;
+        R.cams[k0].n++; R.cam_last = k0;
     }
-    if (uses(di->cuse, 256) && uses(di->cuse, 257) && uses(di->cuse, 258) && uses(di->cuse, 259) && c[259 * 4 + 3] == 1.0f) {
-        uint64_t h = fnv(c + 256 * 4, 48);                 /* orientation/scale columns */
-        h = fnv(&di->vs_hash, 4, h); h = fnv(&di->fp_addr, 4, h); h = fnv(&di->vcount, 4, h);
-        ObjT& o = s_obj_cur[h];
-        if (!o.n) { o.t[0] = c[259 * 4 + 0]; o.t[1] = c[259 * 4 + 1]; o.t[2] = c[259 * 4 + 2]; }
-        o.n++;
+    if ((u & 15u) == 15u && c[259 * 4 + 3] == 1.0f) {      /* c256..c259 */
+        const uint64_t h = hash48(c + 256 * 4, mix((uint64_t)vs_hash << 32 | fp_addr, vcount ^ 0x2D358DCCAA6C78A5ull));   /* orientation/scale columns */
+        if (h & s_obj_skip) return;
+        R.objs.push_back({ h, { c[259 * 4 + 0], c[259 * 4 + 1], c[259 * 4 + 2] }, 1u });
     }
 }
 
@@ -265,8 +339,18 @@ void cam_note(const rsx_dlss_draw_info* di)
 void cam_finish(Batch& b)
 {
     b.cam_valid = 0; b.delta_valid = 0;
+    std::vector<CamVote> cams; size_t nobj = 0;
+    for (RecT* R : s_recs) {
+        nobj += R->objs.size();
+        for (const CamVote& v : R->cams) {
+            size_t i = 0; while (i < cams.size() && cams[i].h != v.h) i++;
+            if (i == cams.size()) cams.push_back(v); else cams[i].n += v.n;
+        }
+        for (const ObjT& o : R->objs) s_obj_cur->add(o);
+        R->cams.clear(); R->cam_last = 0; R->objs.clear();
+    }
     const CamVote* best = nullptr; uint32_t total = 0;
-    for (const auto& kv : s_cam_votes) { total += kv.second.n; if (!best || kv.second.n > best->n) best = &kv.second; }
+    for (const CamVote& v : cams) { total += v.n; if (!best || v.n > best->n) best = &v; }
     if (best && best->n >= 20 && best->n * 4 >= total) {
         memcpy(b.cam, best->m, sizeof b.cam);
         for (int k = 0; k < 4; k++) b.cam[8 + k] = best->zs * best->m[8 + k] + best->zo * best->m[12 + k];   /* GL z -> D3D z */
@@ -274,21 +358,25 @@ void cam_finish(Batch& b)
     }
     if (s_obj_prev_valid) {
         std::vector<std::array<float, 3>> d;
-        for (const auto& kv : s_obj_cur) {
-            if (kv.second.n != 1) continue;                    /* instanced copies are ambiguous */
-            auto it = s_obj_prev.find(kv.first);
-            if (it == s_obj_prev.end() || it->second.n != 1) continue;
-            d.push_back({ it->second.t[0] - kv.second.t[0], it->second.t[1] - kv.second.t[1], it->second.t[2] - kv.second.t[2] });
+        for (const ObjT& o : s_obj_cur->list) {
+            if (o.n != 1) continue;                            /* instanced copies are ambiguous */
+            const ObjT* q = s_obj_prev->find(o.h);
+            if (!q || q->n != 1) continue;
+            d.push_back({ q->t[0] - o.t[0], q->t[1] - o.t[1], q->t[2] - o.t[2] });
         }
         if (d.size() >= 8) {   /* the shift most matched objects agree on (within 0.5 cm) */
-            size_t bi = 0, bn = 0;
-            for (size_t i = 0; i < d.size(); i += (d.size() > 400 ? d.size() / 400 : 1)) {
+            /* 64 candidates against at most ~1000 objects: the winner must hold a third of them, so a sample finds it */
+            size_t bi = 0, bn = 0, nv = 0;
+            const size_t ci = d.size() / 64 + 1, cv = d.size() / 1000 + 1;
+            for (size_t j = 0; j < d.size(); j += cv) nv++;
+            for (size_t i = 0; i < d.size(); i += ci) {
                 size_t n = 0;
-                for (const auto& e : d)
-                    if (fabsf(e[0] - d[i][0]) < 0.5f && fabsf(e[1] - d[i][1]) < 0.5f && fabsf(e[2] - d[i][2]) < 0.5f) n++;
+                for (size_t j = 0; j < d.size(); j += cv) { const auto& e = d[j];
+                    if (fabsf(e[0] - d[i][0]) < 0.5f && fabsf(e[1] - d[i][1]) < 0.5f && fabsf(e[2] - d[i][2]) < 0.5f) n++; }
                 if (n > bn) { bn = n; bi = i; }
+                if (bn * 2 > nv) break;                        /* more than half: no other can have more */
             }
-            if (bn >= 6 && bn * 3 >= d.size()) {
+            if (bn >= 6 && bn * 3 >= nv) {
                 double s[3] = {0, 0, 0}; size_t n = 0;
                 for (const auto& e : d)
                     if (fabsf(e[0] - d[bi][0]) < 0.5f && fabsf(e[1] - d[bi][1]) < 0.5f && fabsf(e[2] - d[bi][2]) < 0.5f) {
@@ -300,13 +388,15 @@ void cam_finish(Batch& b)
             if (nlog < 12 || (nlog % 600) == 0)
                 fprintf(stderr, "[DLSS] camera: %s, moved %s (%.2f %.2f %.2f cm; %zu of %zu matched objects agree)%c",
                         b.cam_valid ? "found" : "NOT found", b.delta_valid ? "ok" : "UNKNOWN",
-                        b.delta[0], b.delta[1], b.delta[2], bn, d.size(), 10);
+                        b.delta[0], b.delta[1], b.delta[2], bn, nv, 10);
             nlog++;
         }
     }
-    s_obj_prev.swap(s_obj_cur); s_obj_cur.clear();
+    std::swap(s_obj_prev, s_obj_cur); s_obj_cur->clear();
     s_obj_prev_valid = 1;
-    s_cam_votes.clear();
+    /* follow half as many next time, or twice as many (the bits start at 40: the table uses the low ones) */
+    if (nobj > 3000 && s_obj_skip < (7ull << 40)) s_obj_skip = s_obj_skip << 1 | 1ull << 40;
+    else if (nobj < 1000 && s_obj_skip) s_obj_skip = s_obj_skip >> 1 & (7ull << 40);
 }
 
 /* ---------------------------------------------------------------- probe (one gameplay frame's constants) */
@@ -371,11 +461,15 @@ D3D12_RESOURCE_STATES s_zcopy_st;
 uint32_t s_zc_w = 0, s_zc_h = 0;
 int s_zsnap = 0;                          /* scene depth taken since the last DLAA frame */
 int s_csnap = 0;                          /* pre-HUD scene colour taken (into s_in) since the last DLAA frame */
+/* full-screen overlays drawn after the composite: the display buffer before / after each run of them */
+ID3D12Resource *s_ov[RSX_DLSS_OVL_MAX][2] = {}; D3D12_RESOURCE_STATES s_ov_st[RSX_DLSS_OVL_MAX][2]; int s_ov_have[RSX_DLSS_OVL_MAX] = {};
 uint32_t s_res_w = 0, s_res_h = 0;
 ID3D12DescriptorHeap* s_heap = nullptr;   /* 0 depth SRV, 1-3 UAV mv/dz/out, 4-7 SRV scene/hud/prev/prev depth */
 UINT s_heap_inc = 0;
 ID3D12RootSignature* s_rs = nullptr;
-ID3D12PipelineState *s_pso_mv = nullptr, *s_pso_dbg = nullptr, *s_pso_merge = nullptr, *s_pso_blit = nullptr;
+ID3D12PipelineState *s_pso_mv = nullptr, *s_pso_dbg = nullptr, *s_pso_merge = nullptr, *s_pso_blit = nullptr, *s_pso_ovl = nullptr, *s_pso_easu = nullptr, *s_pso_rcas = nullptr;
+ID3D12Resource* s_mid = nullptr;           /* FSR 1.0: EASU's result, RCAS's input (output size) */
+D3D12_RESOURCE_STATES s_mid_st;
 
 void release(ID3D12Resource*& r) { if (r) { r->Release(); r = nullptr; } }
 
@@ -514,6 +608,19 @@ const char* kCSMerge =
     "  if (a > 0.0) o[id.xy] = float4(a >= 1.0 ? c : lerp(o[id.xy].rgb, c, a), 1);\n"
     "}\n";
 
+/* A full-screen overlay (t1 = the display buffer before it, t2 = after it) carried over into DLSS's input (u2):
+ * wherever no HUD had been drawn before the overlay, the input becomes the picture with the overlay. Pixels that had
+ * HUD keep the plain scene; the merge takes those from the finished frame anyway. */
+const char* kCSOverlay =
+    DLSS_HLSL_COMMON
+    "Texture2D<float4> be : register(t1);\n"
+    "Texture2D<float4> af : register(t2);\n"
+    "RWTexture2D<unorm float4> o : register(u2);\n"
+    "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+    "  if (id.x >= (uint)dims.x || id.y >= (uint)dims.y) return;\n"
+    "  if (all(abs(o[id.xy].rgb - be.Load(int3(id.xy, 0)).rgb) < 0.5 / 255.0)) o[id.xy] = af.Load(int3(id.xy, 0));\n"
+    "}\n";
+
 /* Upscaling, on frames DLSS does not run (menus, loading screens, videos): the finished frame (render size) enlarged
  * to the output size, bilinear. */
 const char* kCSBlit =
@@ -549,6 +656,10 @@ int build_pipeline()
     p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[3].DescriptorTable.NumDescriptorRanges = 1;
     p[3].DescriptorTable.pDescriptorRanges = &r2; p[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC rsd = {}; rsd.NumParameters = 4; rsd.pParameters = p;
+    D3D12_STATIC_SAMPLER_DESC ss = {};   /* s0: linear, clamp (FSR 1.0's gathers) */
+    ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    ss.MaxLOD = D3D12_FLOAT32_MAX; ss.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER; ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &ss;
     ID3DBlob *sig = nullptr, *err = nullptr;
     if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
         if (err) { fprintf(stderr, "[DLSS] root signature: %s%c", (const char*)err->GetBufferPointer(), 10); err->Release(); }
@@ -557,10 +668,10 @@ int build_pipeline()
     HRESULT hr = s_dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&s_rs));
     sig->Release();
     if (FAILED(hr)) return 0;
-    const char* srcs[4] = { kCS, kCSDbg, kCSMerge, kCSBlit };
-    const char* names[4] = { "dlss_mv", "dlss_dbg", "dlss_merge", "dlss_blit" };
-    ID3D12PipelineState** outs[4] = { &s_pso_mv, &s_pso_dbg, &s_pso_merge, &s_pso_blit };
-    for (int k = 0; k < 4; k++) {
+    const char* srcs[5] = { kCS, kCSDbg, kCSMerge, kCSBlit, kCSOverlay };
+    const char* names[5] = { "dlss_mv", "dlss_dbg", "dlss_merge", "dlss_blit", "dlss_overlay" };
+    ID3D12PipelineState** outs[5] = { &s_pso_mv, &s_pso_dbg, &s_pso_merge, &s_pso_blit, &s_pso_ovl };
+    for (int k = 0; k < 5; k++) {
         ID3DBlob *cs = nullptr; err = nullptr;
         if (FAILED(D3DCompile(srcs[k], strlen(srcs[k]), names[k], nullptr, nullptr, "main", "cs_5_0",
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err))) {
@@ -573,7 +684,14 @@ int build_pipeline()
         cs->Release();
         if (FAILED(hr)) return 0;
     }
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 8;
+    if (g.backend == 2) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = s_rs;
+        pd.CS.pShaderBytecode = kFsr1Easu; pd.CS.BytecodeLength = sizeof kFsr1Easu;
+        if (FAILED(s_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&s_pso_easu)))) return 0;
+        pd.CS.pShaderBytecode = kFsr1Rcas; pd.CS.BytecodeLength = sizeof kFsr1Rcas;
+        if (FAILED(s_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&s_pso_rcas)))) return 0;
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 15 + 7 * RSX_DLSS_OVL_MAX;   /* 8.. FSR 1.0, 15.. overlays */
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(s_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s_heap)))) return 0;
     s_heap_inc = s_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -596,7 +714,7 @@ int ensure_resources()
     }
     s_pdz = make_tex(DXGI_FORMAT_R32_FLOAT, w, h, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
     s_pdz_st = D3D12_RESOURCE_STATE_COPY_DEST;
-    s_in  = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, w, h, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    s_in  = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, w, h, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
     s_hud = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, w, h, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
     s_out = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, ow, oh, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     s_mv  = make_tex(DXGI_FORMAT_R16G16_FLOAT, w, h, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -615,13 +733,44 @@ int ensure_resources()
         sv.Format = DXGI_FORMAT_R32_FLOAT;
         c.ptr += s_heap_inc;             s_dev->CreateShaderResourceView(s_pdz, &sv, c);
     }
+    /* overlays: per group u0, u1 (null), u2 = s_in, then t1 = before, t2 = after, t3, t4 (null) */
+    for (int j = 0; j < RSX_DLSS_OVL_MAX; j++) {
+        s_ov_have[j] = 0;
+        for (int a = 0; a < 2; a++) {
+            release(s_ov[j][a]);
+            s_ov[j][a] = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, w, h, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            s_ov_st[j][a] = D3D12_RESOURCE_STATE_COPY_DEST;
+            if (!s_ov[j][a]) return 0;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE c = s_heap->GetCPUDescriptorHandleForHeapStart(); c.ptr += (15 + 7 * (SIZE_T)j) * s_heap_inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u = {}; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; u.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        for (int i = 0; i < 3; i++, c.ptr += s_heap_inc) s_dev->CreateUnorderedAccessView(i == 2 ? s_in : nullptr, nullptr, &u, c);
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
+        for (int i = 0; i < 4; i++, c.ptr += s_heap_inc) s_dev->CreateShaderResourceView(i < 2 ? s_ov[j][i] : nullptr, &sv, c);
+    }
     /* fixed UAV descriptors: slots 1..3 = mv, dz, out (slot 0 = the scene depth SRV, rewritten per frame) */
     D3D12_CPU_DESCRIPTOR_HANDLE c = s_heap->GetCPUDescriptorHandleForHeapStart();
     D3D12_UNORDERED_ACCESS_VIEW_DESC u = {}; u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     u.Format = DXGI_FORMAT_R16G16_FLOAT; c.ptr += s_heap_inc; s_dev->CreateUnorderedAccessView(s_mv, nullptr, &u, c);
     u.Format = DXGI_FORMAT_R32_FLOAT;    c.ptr += s_heap_inc; s_dev->CreateUnorderedAccessView(s_dz, nullptr, &u, c);
     u.Format = DXGI_FORMAT_R8G8B8A8_UNORM; c.ptr += s_heap_inc; s_dev->CreateUnorderedAccessView(s_out, nullptr, &u, c);
-    fprintf(stderr, "[DLSS] buffers ready: render %ux%u, output %ux%u%c", w, h, ow, oh, 10);
+    if (g.backend == 2) {   /* 8..10 = u0..u2 with s_mid as the target, 11..14 = t1..t4 with s_mid as t1 */
+        release(s_mid);
+        s_mid = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, ow, oh, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!s_mid) return 0;
+        s_mid_st = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        c = s_heap->GetCPUDescriptorHandleForHeapStart(); c.ptr += 8 * (SIZE_T)s_heap_inc;
+        u.Format = DXGI_FORMAT_R16G16_FLOAT; s_dev->CreateUnorderedAccessView(s_mv, nullptr, &u, c); c.ptr += s_heap_inc;
+        u.Format = DXGI_FORMAT_R32_FLOAT;    s_dev->CreateUnorderedAccessView(s_dz, nullptr, &u, c); c.ptr += s_heap_inc;
+        u.Format = DXGI_FORMAT_R8G8B8A8_UNORM; s_dev->CreateUnorderedAccessView(s_mid, nullptr, &u, c); c.ptr += s_heap_inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
+        for (int i = 0; i < 4; i++, c.ptr += s_heap_inc) s_dev->CreateShaderResourceView(i ? s_hud : s_mid, &sv, c);
+    }
+    fprintf(stderr, "%s buffers ready: render %ux%u, output %ux%u%c", TAG, w, h, ow, oh, 10);
     return 1;
 }
 
@@ -806,13 +955,19 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
     s_out_w = out_w ? out_w : render_w; s_out_h = out_h ? out_h : render_h;
     {   /* NVIDIA's guidance: texture LOD bias log2(render / output) - 1, and 8 x (output / render)^2 jitter phases */
         const float ratio = s_out_w ? (float)s_render_w / (float)s_out_w : 1.0f;
-        if (!g.mipbias_set) g.mipbias = log2f(ratio) - 1.0f;
+        if (!g.mipbias_set) g.mipbias = log2f(ratio) - (g.backend == 2 ? 0.0f : 1.0f);   /* FSR 1.0: no history to average the extra detail */
         const float ph = 8.0f / (ratio * ratio);
         s_jphases = ph > 64.0f ? 64u : ph < 16.0f ? 16u : (uint32_t)ceilf(ph);
     }
     if (g.probe) { s_pskip = g.probe; fprintf(stderr, "[DLSS] probe armed: frame after %d gameplay frames%c", g.probe, 10); }
-    if (!g.mode || !dev || s_ngx_ok || s_ffx_ok || s_failed) return;
+    if (!g.mode || !dev || s_ngx_ok || s_ffx_ok || s_fsr1_ok || s_failed) return;
     s_dev = dev;
+    if (g.backend == 2) {
+        s_fsr1_ok = 1;
+        fprintf(stderr, "[FSR1] ready: FSR 1.0 %s, render %ux%u -> output %ux%u, sharpness %.2f stops, mip bias %+.2f%s%c", kFsr1Name[g.up],
+                s_render_w, s_render_h, s_out_w, s_out_h, g.fsr1_sharp, g.mipbias, upscaling() ? "" : " (nothing to enlarge: idle)", 10);
+        return;
+    }
     if (g.backend) {
 #ifdef PS3RECOMP_FFX
         if (!ffx_load()) { fprintf(stderr, "[FSR] -- off%c", 10); s_failed = 1; return; }
@@ -866,7 +1021,7 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
 #endif
 }
 
-int rsx_dlss_active(void) { return (s_ngx_ok || s_ffx_ok) && !s_failed; }
+int rsx_dlss_active(void) { return (s_ngx_ok || s_ffx_ok || s_fsr1_ok) && !s_failed; }
 int rsx_dlss_upscaling(void) { return rsx_dlss_active() && upscaling(); }
 int rsx_dlss_probe_on(void) { cfg_load(); return g.probe && s_pstate < 2; }
 float rsx_dlss_mip_bias(void) { cfg_load(); return (g.mode && !s_failed) ? g.mipbias : 0.0f; }
@@ -885,55 +1040,113 @@ int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint
 void rsx_dlss_jitter_ndc(float* dx, float* dy)
 {
     if (!rsx_dlss_active() || !g.jitter || !s_render_w || !s_render_h) return;
-    float jx, jy; jitter_px(s_rec_jidx, &jx, &jy);
-    *dx += 2.0f * jx / (float)s_render_w;      /* geometry moves +jx px right ...  */
-    *dy -= 2.0f * jy / (float)s_render_h;      /* ... and +jy px down (NDC y is up) */
+    static thread_local struct { uint32_t k = 0xFFFFFFFFu, w = 0, h = 0; float x = 0, y = 0; } J;   /* the same for a whole frame */
+    if (J.k != s_rec_jidx || J.w != s_render_w || J.h != s_render_h) {
+        float jx, jy; jitter_px(s_rec_jidx, &jx, &jy);
+        J.x = 2.0f * jx / (float)s_render_w; J.y = 2.0f * jy / (float)s_render_h;
+        J.k = s_rec_jidx; J.w = s_render_w; J.h = s_render_h;
+    }
+    *dx += J.x;      /* geometry moves +jx px right ...  */
+    *dy -= J.y;      /* ... and +jy px down (NDC y is up) */
 }
 
 void rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies)
 {
     if (!di) return;
-    if (g.probe && s_pstate < 2) probe_draw(di, qualifies);
-    if (!qualifies) {
-        /* The composite: after the frame's scene, the first opaque full-screen triangle/quad on the display buffer
-         * without depth test. In inFamous it applies the post-processing; everything after it is the HUD. */
-        if (s_rec.qualifying && s_rec.composite == 0xFFFFFFFFu && di->rt_off == 0 && !di->blend && !di->depth_test &&
-            di->vcount >= 3 && di->vcount <= 6 && di->vp_w == di->guest_w && di->vp_h == di->guest_h)
-            s_rec.composite = di->rec_index;
-        return;
-    }
-    s_rec.qualifying++;
-    s_rec.last_q = di->rec_index;
-    s_rec.composite = 0xFFFFFFFFu;   /* the scene went on after a candidate */
-    s_zeta_votes[di->zeta_off]++;
-    if (rsx_dlss_active() && g.mv) cam_note(di);
+    if (g.probe && s_pstate < 2) { static std::mutex mx; std::lock_guard<std::mutex> lk(mx); probe_draw(di, qualifies); }
+    if (qualifies && rsx_dlss_active() && g.mv)
+        cam_note(rec_here(), di->cuse, di->consts, di->vs_hash, di->fp_addr, di->vcount, di->posscale[2], di->posoffset[2]);
+}
+/* The same without the probe, which needs the whole draw. */
+void rsx_dlss_note_scene_draw(const uint32_t* cuse, const float* consts, uint32_t vs_hash, uint32_t fp_addr, uint32_t vcount, float zs, float zo)
+{
+    if (rsx_dlss_active() && g.mv) cam_note(rec_here(), cuse, consts, vs_hash, fp_addr, vcount, zs, zo);
+}
+
+/* Every draw, also one that re-uses the constants of the draw before it (note_draw does not see those). */
+void rsx_dlss_note_index(uint32_t rec_index, int qualifies, uint32_t zeta_off, int composite_like)
+{
+    if (!qualifies && !composite_like) return;
+    RecT& R = rec_here();
+    if (!qualifies) { R.comp.push_back(rec_index); return; }
+    R.qualifying++;
+    if (rec_index + 1u > R.last_q) R.last_q = rec_index + 1u;
+    for (auto& z : R.zeta) if (z.first == zeta_off) { z.second++; return; }
+    R.zeta.push_back({ zeta_off, 1u });
+}
+
+void rsx_dlss_note_overlay(uint32_t rec_index) { rec_here().ovl.push_back(rec_index); }
+
+void rsx_dlss_note_many(uint32_t n, uint32_t last_index, uint32_t zeta_off)
+{
+    RecT& R = rec_here();
+    R.qualifying += n;
+    if (last_index + 1u > R.last_q) R.last_q = last_index + 1u;
+    for (auto& z : R.zeta) if (z.first == zeta_off) { z.second += n; return; }
+    R.zeta.push_back({ zeta_off, n });
 }
 
 /* v243K: 1 when DLSS / FSR or the probe is configured; the backend skips all per-draw hooks otherwise. */
-int rsx_dlss_hooks_on(void) { cfg_load(); return (g.mode || g.probe) ? 1 : 0; }
+int rsx_dlss_hooks_on(void) { cfg_load(); return ((g.mode && g.backend != 2) || g.probe) ? 1 : 0; }
 
 void rsx_dlss_handoff(int present)
 {
     if (!rsx_dlss_hooks_on()) return;   /* v243K: nothing was recorded */
+    /* join what the recording threads saw (all idle now). Record indices grow in stream order whichever thread wrote
+     * them. The composite: after the frame's scene, the first opaque full-screen triangle/quad on the display buffer
+     * without depth test. In inFamous it applies the post-processing; everything after it is the HUD. */
+    uint32_t last = 0, comp = 0xFFFFFFFFu, best = 0, bz = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> zv;
+    for (RecT* R : s_recs) {
+        s_rec.qualifying += R->qualifying; R->qualifying = 0;
+        if (R->last_q > last) last = R->last_q;
+        R->last_q = 0;
+        for (const auto& z : R->zeta) {
+            size_t i = 0; while (i < zv.size() && zv[i].first != z.first) i++;
+            if (i == zv.size()) zv.push_back(z); else zv[i].second += z.second;
+        }
+        if (present) R->zeta.clear();
+    }
+    for (RecT* R : s_recs) {
+        if (s_rec.qualifying) for (uint32_t c : R->comp) if (c >= last && c < comp) comp = c;
+        R->comp.clear();
+    }
+    if (last) s_rec.last_q = last - 1u;
+    s_rec.composite = comp;
+    s_rec.novl = 0;
+    if (comp != 0xFFFFFFFFu || s_rec.comp_done) {
+        for (RecT* R : s_recs) for (uint32_t c : R->ovl)
+            if ((comp == 0xFFFFFFFFu || c > comp) && s_rec.novl < 16) s_rec.ovl[s_rec.novl++] = c;
+        std::sort(s_rec.ovl, s_rec.ovl + s_rec.novl);
+        s_rec.comp_done = 1;
+    }
+    for (RecT* R : s_recs) R->ovl.clear();
     if (present && rsx_dlss_active() && g.mv) cam_finish(s_rec);
     s_exec = s_rec;
-    uint32_t best = 0, bz = 0;
-    for (const auto& v : s_zeta_votes) if (v.second > best) { best = v.second; bz = v.first; }
+    for (const auto& v : zv) if (v.second > best || (v.second == best && v.first < bz)) { best = v.second; bz = v.first; }
     s_exec.zeta = bz;
     if (rsx_dlss_active() && g.jitter) jitter_px(s_rec_jidx, &s_exec.jx, &s_exec.jy);
     else s_exec.jx = s_exec.jy = 0.0f;
     s_rec.last_q = 0xFFFFFFFFu;          /* record indices restart with the next batch */
-    s_rec.composite = 0xFFFFFFFFu;
+    s_rec.composite = 0xFFFFFFFFu; s_rec.novl = 0;
     if (present) {
         s_rec_jidx++;
         s_rec = Batch();
-        s_zeta_votes.clear();
     }
 }
 
 uint32_t rsx_dlss_exec_zeta(void) { return s_exec.zeta; }
+int rsx_dlss_exec_cam(float* m16) { memcpy(m16, s_exec.cam, 64); return s_exec.cam_valid; }
 uint32_t rsx_dlss_exec_last_scene_draw(void) { return rsx_dlss_active() ? s_exec.last_q : 0xFFFFFFFFu; }
 uint32_t rsx_dlss_exec_composite_draw(void) { return rsx_dlss_active() ? s_exec.composite : 0xFFFFFFFFu; }
+int rsx_dlss_exec_overlays(const uint32_t** idx)
+{
+    /* DLSS_OVERLAY=0: off (full-screen overlays count as HUD, as before); =<file>: its first character, read twice a second (test) */
+    static int on = -1; static const char* file = nullptr; static uint64_t t0 = 0;
+    if (on < 0) { const char* e = getenv("DLSS_OVERLAY"); on = !(e && !strcmp(e, "0")); if (e && strlen(e) > 1) file = e; }
+    if (file && GetTickCount64() - t0 > 500) { t0 = GetTickCount64(); if (FILE* f = fopen(file, "rb")) { on = fgetc(f) != '0'; fclose(f); } }
+    *idx = s_exec.ovl; return on && rsx_dlss_active() ? s_exec.novl : 0;
+}
 
 /* The render-size colour snapshots must match the render size DLSS was set up for. */
 static int capture_ok(ID3D12Resource* src, const char* what)
@@ -963,6 +1176,21 @@ void rsx_dlss_capture_color(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, 
     barrier(cl, src, st, orig);
     *state = (uint32_t)st;
     s_csnap = 1;
+    for (int& h : s_ov_have) h = 0;
+}
+
+void rsx_dlss_capture_overlay(ID3D12GraphicsCommandList* cl, ID3D12Resource* src, uint32_t* state, int j, int after)
+{
+    if (!rsx_dlss_active() || !cl || !src || !state || j < 0 || j >= RSX_DLSS_OVL_MAX || !s_csnap || s_ov_have[j] != after) return;
+    if (!capture_ok(src, "display buffer") || !s_ov[j][after]) return;
+    D3D12_RESOURCE_STATES st = (D3D12_RESOURCE_STATES)*state;
+    const D3D12_RESOURCE_STATES orig = st;
+    barrier(cl, src, st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barrier(cl, s_ov[j][after], s_ov_st[j][after], D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyResource(s_ov[j][after], src);
+    barrier(cl, src, st, orig);
+    *state = (uint32_t)st;
+    s_ov_have[j] = after + 1;
 }
 
 static int s_fsnap = 0;   /* upscaling: the finished frame (render size, with the HUD) taken into s_hud for this present */
@@ -1039,6 +1267,31 @@ void upscale_fallback(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     out_to_backbuffer(cl, bb);
 }
 
+/* FSR 1.0: the finished frame enlarged (EASU) and sharpened (RCAS) into the backbuffer. Menus and videos too. */
+int fsr1_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
+{
+    if (!s_fsnap) return 0;
+    if (!build_pipeline() || !ensure_resources()) { fail("FSR 1.0 resources", 0); return 0; }
+    float k[44] = {0};
+    k[32] = (float)s_render_w; k[33] = (float)s_render_h; k[40] = (float)s_out_w; k[41] = (float)s_out_h; k[42] = g.fsr1_sharp;
+    bind_compute(cl, k);
+    D3D12_GPU_DESCRIPTOR_HANDLE g8 = s_heap->GetGPUDescriptorHandleForHeapStart(), g11 = g8, g1 = g8;
+    g8.ptr += 8 * (UINT64)s_heap_inc; g11.ptr += 11 * (UINT64)s_heap_inc; g1.ptr += s_heap_inc;
+    barrier(cl, s_hud, s_hud_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    barrier(cl, s_mid, s_mid_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cl->SetComputeRootDescriptorTable(2, g8);
+    cl->SetPipelineState(s_pso_easu);
+    cl->Dispatch((s_out_w + 7) / 8, (s_out_h + 7) / 8, 1);
+    barrier(cl, s_mid, s_mid_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    barrier(cl, s_out, s_out_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cl->SetComputeRootDescriptorTable(2, g1);
+    cl->SetComputeRootDescriptorTable(3, g11);
+    cl->SetPipelineState(s_pso_rcas);
+    cl->Dispatch((s_out_w + 7) / 8, (s_out_h + 7) / 8, 1);
+    out_to_backbuffer(cl, bb);
+    return 1;
+}
+
 /* One DLSS frame into the backbuffer. Returns 0 when DLSS did not run (nothing written to the backbuffer). */
 int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
 {
@@ -1082,6 +1335,25 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
         }
         barrier(cl, bb, bb_st, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
+    if (merge) {   /* full-screen overlays drawn with the HUD (dark corners): part of the scene, not of the HUD */
+        const float k0[44] = { 0 }; int bound = 0;
+        for (int j = 0; j < RSX_DLSS_OVL_MAX; j++) {
+            if (s_ov_have[j] != 2) continue;
+            if (!bound) {
+                float kk[44]; memcpy(kk, k0, sizeof kk); kk[32] = (float)w; kk[33] = (float)h; kk[40] = (float)ow; kk[41] = (float)oh;
+                bind_compute(cl, kk); cl->SetPipelineState(s_pso_ovl); bound = 1;
+                barrier(cl, s_in, s_in_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            } else uav_barrier(cl, s_in);
+            for (int a = 0; a < 2; a++) barrier(cl, s_ov[j][a], s_ov_st[j][a], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            D3D12_GPU_DESCRIPTOR_HANDLE gu = s_heap->GetGPUDescriptorHandleForHeapStart(), gs = gu;
+            gu.ptr += (15 + 7 * (UINT64)j) * s_heap_inc; gs.ptr += (18 + 7 * (UINT64)j) * s_heap_inc;
+            cl->SetComputeRootDescriptorTable(2, gu); cl->SetComputeRootDescriptorTable(3, gs);
+            cl->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+            { static int n = 0; if (n++ == 0) fprintf(stderr, "%s full-screen overlay (dark corners) smoothed with the scene%c", TAG, 10); }
+        }
+        if (bound) uav_barrier(cl, s_in);
+    }
+    for (int& hv : s_ov_have) hv = 0;
     barrier(cl, s_in, s_in_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     /* 2. depth copy + motion vectors (render size) */
@@ -1366,6 +1638,11 @@ extern "C" void rsx_dlss_frame_end(ID3D12GraphicsCommandList* cl, ID3D12Resource
     (void)zeta; (void)zeta_state;   /* the frame-end depth is the HUD's; the snapshot holds the scene */
     if (w != s_out_w || h != s_out_h) {
         static int n = 0; if (n++ < 3) fprintf(stderr, "[DLSS] backbuffer %ux%u is not the output size %ux%u -- skipped%c", w, h, s_out_w, s_out_h, 10);
+        return;
+    }
+    if (g.backend == 2) {
+        if (upscaling() && !fsr1_frame(cl, bb)) upscale_fallback(cl, bb);
+        s_fsnap = 0;
         return;
     }
     const int ran = dlss_frame(cl, bb);

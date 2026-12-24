@@ -29,6 +29,193 @@
 #include <stdlib.h>
 #include <string.h>
 #include "spu_laneprof.h"   /* v96a [LANEPROF] */
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE */
+#include "ps3emu/ps3_lab.h"      /* LIVE_AB */
+#include "spu_jobrec.h"
+extern volatile long long g_lab_mod[PS3_LAB_ARMS][64][2];
+int spurs_cur_wid(void);
+/* PS3_FTRACE per-job spans (kind 18): within a policy run, the time each WWS job module (overlay id) is resident.
+ * who = SPURS wid, a = overlay id (0 = none / job manager), b = SPU slot. */
+static SPU_THREAD_LOCAL uint64_t t_ftj_t0; static SPU_THREAD_LOCAL int t_ftj_img, t_ftj_wid, t_ftj_slot;
+static void ftj_close(uint64_t now)
+{
+    if (t_ftj_t0 && now > t_ftj_t0) ps3_ft_span(18, (uint32_t)t_ftj_wid, (uint32_t)t_ftj_img, (uint32_t)t_ftj_slot, t_ftj_t0, now);
+}
+/* local: SPURS_JOB_SLOW=<overlay id>:<pct> -- slow ONE WWS job module (jobmods_manifest.json index + 200) by pct,
+ * through the same delay points as SPURS_WKL_SLOW (MFC commands + run end). A critical-path test, default off. */
+static int s_js_ovl = -2; static unsigned s_js_pct;
+static inline int job_slow_on(void)
+{
+    if (__builtin_expect(s_js_ovl == -2, 0)) {
+        const char* e = getenv("SPURS_JOB_SLOW"); int o = -1; unsigned p = 0;
+        if (e && *e) { o = atoi(e); const char* c = strchr(e, ':'); p = c ? (unsigned)atoi(c + 1) : 100; }
+        s_js_pct = p; s_js_ovl = (o > 0 && p) ? o : -1;
+        if (s_js_ovl > 0) fprintf(stderr, "[JOB-SLOW] job overlay %d runs slowed by %u%%\n", s_js_ovl, s_js_pct);
+    }
+    return s_js_ovl > 0;
+}
+static inline void job_slow_set(int img)
+{
+    spu_wslow_point();   /* charge the time so far at the old rate */
+    g_spu_wslow.pct = (img == s_js_ovl) ? s_js_pct : 0; g_spu_wslow.t = __rdtsc();
+}
+void ps3_ft_job_switch(int img)
+{
+    if (job_slow_on()) job_slow_set(img);
+    if (!t_ftj_t0 || img == t_ftj_img) return;
+    const uint64_t now = ps3_ft_now();
+    ftj_close(now);
+    t_ftj_img = img; t_ftj_t0 = now;
+}
+/* PS3_FTRACE_JOBS: exact job spans. Called around the dispatcher's one job call (pm_wwsjob LS 0x3250, returns to
+ * 0x3258); the call site drains the job's trampolines first, so begin..end is the whole job. Out of line on purpose:
+ * no new branches in the callers, so their PGO profiles keep matching. */
+static SPU_THREAD_LOCAL uint64_t t_ftjob_t0; static SPU_THREAD_LOCAL uint32_t t_ftjob_b;
+/* LIVE_AB: the job this lane runs. A job may never come back to its call (w2's leave through the dispatcher's own
+ * stack reset): the next job or the end of the lane's run closes it. */
+typedef struct { uint64_t t0, last; int wid, mod, arm; const spu_context* ctx; } lab_job;
+static SPU_THREAD_LOCAL lab_job t_lab;
+/* pm:<pct>: the dispatcher's time between its jobs, charged at its DMA commands, before each job and at the run's end.
+ * A piece counts as 10 us at most: longer ones are waits. */
+static SPU_THREAD_LOCAL uint64_t t_lab_pm; static SPU_THREAD_LOCAL int t_lab_pm_wid;
+static __attribute__((noinline, cold)) void lab_pm_charge(void)
+{
+    const int pct = g_lab_pm;
+    if (pct > 0) {
+        const uint64_t now = __rdtsc(); uint64_t d = now - t_lab_pm; if (d > 30000u) d = 30000u;
+        const uint64_t end = now + d * (uint64_t)pct / 100u;
+        while (__rdtsc() < end) _mm_pause();
+        ps3_lab_add(t_lab_pm_wid, end - now);
+    }
+    t_lab_pm = __rdtsc();
+}
+__attribute__((noinline)) void ps3_lab_point_slow(void)
+{
+    if (!t_lab.t0) { if (t_lab_pm) lab_pm_charge(); return; }
+    const int pct = g_lab_wid[t_lab.wid] + (g_lab_job && t_lab.ctx->resident_ovl == g_lab_job ? g_lab_job_pct : 0);
+    if (pct > 0) {
+        const uint64_t now = __rdtsc(), end = now + (now - t_lab.last) * (uint64_t)pct / 100u;
+        while (__rdtsc() < end) _mm_pause();
+        ps3_lab_add(t_lab.wid, end - now);
+    }
+    t_lab.last = __rdtsc();
+}
+static __attribute__((noinline, cold)) void lab_job_close(int how)   /* 0 returned, 1 next job, 2 run end */
+{
+    ps3_lab_point_slow();
+    if (t_spu_jobrec) spu_jobrec_end((spu_context*)t_lab.ctx, how);
+    if ((unsigned)t_lab.mod < 64u) { __atomic_fetch_add(&g_lab_mod[t_lab.arm][t_lab.mod][0], (long long)(t_lab.last - t_lab.t0), __ATOMIC_RELAXED);
+                                     __atomic_fetch_add(&g_lab_mod[t_lab.arm][t_lab.mod][1], 1, __ATOMIC_RELAXED); }
+    __atomic_fetch_add(&g_lab_ticks[t_lab.wid], (long long)(t_lab.last - t_lab.t0), __ATOMIC_RELAXED);
+    if (how) __atomic_fetch_add(&g_lab_jobs[t_lab.wid][how], 1, __ATOMIC_RELAXED);
+    t_lab.t0 = 0; if (t_lab_pm) t_lab_pm = __rdtsc();
+}
+static __attribute__((noinline, cold)) void lab_job_open(const spu_context* ctx)
+{
+    if (t_lab.t0) lab_job_close(1);
+    if (t_lab_pm) lab_pm_charge();
+    t_lab.wid = spurs_cur_wid() & 15; t_lab.mod = ctx->resident_ovl - 200; t_lab.arm = g_lab_arm; t_lab.ctx = ctx;
+    if (g_spu_jobrec_on) spu_jobrec_begin((spu_context*)ctx, t_lab.wid);
+    t_lab.t0 = t_lab.last = __rdtsc();
+    __atomic_fetch_add(&g_lab_jobs[t_lab.wid][0], 1, __ATOMIC_RELAXED);
+}
+/* STALL_WATCH=<us>: a lane whose job has run that long is stopped for a moment every 0.5 ms and its host stack and share
+ * of CPU time noted ("[STALL]" lines: addresses are offsets in the exe; tools/bench/stalls.py names them). Also who
+ * holds a lock-line stripe right then. Off by default; costs nothing then. */
+typedef struct { volatile LONG64 t0; volatile LONG img, wid; HANDLE h; DWORD tid; char pad[32]; } stall_lane;
+static stall_lane s_stl[16]; static volatile LONG s_stl_n; static int s_stl_us = -1; static SPU_THREAD_LOCAL stall_lane* t_stl;
+extern unsigned long spu_ll_holders(unsigned long* tid, int max);
+static int stall_walk(HANDLE h, DWORD64* pc, int max)
+{
+    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL; int n = 0;
+    if (SuspendThread(h) == (DWORD)-1) return 0;
+    if (GetThreadContext(h, &c))
+        while (n < max && c.Rip) {
+            pc[n++] = c.Rip; DWORD64 base = 0; PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+            if (!f) { MEMORY_BASIC_INFORMATION mi; if (!VirtualQuery((void*)c.Rsp, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) break;
+                      c.Rip = *(DWORD64*)c.Rsp; c.Rsp += 8; continue; }
+            void* hd; DWORD64 ef; RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &hd, &ef, NULL);
+        }
+    ResumeThread(h); return n;
+}
+static void stall_print(const DWORD64* pc, int n)
+{
+    char b[900]; int p = 0; const DWORD64 exe = (DWORD64)GetModuleHandleA(NULL);
+    for (int i = 0; i < n && p < 850; i++) {
+        HMODULE m = NULL; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)pc[i], &m);
+        if ((DWORD64)m == exe) p += snprintf(b + p, sizeof b - p, " %llX", pc[i] - exe);
+        else { char nm[MAX_PATH] = "?"; if (m) GetModuleFileNameA(m, nm, sizeof nm); const char* q = strrchr(nm, '\\'); p += snprintf(b + p, sizeof b - p, " %s+%llX", q ? q + 1 : nm, pc[i] - (DWORD64)m); }
+    }
+    fprintf(stderr, "%s\n", b);
+}
+static DWORD WINAPI stall_thread(void* u)
+{
+    (void)u; struct { LONG64 t0; ULONG64 cyc, at; int n; } L[16]; memset(L, 0, sizeof L);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); SetThreadDescription(GetCurrentThread(), L"stall watch");
+    HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 2, TIMER_ALL_ACCESS);
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); const ULONG64 c0 = __rdtsc(); Sleep(100); QueryPerformanceCounter(&b);
+    const double tpu = (double)(__rdtsc() - c0) * (double)f.QuadPart / 1e6 / (double)(b.QuadPart - a.QuadPart);
+    unsigned total = 0;
+    for (;;) {
+        LARGE_INTEGER d; d.QuadPart = -5000; if (tm) { SetWaitableTimer(tm, &d, 0, NULL, NULL, 0); WaitForSingleObject(tm, INFINITE); } else Sleep(1);
+        for (int i = 0; i < s_stl_n && i < 16; i++) {
+            stall_lane* s = &s_stl[i]; const LONG64 t0 = s->t0; if (!t0 || !s->h) { continue; }
+            const ULONG64 now = __rdtsc(); ULONG64 cyc = 0; QueryThreadCycleTime(s->h, &cyc);
+            if (L[i].t0 != t0) { L[i].t0 = t0; L[i].n = 0; L[i].cyc = cyc; L[i].at = now; }
+            const double us = (double)(now - (ULONG64)t0) / tpu;
+            if (us < s_stl_us || L[i].n >= 4 || total > 60000) continue;
+            if (s->wid == 2 && s->img == 209) continue;   /* the idle wait of w2 is a job to us */
+            DWORD64 pc[24]; unsigned long hold[8]; const unsigned long nh = spu_ll_holders(hold, 8);
+            const int n = stall_walk(s->h, pc, 24); if (s->t0 != t0) continue;   /* it has ended meanwhile */
+            L[i].n++; total++;
+            fprintf(stderr, "[STALL] t %.3f ms lane %d tid %lu img %ld w%ld for %.0f us, cpu %.0f%%, locks", (double)ps3_ft_now() / 1e6, i, (unsigned long)s->tid, s->img, s->wid, us,
+                    now > L[i].at ? 100.0 * (double)(cyc - L[i].cyc) / (double)(now - L[i].at) : 0.0);
+            for (unsigned long k = 0; k < nh; k++) fprintf(stderr, " %lu", hold[k]);
+            fprintf(stderr, " :"); stall_print(pc, n);
+            for (unsigned long k = 0; k < nh; k++) {   /* the holder, if it is not a lane */
+                int lane = 0; for (int q = 0; q < s_stl_n; q++) lane |= s_stl[q].tid == hold[k];
+                if (lane || hold[k] == GetCurrentThreadId()) continue;
+                HANDLE h = OpenThread(THREAD_ALL_ACCESS, FALSE, hold[k]); if (!h) continue;
+                const int m = stall_walk(h, pc, 24); CloseHandle(h); fprintf(stderr, "[STALL-HOLDER] tid %lu :", hold[k]); stall_print(pc, m);
+            }
+        }
+    }
+}
+static __attribute__((noinline, cold)) void stall_begin(const spu_context* ctx)
+{
+    if (s_stl_us < 0) { const char* e = getenv("STALL_WATCH"); const int v = e ? atoi(e) : 0; s_stl_us = v;
+                        if (v > 0) { HANDLE h = CreateThread(NULL, 0, stall_thread, NULL, 0, NULL); if (h) CloseHandle(h); } }
+    if (s_stl_us <= 0) return;
+    if (!t_stl) { const LONG i = InterlockedIncrement(&s_stl_n) - 1; if (i >= 16) { s_stl_n = 16; return; }
+                  t_stl = &s_stl[i]; t_stl->tid = GetCurrentThreadId(); t_stl->h = OpenThread(THREAD_ALL_ACCESS, FALSE, GetCurrentThreadId()); }
+    t_stl->img = ctx->resident_ovl; t_stl->wid = spurs_cur_wid() & 15; t_stl->t0 = (LONG64)__rdtsc();
+}
+__attribute__((noinline)) void ps3_ft_job_begin(spu_context* ctx)
+{
+    const uint32_t j = g_ps3_ft.jobs;
+    t_ftjob_t0 = 0;
+    if (__builtin_expect(s_stl_us != 0, 0)) stall_begin(ctx);
+    if (__builtin_expect(g_lab_on, 0)) lab_job_open(ctx);
+    if (__builtin_expect(j == 0, 1) || !t_ftj_t0 || g_lab_quiet || ((uint32_t)t_ftj_wid + 1u != j && j != 100u)) return;   /* PS3_FTRACE_JOBS=99: all */
+    const uint8_t* p = ctx->ls + 0x13A8;   /* list entry of this job, saved by the dispatcher at 0x13A0 */
+    t_ftjob_b = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    t_ftjob_t0 = ps3_ft_now();
+}
+__attribute__((noinline)) void ps3_ft_job_end(spu_context* ctx)
+{
+    if (__builtin_expect(t_stl != 0, 0)) t_stl->t0 = 0;
+    if (__builtin_expect(t_lab.t0 != 0, 0)) lab_job_close(0);
+    if (__builtin_expect(t_ftjob_t0 == 0, 1)) return;
+    if (g_ps3_ft.jobs == 100u) ps3_ft_span_min(PS3_FT_JOB, (uint32_t)t_ftj_slot, (uint32_t)ctx->resident_ovl, (uint32_t)t_ftj_wid, t_ftjob_t0, ps3_ft_now());
+    else ps3_ft_span(PS3_FT_JOB, (uint32_t)t_ftj_slot, (uint32_t)ctx->resident_ovl, t_ftjob_b, t_ftjob_t0, ps3_ft_now());
+    t_ftjob_t0 = 0;
+}
+static __attribute__((noinline)) void ftj_busy(uint32_t slot, uint32_t wid, uint32_t work, uint64_t t0, uint64_t t1)
+{
+    if (g_lab_quiet) return;
+    if (g_ps3_ft.jobs && (!work || t1 - t0 < (wid + 1u == g_ps3_ft.jobs || g_ps3_ft.jobs == 100u ? 20000u : 200000u))) return;
+    ps3_ft_span(PS3_FT_SPU_BUSY, slot, wid, work, t0, t1);
+}
 unsigned long long w6tl_qpc(void);   /* v246 W6TL */
 #include <time.h>
 
@@ -93,6 +280,11 @@ static void lcpu_end(uint32_t wid, int busy, unsigned long long c0, unsigned lon
 static void lcpu_report(void);
 /* v147 PS3_PROF_WID (ppu_loader.cpp): the profiler sets this hook; every PM run tells it which wid this thread runs. */
 void (*volatile g_prof_spu_wid_hook)(int wid) = 0;
+/* local: DRAW_REPEAT origin survey -- which workload/job image this lane thread is running (for the GCM put hook) */
+static __declspec(thread) int t_spurs_cur_wid = -1; static __declspec(thread) const int* t_spurs_cur_ovl = 0;
+int spurs_cur_wid(void) { return t_spurs_cur_wid; }   /* local W0WP */
+void w0wp_module_exit(void);
+int spurs_cur_put_tag(void) { return t_spurs_cur_wid < 0 ? -1 : ((t_spurs_cur_wid & 0xFF) << 16) | ((t_spurs_cur_ovl ? *t_spurs_cur_ovl : 0) & 0xFFFF); }
 static void lp_report(unsigned long long tsc)
 {
     if (__atomic_exchange_n(&s_lp_rep_busy, 1, __ATOMIC_ACQUIRE)) return;
@@ -152,6 +344,168 @@ static int spu_lp_detail_this_run(void)
     if ((++t_lp_ctr % (unsigned)kk) == 0) return kk;
     return 0;
 }
+/* local PMPROF=1 (spu_laneprof.h): fold each lane's sums about every 15 ms of ticks; report one line per window
+ * (PMPROF_MS, default 1000) with that window's frames, so fast and slow stretches of the route can be told apart. */
+static volatile long s_pmp_lock;
+static spu_pmprof_acc s_pmp_g;
+static unsigned long long s_pmp_win_ns, s_pmp_win_tsc; static unsigned s_pmp_win_flips;
+static void pmp_report_locked(unsigned long long tsc)
+{
+    extern unsigned cellGcm_flip_request_count(void);
+    static unsigned long long s_ms; static double s_lpk;
+    if (!s_ms) { const char* e = getenv("PMPROF_MS"); s_ms = (e && atoi(e) > 0) ? (unsigned long long)atoi(e) : 1000ull;
+                 const char* k = getenv("LANEPROF_SAMPLE"); int v = k ? atoi(k) : 8; if (v < 1) v = 1; s_lpk = v; }
+    const unsigned long long ns = lp_now_ns(); const unsigned flips = cellGcm_flip_request_count();
+    if (!s_pmp_win_ns) { s_pmp_win_ns = ns; s_pmp_win_tsc = tsc; s_pmp_win_flips = flips; memset(&s_pmp_g, 0, sizeof s_pmp_g); return; }
+    if (ns - s_pmp_win_ns < s_ms * 1000000ull) return;
+    const double win_s = (double)(ns - s_pmp_win_ns) * 1e-9, tpms = (double)(tsc - s_pmp_win_tsc) / win_s / 1000.0;
+    const unsigned fr = flips - s_pmp_win_flips;
+    const spu_pmprof_acc* a = &s_pmp_g;
+    if (fr && a->runs) {
+        const double F = (double)fr, ms = 1.0 / tpms / F;   /* ticks -> ms per frame */
+        const double nj = (double)a->jobs;
+        char b[6144]; int p = 0;
+        p += snprintf(b + p, sizeof b - p, "[PMPROF] %.1f s %u frames %.1f fps | per frame: %.0f runs, lane %.2f ms = dispatcher %.2f + job code %.2f + services %.2f; "
+                      "%.0f empty runs %.2f ms; %.0f jobs (dispatcher %.1f us between jobs, job %.1f us start to end), %.0f entries into job code, same module as previous job %.0f%%, "
+                      "jobs open at run end %.0f, runs starting in job code %.0f",
+                      win_s, fr, F / win_s, (double)a->runs / F, (double)a->run_t * ms, (double)a->side_t[0] * ms, (double)a->side_t[1] * ms, (double)a->side_t[2] * ms,
+                      (double)a->empty_n / F, (double)a->empty_t * ms, nj / F,
+                      nj ? 1000.0 * (double)a->side_t[0] / tpms / nj : 0.0, nj ? 1000.0 * (double)a->job_t / tpms / nj : 0.0,
+                      (double)a->flips / F, nj ? 100.0 * (double)a->same_mod / nj : 0.0, (double)a->job_open_end / F, (double)a->start_job / F);
+        p += snprintf(b + p, sizeof b - p, " | overlay check %.0f calls %.3f ms, module id %.0f calls %.3f ms",
+                      (double)a->ngt / F, (double)a->ngt_t * ms, (double)a->rfo / F, (double)a->rfo_t * ms);
+        static const char* snm[3] = { "dispatcher", "job code", "services" };
+        for (int j = 0; j < 3; j++) {
+            double pn = 0, pb = 0;
+            for (int k = 0; k < PMP_B; k++) { pn += (double)a->put_n[j][k]; pb += (double)a->put_b[j][k]; }
+            p += snprintf(b + p, sizeof b - p, " | %s: GET by LS 16K block (n x KB, %% unchanged):", snm[j]);
+            for (int k = 0; k < PMP_B; k++) if (a->get_n[j][k] / F >= 1)
+                p += snprintf(b + p, sizeof b - p, " %X:%.0fx%.0f,%.0f%%", k, (double)a->get_n[j][k] / F, (double)a->get_b[j][k] / F / 1024,
+                              a->get_smp[j][k] ? 100.0 * (double)a->get_same[j][k] / (double)a->get_smp[j][k] : 0.0);
+            p += snprintf(b + p, sizeof b - p, "; PUT %.0f x %.1f KB, ib %.0f, ch", pn / F, pb / F / 1024, (double)a->ib[j] / F);
+            for (int c = 0; c < 32; c++) {
+                if (a->rd[j][c] / F >= 1) p += snprintf(b + p, sizeof b - p, " rd%d:%.0f", c, (double)a->rd[j][c] / F);
+                if (a->wr[j][c] / F >= 1) p += snprintf(b + p, sizeof b - p, " wr%d:%.0f", c, (double)a->wr[j][c] / F);
+            }
+            static const char* nm[LP_NCAT] = { "dma", "atom", "rdch", "wrch", "interp", "backoff", "halt" };
+            int any = 0; for (int c = 0; c < LP_NCAT; c++) any |= a->lp_n[j][c] != 0;
+            if (any) { p += snprintf(b + p, sizeof b - p, ", helpers (x%.0f)", s_lpk);
+                for (int c = 0; c < LP_NCAT; c++) if (a->lp_n[j][c])
+                    p += snprintf(b + p, sizeof b - p, " %s %.3f ms/%.0f", nm[c], (double)a->lp_t[j][c] * ms * s_lpk, (double)a->lp_n[j][c] * s_lpk / F); }
+        }
+        p += snprintf(b + p, sizeof b - p, " | by workload (runs, dispatcher ms, job ms, services ms, jobs):");
+        for (int w = 0; w < 16; w++) if (a->wrun[w])
+            p += snprintf(b + p, sizeof b - p, " w%d %.0f %.2f %.2f %.2f %.0f", w, (double)a->wrun[w] / F, (double)a->wside[w][0] * ms,
+                          (double)a->wside[w][1] * ms, (double)a->wside[w][2] * ms, (double)a->wjobs[w] / F);
+        fprintf(stderr, "%s\n", b);
+        /* address profile: the 24 hottest 32-byte buckets below 0x4000 (time from a dispatch point there to the next) */
+        int top[24]; int nt = 0;
+        for (int k = 0; k < PMP_PCB; k++) {
+            if (!a->pc_t[k]) continue;
+            int i;
+            if (nt == 24) { if (a->pc_t[k] <= a->pc_t[top[23]]) continue; i = 23; } else i = nt++;
+            top[i] = k;
+            while (i > 0 && a->pc_t[top[i]] > a->pc_t[top[i - 1]]) { const int t = top[i]; top[i] = top[i - 1]; top[i - 1] = t; i--; }
+        }
+        p = 0;
+        p += snprintf(b + p, sizeof b - p, "[PMPROF-PC] %u frames | job code %.2f ms | dispatcher-image addresses (ms/frame, services part):", fr, (double)a->pc_t[PMP_PCB] * ms);
+        for (int i = 0; i < nt; i++)
+            p += snprintf(b + p, sizeof b - p, " %04X %.2f(%.2f)", top[i] << 5, (double)a->pc_t[top[i]] * ms, (double)a->pc_svc[top[i]] * ms);
+        fprintf(stderr, "%s\n", b);
+    }
+    memset(&s_pmp_g, 0, sizeof s_pmp_g);
+    s_pmp_win_ns = ns; s_pmp_win_tsc = tsc; s_pmp_win_flips = flips;
+}
+/* local PMPROF=2: statistical profile of image-1 policy runs by guest pc. Lifted code stores ctx->pc at every block
+ * transfer and call return, so a sampler thread that reads each active lane's ctx->pc about every 100 us and books the
+ * time since its last sweep to that address sees where lane time goes, with no hook on any hot path (call returns
+ * take an inline fast path and block hops are tail calls, which PMPROF=1's hooks cannot see). */
+enum { PMS_MAXL = 64 };
+static spu_context* volatile s_pms_ctx[PMS_MAXL];
+static volatile int s_pms_on[PMS_MAXL]; static volatile int s_pms_wid[PMS_MAXL];
+static volatile long s_pms_nl;
+static SPU_THREAD_LOCAL int t_pms_slot = -1;
+static void pms_start(void);
+static int pms_enter(spu_context* ctx)
+{
+    int s = t_pms_slot;
+    if (s < 0) { s = (int)__atomic_fetch_add(&s_pms_nl, 1, __ATOMIC_ACQ_REL); if (s >= PMS_MAXL) { t_pms_slot = PMS_MAXL; return -1; } t_pms_slot = s; }
+    if (s >= PMS_MAXL) return -1;
+    s_pms_ctx[s] = ctx; s_pms_wid[s] = spurs_cur_wid() & 15;
+    __atomic_store_n(&s_pms_on[s], 1, __ATOMIC_RELEASE);
+    return s;
+}
+static void pms_leave(int s) { __atomic_store_n(&s_pms_on[s], 0, __ATOMIC_RELEASE); }
+/* local PMSLOW_NS=n: spin n ns at every function entry of the lifted WWS job policy module (pm_wwsjob
+ * spu_recomp_rc.c SPU_PMSLOW_FN, a temporary edit of the generated file) -- slows the dispatcher image and nothing
+ * else, for a clean critical-path test. Reports entries and injected lane time per frame every 5 s. */
+volatile unsigned long long g_pmslow_fn_ticks;
+SPU_THREAD_LOCAL unsigned long long t_pmslow_fn_n;
+static volatile long long s_pmslow_fn_n;
+static int s_pmslow_ns;
+static void pmslow_fn_init(void)
+{
+    const char* e = getenv("PMSLOW_NS"); const int ns = e ? atoi(e) : 0;
+    if (ns <= 0) return;
+    s_pmslow_ns = ns;
+    const unsigned long long n0 = lp_now_ns(), t0 = __rdtsc(); unsigned long long n1;
+    while ((n1 = lp_now_ns()) - n0 < 5000000ull) _mm_pause();
+    const double tpns = (double)(__rdtsc() - t0) / (double)(n1 - n0);
+    g_pmslow_fn_ticks = (unsigned long long)(ns * tpns + 0.5);
+    fprintf(stderr, "[PMSLOW-FN] %d ns (%llu ticks, %.3f ticks/ns) spin at every WWS policy module function entry\n", ns, g_pmslow_fn_ticks, tpns);
+}
+static void pmslow_fn_fold(void)
+{
+    if (!t_pmslow_fn_n) return;
+    __atomic_add_fetch(&s_pmslow_fn_n, (long long)t_pmslow_fn_n, __ATOMIC_RELAXED); t_pmslow_fn_n = 0;
+    extern unsigned long long ps3_ms_now(void); extern unsigned cellGcm_flip_request_count(void);
+    static volatile long long s_t, s_n; static volatile unsigned s_f; static volatile long s_lk;
+    const long long now = (long long)ps3_ms_now();
+    if (now - s_t < 5000 || __atomic_exchange_n(&s_lk, 1, __ATOMIC_ACQUIRE)) return;
+    if (now - s_t >= 5000) {
+        const long long n = s_pmslow_fn_n; const unsigned f = cellGcm_flip_request_count();
+        if (s_t && f != s_f) {
+            const double fr = (double)(f - s_f), per = (double)(n - s_n) / fr;
+            fprintf(stderr, "[PMSLOW-FN] %.1f fps, %.0f entries/frame, injected %.2f lane ms/frame\n",
+                    fr * 1000.0 / (double)(now - s_t), per, per * (double)s_pmslow_ns * 1e-6);
+        }
+        s_t = now; s_n = n; s_f = f;
+    }
+    __atomic_store_n(&s_lk, 0, __ATOMIC_RELEASE);
+}
+typedef struct { unsigned long long t0, s[3], j0; } pmp_run_t;
+static void pmp_run_begin(pmp_run_t* r, uint32_t pc)
+{
+    spu_pmprof_tls* p = &g_spu_pmp;
+    p->on = 1; p->in_job = (pc & SPU_LS_MASK) >= 0x4000u; p->pm_ret = 0xFFFFFFFFu;
+    if (p->in_job) p->a.start_job++;
+    for (int i = 0; i < 3; i++) r->s[i] = p->a.side_t[i];
+    r->j0 = p->a.jobs;
+    r->t0 = p->t_last = p->job_t0 = p->t_pc = __rdtsc();
+    p->last_pcb = p->in_job ? (uint32_t)PMP_PCB : (pc & SPU_LS_MASK) >> 5;
+}
+static void pmp_run_done(uint32_t wid, const pmp_run_t* r)
+{
+    spu_pmprof_tls* p = &g_spu_pmp;
+    const unsigned long long now = __rdtsc(), d = now - r->t0;
+    p->a.side_t[p->in_job] += now - p->t_last; p->t_last = now;
+    { const uint64_t dpc = now - p->t_pc; p->a.pc_t[p->last_pcb] += dpc; if (p->in_job == 2) p->a.pc_svc[p->last_pcb] += dpc; }
+    if (p->in_job) { p->a.job_open_end++; p->a.job_t += now - p->job_t0; }
+    p->on = 0; p->in_job = 0; p->pm_ret = 0xFFFFFFFFu;
+    const unsigned w = wid & 15;
+    p->a.runs++; p->a.run_t += d; p->a.wrun[w]++; p->a.wrun_t[w] += d;
+    for (int i = 0; i < 3; i++) p->a.wside[w][i] += p->a.side_t[i] - r->s[i];
+    p->a.wjobs[w] += p->a.jobs - r->j0;
+    if (p->a.jobs == r->j0 && p->a.side_t[1] == r->s[1] && p->a.side_t[2] == r->s[2]) { p->a.empty_n++; p->a.empty_t += d; }
+    if (now - p->fold_t < 50000000ull) return;
+    p->fold_t = now;
+    while (__atomic_exchange_n(&s_pmp_lock, 1, __ATOMIC_ACQUIRE)) _mm_pause();
+    uint64_t* g = (uint64_t*)&s_pmp_g; const uint64_t* l = (const uint64_t*)&p->a;
+    for (size_t i = 0; i < sizeof(spu_pmprof_acc) / 8; i++) g[i] += l[i];
+    memset(&p->a, 0, sizeof p->a);
+    pmp_report_locked(now);
+    __atomic_store_n(&s_pmp_lock, 0, __ATOMIC_RELEASE);
+}
 /* Fold one finished policy-module run (ticks t0..now) into this thread's sums. */
 static void lp_run_done(uint32_t wid, unsigned long long t0, int busy, int tw)
 {
@@ -197,19 +551,19 @@ volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0xC00) fetch count
  * SPURS kernel (cellSpurs.c). A fresh context = the same reset a workload-data change
  * does (zeroed LS, PM image reloaded, full attach->claim cycle; SPURS_PM_FRESH=1 ran
  * every dispatch that way). */
-static volatile unsigned char s_pm_force_fresh[16][6];
+static volatile unsigned char s_pm_force_fresh[16][8];
 void spurs_pm_force_fresh(uint32_t wid)
 {
-    if (wid < 16) for (int i = 0; i < 6; i++) s_pm_force_fresh[wid][i] = 1;
+    if (wid < 16) for (int i = 0; i < 8; i++) s_pm_force_fresh[wid][i] = 1;
 }
 
-static spu_context* volatile s_pm_ctx_pub[16][6];   /* v31h: mirror of s_pm_ctx for the hang dump */
-static volatile uint64_t s_pm_data_pub[16][6];
+static spu_context* volatile s_pm_ctx_pub[16][8];   /* v31h: mirror of s_pm_ctx for the hang dump */
+static volatile uint64_t s_pm_data_pub[16][8];
 /* v31h: hang-dump view of every lane's persistent PM context of one workload. */
 void spurs_pm_dump_lanes(uint32_t wid)
 {
     if (wid >= 16) return;
-    for (int l = 0; l < 6; l++) {
+    for (int l = 0; l < 8; l++) {
         spu_context* c = s_pm_ctx_pub[wid][l];
         if (!c) continue;
         fprintf(stderr, "[lanes] w%u lane %d ctx=%p data=0x%llX pc=0x%05X status=0x%X\n", wid, l, (void*)c,
@@ -238,7 +592,7 @@ void spurs_pm_lane_brief(uint32_t wid, char* b, int cap)
     if (!b || cap < 2) return;
     b[0] = 0;
     if (wid >= 16) return;
-    for (int l = 0; l < 6 && p < cap - 160; l++) {
+    for (int l = 0; l < 8 && p < cap - 160; l++) {
         spu_context* c = s_pm_ctx_pub[wid][l];
         if (!c) continue;
         const uint8_t* ls = *(const uint8_t* volatile*)&c->ls;
@@ -249,6 +603,42 @@ void spurs_pm_lane_brief(uint32_t wid, char* b, int cap)
                       (unsigned)s_pm_force_fresh[wid][l], LW(0x12A0), LW(0x12C0), LW(0x12D0), LW(0x12E0), LW(0x12F0), LW(0x14B0), LW(0x14B4));
         #undef LW
     }
+}
+
+#include <windows.h>
+/* PIPE (2026-12-16): per lane "policy module running" flag and exit count, for ps3_pipe_wait_wid. */
+static volatile long s_pm_busy[16][8], s_pm_gen[16][8];
+/* Wait until every lane of wid that is running now has left its policy module once (the job manager returns
+ * when its queue is empty), so jobs started before the call are done. Gives up after max_ms. 1 = done, 0 = gave up. */
+int ps3_pipe_wait_wid(int wid, double max_ms)
+{
+    if (wid < 0 || wid >= 16) return 1;
+    long g0[8]; int any = 0;
+    for (int l = 0; l < 8; l++) { g0[l] = s_pm_gen[wid][l]; any |= s_pm_busy[wid][l] != 0; }
+    if (!any) return 1;
+    LARGE_INTEGER f, t0, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    for (unsigned spin = 0;; spin++) {
+        int busy = 0;
+        for (int l = 0; l < 8; l++) if (s_pm_busy[wid][l] && s_pm_gen[wid][l] == g0[l]) busy = 1;
+        if (!busy) return 1;
+        QueryPerformanceCounter(&t);
+        if ((double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart > max_ms) return 0;
+        if (spin < 64) YieldProcessor(); else SwitchToThread();
+    }
+}
+
+/* DFREE (local): snapshot of the particle (w0) lanes for the delayed free in cellSpurs.c. mask = lanes running now. */
+unsigned ps3_w0_snap(long gen[8])
+{
+    unsigned m = 0;
+    for (int l = 0; l < 8; l++) { gen[l] = s_pm_gen[0][l]; if (s_pm_busy[0][l]) m |= 1u << l; }
+    return m;
+}
+/* 1 = every lane in mask has left its policy module since the snapshot (or is idle now). */
+int ps3_w0_passed(const long gen[8], unsigned m)
+{
+    for (int l = 0; l < 8; l++) if ((m >> l & 1) && s_pm_busy[0][l] && s_pm_gen[0][l] == gen[l]) return 0;
+    return 1;
 }
 
 int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
@@ -272,8 +662,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * once; re-entries keep LS and only refresh the entry registers and the
      * (possibly game-updated) kernel-context fields. */
     enum { SPURS_PM_MAX_WKL = 16 };
-    static spu_context* s_pm_ctx[SPURS_PM_MAX_WKL][6];
-    if (wid >= SPURS_PM_MAX_WKL || spu_num >= 6) return -1;
+    static spu_context* s_pm_ctx[SPURS_PM_MAX_WKL][8];
+    if (wid >= SPURS_PM_MAX_WKL || spu_num >= 8) return -1;
     spu_context* ctx = s_pm_ctx[wid][spu_num];
     int first = 0;
     /* SPURS_PM_FRESH=1: treat EVERY dispatch as first contact (zeroed LS, image
@@ -294,7 +684,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * masks 0x1270/0x1280, records) into queue B made the PM see stale
      * state and claim nothing (observed: LBP's second loading queue sat at
      * lanes {0,...} while the first drained fine). */
-    static uint64_t s_pm_data[SPURS_PM_MAX_WKL][6];
+    static uint64_t s_pm_data[SPURS_PM_MAX_WKL][8];
     if (!ctx) {
         ctx = (spu_context*)malloc(sizeof(spu_context));
         if (!ctx) return -1;
@@ -590,14 +980,74 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     if (lp_on) { lc_start(); if (!((s_lc_seen >> (wid & 15)) & 1)) __atomic_or_fetch(&s_lc_seen, 1L << (wid & 15), __ATOMIC_RELAXED);
                  __atomic_add_fetch(&s_lc_active[wid & 15], 1, __ATOMIC_RELAXED); }   /* v147 [LANECONC] */
     { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph((int)wid); }                  /* v147 PS3_PROF_WID */
+    const int put_tag_wid0 = t_spurs_cur_wid; const int* put_tag_ovl0 = t_spurs_cur_ovl;
+    t_spurs_cur_wid = (int)wid; t_spurs_cur_ovl = &ctx->resident_ovl;
     unsigned long long lcpu_c0 = 0, lcpu_t0 = 0; int lcpu_cpu0 = -1;                  /* v221A [LANECPU] */
     if (lp_on && lcpu_on()) lcpu_begin(&lcpu_c0, &lcpu_t0, &lcpu_cpu0);
     extern int w6tl_wid; extern void w6tl_run(int lane, unsigned long long t0, int busy);   /* v246 W6TL diagnostic */
     const unsigned long long w6tl_t0 = ((int)wid == w6tl_wid) ? w6tl_qpc() : 0;
+    extern SPU_THREAD_LOCAL unsigned long long g_w6tl_ovl;
+    if (w6tl_t0) g_w6tl_ovl = (ctx->resident_ovl >= 200 && ctx->resident_ovl < 264) ? 1ull << (ctx->resident_ovl - 200) : 0;
+    /* local: SPURS_WKL_SLOW=<wid>:<pct> (spu_laneprof.h) */
+    static int s_ws_wid = -2; static unsigned s_ws_pct;
+    if (__builtin_expect(s_ws_wid == -2, 0)) {
+        const char* e = getenv("SPURS_WKL_SLOW"); int w = -1; unsigned p = 0;
+        if (e && *e) { w = atoi(e); const char* c = strchr(e, ':'); p = c ? (unsigned)atoi(c + 1) : 100; }
+        s_ws_pct = p; s_ws_wid = (w >= 0 && p) ? w : -1;
+        if (s_ws_wid >= 0) fprintf(stderr, "[WKL-SLOW] workload w%d runs slowed by %u%%\n", s_ws_wid, s_ws_pct);
+    }
+    const spu_wslow_tls ws_saved = g_spu_wslow;
+    { extern SPU_THREAD_LOCAL int t_jobov_wid; t_jobov_wid = (int)wid; }   /* local JOBOV */
+    g_spu_wslow.pct = ((int)wid == s_ws_wid) ? s_ws_pct : 0; g_spu_wslow.t = __rdtsc();
+    if (job_slow_on() && ctx->resident_ovl == s_js_ovl) g_spu_wslow.pct = s_js_pct;   /* local: SPURS_JOB_SLOW */
+    { static int s_pm = -1;   /* local: SPURS_PM_SLOW=<pct> (spu_laneprof.h) */
+      if (__builtin_expect(s_pm < 0, 0)) { const char* e = getenv("SPURS_PM_SLOW"); g_spu_pmslow_pct = e ? (unsigned)atoi(e) : 0; s_pm = 1;
+          if (g_spu_pmslow_pct) fprintf(stderr, "[PM-SLOW] WWS job policy module runs slowed by %u%%\n", g_spu_pmslow_pct); }
+      if (g_spu_pmslow_pct) { t_spu_pmslow_in_job = 0;
+          if (ctx->image_id == 1 && ctx->policy_mode && ((uint32_t)ctx->pc & SPU_LS_MASK) < 0x4000) g_spu_wslow.pct = g_spu_pmslow_pct;
+          extern unsigned long long ps3_ms_now(void); extern volatile long long g_spu_wslow_spun;
+          static volatile long long s_rep, s_rep_spun; const long long now = (long long)ps3_ms_now();
+          if (now - s_rep > 5000) { const long long sp = g_spu_wslow_spun;
+              if (s_rep) fprintf(stderr, "[PM-SLOW] spin %.2f Mticks per ms of wall time (all lanes)\n", (double)(sp - s_rep_spun) / 1e6 / (double)(now - s_rep));
+              s_rep = now; s_rep_spun = sp; } } }
+    pmp_run_t pmp_r; int pmp_on = 0, pms_slot = -1;   /* local PMPROF=1 (spu_laneprof.h); PMPROF=2 pc sampler */
+    { static int s_pmp = -1;
+      if (__builtin_expect(s_pmp < 0, 0)) { const char* e = getenv("PMPROF"); s_pmp = (e && *e && *e != '0') ? (atoi(e) == 2 ? 2 : 1) : 0; g_spu_pmprof = s_pmp == 1;
+          if (s_pmp == 1) fprintf(stderr, "[PMPROF] WWS job dispatcher profile on (image-1 policy runs: dispatcher vs job code)\n");
+          if (s_pmp == 2) pms_start();
+          pmslow_fn_init(); }
+      if (s_pmp == 1 && ctx->image_id == 1 && ctx->policy_mode && !g_spu_pmp.on) { pmp_run_begin(&pmp_r, (uint32_t)ctx->pc); pmp_on = 1; }
+      if (s_pmp == 2 && ctx->image_id == 1 && ctx->policy_mode) pms_slot = pms_enter(ctx); }
+    const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+    if (ft_t0) { t_ftj_t0 = ft_t0; t_ftj_img = ctx->resident_ovl; t_ftj_wid = (int)wid; t_ftj_slot = (int)spu_num; }
+    s_pm_busy[wid][spu_num] = 1;
+    const lab_job lab_saved = t_lab; const uint64_t lab_t0 = g_lab_on ? __rdtsc() : 0; t_lab.t0 = 0;   /* LIVE_AB */
+    const uint64_t lab_pm_saved = t_lab_pm; const int lab_pm_wid = t_lab_pm_wid;
+    t_lab_pm = lab_t0 && ctx->image_id == 1 && ctx->policy_mode ? lab_t0 : 0; t_lab_pm_wid = (int)(wid & 15);
     const int pm_halted = spu_run_with_halt(entry, ctx);
-    if (w6tl_t0) w6tl_run((int)spu_num, w6tl_t0, g_spurs_pm_polls != 0);
+    if (t_lab.t0) lab_job_close(2);
+    if (__builtin_expect(t_stl != 0, 0)) t_stl->t0 = 0;   /* a job that ended the run without returning */
+    if (t_lab_pm) lab_pm_charge();
+    t_lab_pm = lab_pm_saved; t_lab_pm_wid = lab_pm_wid;
+    if (lab_t0 && g_spurs_pm_polls) __atomic_fetch_add(&g_lab_run[wid & 15], (long long)(__rdtsc() - lab_t0), __ATOMIC_RELAXED);
+    t_lab = lab_saved;
+    s_pm_busy[wid][spu_num] = 0; s_pm_gen[wid][spu_num]++;
+    if (wid == 0) w0wp_module_exit();   /* local W0WP: unlock the pages this lane locked */
+    if (pmp_on) pmp_run_done(wid, &pmp_r);
+    if (pms_slot >= 0) pms_leave(pms_slot);
+    if (__builtin_expect(g_pmslow_fn_ticks != 0, 0)) pmslow_fn_fold();
+    if (ft_t0) { ftj_close(ps3_ft_now()); t_ftj_t0 = 0; }
+    if (ft_t0) { const uint64_t ft_t1 = ps3_ft_now();
+        ftj_busy((uint32_t)spu_num, (uint32_t)wid, g_spurs_pm_polls != 0, ft_t0, ft_t1);
+        ps3_ft_lane_add((uint32_t)wid, g_spurs_pm_polls != 0, ft_t1 - ft_t0); }
+    spu_wslow_point();
+    g_spu_wslow = ws_saved; g_spu_wslow.t = __rdtsc();
+    { extern SPU_THREAD_LOCAL int t_jobov_wid; t_jobov_wid = -1; }   /* local JOBOV */
+    if (w6tl_t0) { if (ctx->resident_ovl >= 200 && ctx->resident_ovl < 264) g_w6tl_ovl |= 1ull << (ctx->resident_ovl - 200);
+                   w6tl_run((int)spu_num, w6tl_t0, g_spurs_pm_polls != 0); }
     if (lcpu_t0) lcpu_end(wid, g_spurs_pm_polls != 0, lcpu_c0, lcpu_t0, lcpu_cpu0);
     { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph(-1); }
+    t_spurs_cur_wid = put_tag_wid0; t_spurs_cur_ovl = put_tag_ovl0;
     if (lp_on) __atomic_sub_fetch(&s_lc_active[wid & 15], 1, __ATOMIC_RELAXED);
     if (lp_on) { g_spu_lp.on = 0; t_lp_w = lp_w; lp_run_done(wid, lp_t0, g_spurs_pm_polls != 0, lp_tw); g_spu_lp = lp_saved; }
     if (runwatched) spurs_runwatch_end(ctx);
@@ -1130,14 +1580,15 @@ static double s_w6tl_us_per_tick = 0;
 unsigned long long w6tl_qpc(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (unsigned long long)t.QuadPart; }
 #define W6TL_RN 262144
 #define W6TL_WN 8192
-struct w6tl_run_ev { unsigned long long t0, t1; int lane, busy; };
+struct w6tl_run_ev { unsigned long long t0, t1; int lane, busy; unsigned long long ovl; };
+SPU_THREAD_LOCAL unsigned long long g_w6tl_ovl;   /* local: overlays (bit = id - 200) entered in this run (spu_channels.c) */
 static struct w6tl_run_ev s_w6tl_r[W6TL_RN];
 static unsigned long long s_w6tl_w[W6TL_WN][2];
 static volatile long s_w6tl_ri = 0, s_w6tl_wi = 0;
 void w6tl_run(int lane, unsigned long long t0, int busy)
 {
     const long i = __atomic_fetch_add(&s_w6tl_ri, 1, __ATOMIC_RELAXED) & (W6TL_RN - 1);
-    s_w6tl_r[i].t1 = w6tl_qpc(); s_w6tl_r[i].lane = lane; s_w6tl_r[i].busy = busy; s_w6tl_r[i].t0 = t0;
+    s_w6tl_r[i].t1 = w6tl_qpc(); s_w6tl_r[i].lane = lane; s_w6tl_r[i].busy = busy; s_w6tl_r[i].t0 = t0; s_w6tl_r[i].ovl = g_w6tl_ovl;
 }
 static void w6tl_report(void)
 {
@@ -1149,6 +1600,7 @@ static void w6tl_report(void)
     if (r1 <= r0 || w1 <= w0) return;
     const double k = s_w6tl_us_per_tick; const unsigned long long m = (unsigned long long)(20000.0 / k);   /* runs are logged at their END: scan 20 ms past the wait */
     double third[3][8] = {{0}}, tot_us = 0, first_sum = 0, tail_sum = 0, busy_us = 0; long nw = 0, nfirst = 0, nbusy = 0, nlong = 0;
+    unsigned long long s1m[16] = {0}; double s1u[16] = {0}, s1t[16][3] = {{0}};
     long hist[6] = {0}; static const double lim[5] = {300, 1000, 2000, 4000, 8000};
     int shown = 0;
     /* runs are roughly time-ordered in the ring; for each wait scan a window of runs around it */
@@ -1166,10 +1618,11 @@ static void w6tl_report(void)
         unsigned long long fb = 0, lb = 0;
         for (int t = 0; t < 3; t++) for (int s = 0; s < 64; s++) {
             const unsigned long long x = a + (unsigned long long)(((double)(b - a)) * ((t * 64 + s) + 0.5) / 192.0);
-            int busy = 0; unsigned lanes = 0;
+            int busy = 0; unsigned lanes = 0; unsigned long long one = 0;
             for (long i = rs; i < r1; i++) { const struct w6tl_run_ev* e = &s_w6tl_r[i & (W6TL_RN - 1)];
                 if (e->t0 > b + m) break; if (e->t0 > b) continue;
-                if (e->busy && e->t0 <= x && e->t1 >= x && !((lanes >> (e->lane & 31)) & 1)) { lanes |= 1u << (e->lane & 31); busy++; } }
+                if (e->busy && e->t0 <= x && e->t1 >= x && !((lanes >> (e->lane & 31)) & 1)) { lanes |= 1u << (e->lane & 31); busy++; one = e->ovl; } }
+            if (busy == 1) { int j = 0; while (j < 16 && s1m[j] != one && s1m[j]) j++; if (j < 16) { s1m[j] = one; s1u[j] += wus / 192.0; s1t[j][t] += wus / 192.0; } }
             if (busy > 7) busy = 7;
             third[t][busy] += wus / 192.0;
         }
@@ -1184,8 +1637,18 @@ static void w6tl_report(void)
             for (long i = rs; i < r1 && lp < (int)sizeof line - 48; i++) { const struct w6tl_run_ev* e = &s_w6tl_r[i & (W6TL_RN - 1)];
                 if (e->t0 > b + m) break; if (e->t0 > b) continue;
                 if (!e->busy || e->t1 < a) continue;
-                lp += snprintf(line + lp, sizeof line - lp, " L%d %.0f..%.0f", e->lane, ((double)e->t0 - (double)a) * k, ((double)e->t1 - (double)a) * k); }
+                lp += snprintf(line + lp, sizeof line - lp, " L%d %.0f..%.0f[%llx]", e->lane, ((double)e->t0 - (double)a) * k, ((double)e->t1 - (double)a) * k, e->ovl); }
             fprintf(stderr, "%s\n", line); shown++;
+            {   /* v248: idle (nothing found) runs per lane in each 250 us slice of the wait's first 2 ms */
+                int ni[8][8] = {{0}};
+                for (long i = rs; i < r1; i++) { const struct w6tl_run_ev* e = &s_w6tl_r[i & (W6TL_RN - 1)];
+                    if (e->t0 > b + m) break;
+                    if (e->busy || e->t0 < a || e->t0 > b) continue;
+                    const int sl = (int)(((double)e->t0 - (double)a) * k / 250.0);
+                    if (sl >= 0 && sl < 8 && e->lane >= 0 && e->lane < 8) ni[sl][e->lane]++; }
+                char l2[512]; int q = snprintf(l2, sizeof l2, "[W6TL]   idle runs per 250 us slice (lanes 0..4):");
+                for (int sl = 0; sl < 8; sl++) q += snprintf(l2 + q, sizeof l2 - q, " %d/%d/%d/%d/%d", ni[sl][0], ni[sl][1], ni[sl][2], ni[sl][3], ni[sl][4]);
+                fprintf(stderr, "%s\n", l2); }
         }
     }
     if (!nw) return;
@@ -1193,6 +1656,9 @@ static void w6tl_report(void)
             "first busy run starts %.0f us after the wait starts, last busy run ends %.0f us before the wait ends (avg) | "
             "busy runs %ld, avg %.0f us\n", w6tl_wid, nw, tot_us / 1000.0, nlong, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5],
             nfirst ? first_sum / nfirst : 0.0, nfirst ? tail_sum / nfirst : 0.0, nbusy, nbusy ? busy_us / nbusy : 0.0);
+    for (int j = 0; j < 16 && s1m[j]; j++) if (s1u[j] >= 20000.0)
+        fprintf(stderr, "[W6TL]   only ONE lane busy, running overlays mask %llx (bit = id-200): %.0f ms (early %.0f / middle %.0f / late %.0f)\n",
+                s1m[j], s1u[j] / 1000.0, s1t[j][0] / 1000.0, s1t[j][1] / 1000.0, s1t[j][2] / 1000.0);
     static const char* nm[3] = { "early", "middle", "late" };
     for (int t = 0; t < 3; t++) { double s3 = 0; for (int b2 = 0; b2 < 8; b2++) s3 += third[t][b2]; if (s3 <= 0) continue;
         fprintf(stderr, "[W6TL]   %-6s third of the waits (%.0f ms): busy lanes 0:%.0f%% 1:%.0f%% 2:%.0f%% 3:%.0f%% 4:%.0f%% 5:%.0f%% 6+:%.0f%%\n",
@@ -1216,3 +1682,113 @@ void w6tl_wait(int wid, long long dur_us)
     if (!s_last) s_last = now;
     else if ((double)(now - s_last) * s_w6tl_us_per_tick >= 10e6) { s_last = now; w6tl_report(); }
 }
+
+/* local PMPROF=2 sampler thread (see pms_enter). One [PMSAMP] line per PMPROF_MS window: lane time per frame in
+ * job code (pc >= 0x4000) and below 0x4000, then the hottest exact pcs below 0x4000. */
+#ifdef _WIN32
+#include <windows.h>
+#include "spu_llrec.h"
+/* LLSTAT=1: the lock-line natives' counters over the window, per frame (ms = cycles -> ms/frame) */
+static void pms_llstat(double ms, unsigned fr)
+{
+    static unsigned long long prev[LLS_N];
+    unsigned long long cur[LLS_N] = {0}, d[LLS_N];
+    for (int i = 0; i < SPU_LLSTAT_SLOTS; i++) for (int k = 0; k < LLS_N; k++) cur[k] += g_spu_llstat[i].v[k];
+    for (int k = 0; k < LLS_N; k++) { d[k] = cur[k] - prev[k]; prev[k] = cur[k]; }
+    const double f = 1.0 / (double)fr;
+    fprintf(stderr, "[LLSTAT] ms/frame: claim %.2f xchg8 %.2f cas8 %.2f | lock %.2f (waited %.2f) backoff %.2f |"
+                    " per frame: claim %.0f (job %.0f none %.0f, GETs %.0f) xchg8 %.0f cas8 %.0f | locks %.0f llar full %.0f repoll %.0f"
+                    " put ok %.0f fail %.0f | rmw ok %.0f fail %.0f slow %.0f\n",
+            d[LLS_T_CLAIM] * ms, d[LLS_T_XCHG8] * ms, d[LLS_T_CAS8] * ms, d[LLS_T_LOCK] * ms, d[LLS_T_LOCK_SLOW] * ms, d[LLS_T_BACKOFF] * ms,
+            d[LLS_N_CLAIM] * f, d[LLS_N_CLAIM_JOB] * f, d[LLS_N_CLAIM_NONE] * f, d[LLS_N_GET] * f, d[LLS_N_XCHG8] * f, d[LLS_N_CAS8] * f,
+            d[LLS_N_LOCK] * f, d[LLS_N_LLAR_FULL] * f, d[LLS_N_LLAR_REPOLL] * f, d[LLS_N_PUT_OK] * f, d[LLS_N_PUT_FAIL] * f,
+            d[LLS_N_RMW_OK] * f, d[LLS_N_RMW_FAIL] * f, d[LLS_N_RMW_SLOW] * f);
+}
+static DWORD WINAPI pms_main(LPVOID unused)
+{
+    (void)unused;
+    extern unsigned cellGcm_flip_request_count(void);
+    static unsigned long long pc_t[0x4000 / 4], ovl_t[32];
+    unsigned long long tot = 0, job = 0, sweeps = 0, busy_sweeps = 0;
+    const char* e = getenv("PMPROF_MS"); const unsigned long long win_ms = (e && atoi(e) > 0) ? (unsigned long long)atoi(e) : 1000ull;
+    const char* pe = getenv("PMSAMP_US"); const int per_us = (pe && atoi(pe) > 0) ? atoi(pe) : 100;
+    HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    fprintf(stderr, "[PMSAMP] pc sampler on: every %d us (%s timer)\n", per_us, tm ? "high-resolution" : "Sleep(1)");
+    /* PMSAMP_WAIT=<wid>: where that workload's lanes are while the main thread waits in a task wait, by overlay and pc */
+    extern volatile long long g_spurs_tw_open_us; const char* we = getenv("PMSAMP_WAIT"); const int w_wid = we ? atoi(we) : -1;
+    static struct { uint32_t k; unsigned long long t; } wh[1 << 15]; unsigned long long w_tot = 0, w_none = 0, w_all = 0; unsigned w_win = 0, w_f0 = cellGcm_flip_request_count();
+    unsigned long long w_ns = lp_now_ns(), w_tsc = __rdtsc(), last = w_tsc; unsigned w_fl = cellGcm_flip_request_count();
+    for (;;) {
+        if (tm) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)per_us * 10; SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE); WaitForSingleObject(tm, INFINITE); }
+        else Sleep(1);
+        const unsigned long long now = __rdtsc(), d = now - last; last = now;
+        const int n = (int)(s_pms_nl < PMS_MAXL ? s_pms_nl : PMS_MAXL);
+        int any = 0;
+        for (int i = 0; i < n; i++) {
+            if (!__atomic_load_n(&s_pms_on[i], __ATOMIC_ACQUIRE)) continue;
+            spu_context* c = s_pms_ctx[i]; if (!c) continue;
+            const uint32_t pc = *(volatile uint32_t*)&c->pc & 0x3FFFFu;
+            any = 1; tot += d;
+            if (pc >= 0x4000u) { job += d; ovl_t[*(volatile int*)&c->resident_ovl & 31] += d; }
+            else pc_t[pc >> 2] += d;
+        }
+        if (w_wid >= 0 && g_spurs_tw_open_us) {
+            int hit = 0; w_all += d;
+            for (int i = 0; i < n; i++) if (s_pms_on[i] && s_pms_wid[i] == w_wid && s_pms_ctx[i]) {
+                const uint32_t pc = *(volatile uint32_t*)&s_pms_ctx[i]->pc & 0x3FFFFu, k = ((uint32_t)*(volatile int*)&s_pms_ctx[i]->resident_ovl << 18 | pc) + 1u;
+                uint32_t h = (k * 0x9E3779B1u) >> 17; int q = 0; while (wh[h].k && wh[h].k != k && q < 64) { h = (h + 1) & 0x7FFF; q++; }
+                if (q < 64) { wh[h].k = k; wh[h].t += d; w_tot += d; } hit = 1; }
+            if (!hit) w_none += d;
+        }
+        sweeps++; busy_sweeps += any;
+        const unsigned long long ns = lp_now_ns();
+        if (ns - w_ns < win_ms * 1000000ull) continue;
+        const unsigned fl = cellGcm_flip_request_count(), fr = fl - w_fl;
+        const double win_s = (double)(ns - w_ns) * 1e-9, tpms = (double)(now - w_tsc) / win_s / 1000.0;
+        if (w_wid >= 0 && ++w_win % 30 == 0 && fl != w_f0) {
+            const double wm = 1.0 / tpms / (double)(fl - w_f0);
+            fprintf(stderr, "[PMSAMP-WAIT] w%d while main waits: %u frames, waits %.2f ms/frame, lanes in all %.2f, none active %.2f\n", w_wid, fl - w_f0, w_all * wm, w_tot * wm, w_none * wm);
+            for (int h = 0; h < 1 << 15; h++) if (wh[h].k && wh[h].t * wm > 0.004) fprintf(stderr, "[PMSW] %u %05X %.4f\n", (wh[h].k - 1) >> 18, (wh[h].k - 1) & 0x3FFFFu, wh[h].t * wm);
+        }
+        if (fr) {
+            const double ms = 1.0 / tpms / (double)fr;
+            int top[60]; int nt = 0;
+            for (int k = 0; k < 0x4000 / 4; k++) {
+                if (!pc_t[k]) continue;
+                int j;
+                if (nt == 60) { if (pc_t[k] <= pc_t[top[59]]) continue; j = 59; } else j = nt++;
+                top[j] = k;
+                while (j > 0 && pc_t[top[j]] > pc_t[top[j - 1]]) { const int t = top[j]; top[j] = top[j - 1]; top[j - 1] = t; j--; }
+            }
+            char b[4096]; int p = 0;
+            p += snprintf(b + p, sizeof b - p, "[PMSAMP] %.1f s %u frames %.1f fps | %.0f sweeps/s, lanes %d | lane ms/frame: total %.2f = job code %.2f + below 0x4000 %.2f | job code by overlay:",
+                          win_s, fr, fr / win_s, (double)sweeps / win_s, n, tot * ms, job * ms, (tot - job) * ms);
+            for (int k = 0; k < 32; k++) if (ovl_t[k] * ms >= 0.3) p += snprintf(b + p, sizeof b - p, " %d:%.2f", k, ovl_t[k] * ms);
+            p += snprintf(b + p, sizeof b - p, " | pcs:");
+            for (int j = 0; j < nt; j++) p += snprintf(b + p, sizeof b - p, " %04X:%.2f", top[j] << 2, pc_t[top[j]] * ms);
+            fprintf(stderr, "%s\n", b);
+            if (g_spu_llstat_on) pms_llstat(ms, fr);
+        }
+        memset(pc_t, 0, sizeof pc_t); memset(ovl_t, 0, sizeof ovl_t); tot = job = sweeps = busy_sweeps = 0;
+        w_ns = ns; w_tsc = now; w_fl = fl;
+    }
+    return 0;
+}
+static void pms_start(void) { HANDLE h = CreateThread(NULL, 0, pms_main, NULL, 0, NULL); if (h) CloseHandle(h); }
+#else
+static void pms_start(void) { fprintf(stderr, "[PMSAMP] pc sampler needs _WIN32\n"); }
+#endif
+
+/* local: SPU_RT_SLOW -- the inline spu_wrch sends MFC_Cmd / MFC_WrTagUpdate here when the knob is set. */
+#pragma push_macro("spu_wrch")
+#undef spu_wrch
+void spu_wrch_rts(spu_context* ctx, uint32_t channel, u128 value)
+{
+    const uint64_t t0 = __rdtsc();
+    int done = 0;
+    if (g_spu_dma_lane > 0)
+        done = channel == MFC_Cmd ? spu_dmalane_cmd(ctx, value._u32[0]) : spu_dmalane_tagupd(ctx, value._u32[0]);
+    if (!done) spu_wrch(ctx, channel, value);
+    spu_rts_spin(t0);
+}
+#pragma pop_macro("spu_wrch")

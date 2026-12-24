@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "spu_fastjmp.h"   /* v157 non-unwinding jump pair (defined in spu_channels.c) */
+#include "spu_laneprof.h"  /* local PMPROF */
 
 /* v157 SPU_FAST_IRQJMP (default 1; 0 = CRT setjmp/longjmp): an iret that completes deeper than the frame
  * that took the interrupt longjmps back to that frame. The CRT longjmp on clang-cl/Win64 is an SEH unwind
@@ -531,6 +532,7 @@ static int spu_drain_fastret_init(void)
 }
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
+    spu_pmp_region((uint32_t)ctx->pc, ctx->resident_ovl, ctx->gpr[0]._u32[0]);   /* local PMPROF: a call returned (or a trampoline is queued at pc) */
     spu_depth_guard_fast(ctx);
     if (!g_spu_trampoline_fn && ((ctx->pc ^ return_pc) & SPU_LS_MASK) == 0 && g_irq_live_n == 0 && !ctx->irq_frame &&
         __builtin_expect(s_drain_fastret != 0, 1) && (s_drain_fastret > 0 || spu_drain_fastret_init())) {
@@ -549,9 +551,11 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             if (g_spu_trampoline_fn == spu_indirect_branch &&
                 (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
                 g_spu_trampoline_fn = 0;
+                spu_pmp_region(return_pc, ctx->resident_ovl, ctx->gpr[0]._u32[0]);   /* local PMPROF */
                 SPU_DRAIN_POP_IRQ();
                 return;
             }
+            spu_pmp_region((uint32_t)ctx->pc, ctx->resident_ovl, ctx->gpr[0]._u32[0]);   /* local PMPROF */
             void (*fn)(spu_context*) = g_spu_trampoline_fn;
             g_spu_trampoline_fn = 0;
             ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
@@ -594,6 +598,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             fn(ctx);
         }
         if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
+            spu_pmp_region(return_pc, ctx->resident_ovl, ctx->gpr[0]._u32[0]);   /* local PMPROF */
             SPU_DRAIN_POP_IRQ();
             return;
         }

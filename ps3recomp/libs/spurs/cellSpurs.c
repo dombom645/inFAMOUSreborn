@@ -17,6 +17,7 @@
 #include "spurs_taskset.h"  /* REAL BE CellSpursTaskset layout builders (fork Option-B) */
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include "ps3emu/hz_stats.h"   /* v225A hitch attribution (FIOS_HLE inflate time) */
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE frame timeline (ported from the inFAMOUS 2 port) */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
@@ -812,6 +813,11 @@ static s32 spurs_initialize_common(u32 spurs_ea, u32 nspus, const char* prefix)
 
     si->ea    = spurs_ea;
     si->nspus = (nspus > 0 && nspus <= CELL_SPURS_MAX_SPU) ? nspus : 1;
+    /* SPURS_NSPUS=<n> (experiment, default off): report and run n SPUs for every multi-SPU instance, so each
+     * workload gets up to n virtual lanes instead of the title's own count (inFamous: 5). Guest-visible. */
+    { const char* e = getenv("SPURS_NSPUS"); const int n = e ? atoi(e) : 0;
+      if (si->nspus > 1 && n > 1 && n <= CELL_SPURS_MAX_SPU) {
+          fprintf(stderr, "[spurs] SPURS_NSPUS: instance 0x%08X nSpus %u -> %d\n", spurs_ea, si->nspus, n); si->nspus = (u32)n; } }
     memset(si->prefix, 0, sizeof(si->prefix));
     if (prefix) memcpy(si->prefix, prefix, 15);
 
@@ -2019,6 +2025,8 @@ struct LanePool {
     volatile long st_hot_wait, st_hot_rerun; /* v132 stats */
     volatile long v242_w;                  /* v242A V242A_WIDTH: active workers this pass (0 = all = old) */
     CONDITION_VARIABLE cv_idle;            /* v242A: workers outside the width park here */
+    volatile long late;                    /* LANE_LATE_US: calls for parked lanes to rejoin the open pass */
+    volatile long open;                    /* LANE_LATE_US: a pass is running and not joined yet (under lk) */
 };
 /* v132 factorial A/B bits (ppu_loader.cpp PS3_ABX_SEQ): 0x02 hot idle lanes, 0x04 wait-targeted boost. */
 extern volatile int g_abx;
@@ -2322,6 +2330,45 @@ extern int spu_laneprof_on(void);
 #endif
 extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls;
 static struct LanePool* s_lp_all[16];
+/* v248 LANE_POKE (default 1; 0 = off): new work for a workload whose lane round is still open (one lane inside a long
+ * run, the others idle in the v132 hot wait / v147 hot-poll spin) wakes those idle lanes at once. Before, they slept until
+ * the busy lane's run ended (W6TL w6v2: the first third of every w6 wait had ONE lane busy 70 % of the time -- an e8de
+ * run that began before the wait, 0.6-1.7 ms -- and the other four lanes started within ~30 us of its end, finding the
+ * world-cull jobs the PPU had queued meanwhile). A real SPU kernel re-polls independently. Called on a PPU task wait on
+ * wid and on cellSpursReadyCountStore(wid, n > 0). Bumping ch_epoch is what a finished busy run does: idle lanes re-run
+ * the policy module (a run that finds nothing is harmless). Scheduling only. */
+static long s_poke_woke;
+/* LANE_LATE_US=<us> (default 50; 0 = off): particle jobs (w0) during a long main-thread wait. A w0 run keeps claiming
+ * jobs for up to ~7 ms, while a lane that once found nothing parks until that whole pass ends, so in fights main
+ * waited ~5 ms a frame on one or two lanes (ftrace job spans, 2026-12-17). Main's 1 us poll now calls the parked lanes
+ * back into the OPEN pass once its wait has lasted <us>, then every 200 us. Nothing changes outside such a wait:
+ * keeping idle lanes inside the round instead (SPURS_HOT_WIDS=0, or a hot wait) cost 3-5 % fps in calm play. */
+static long s_late_waits, s_late_pokes;
+static void spurs_lane_late(u32 wid);
+static int lane_late_us(void)
+{
+    static int us = -1;
+    if (__builtin_expect(us < 0, 0)) { const char* e = getenv("LANE_LATE_US"); int v = e && *e ? atoi(e) : 50; if (v < 0) v = 0;
+        fprintf(stderr, "[spurs-kern] LANE_LATE_US=%d (idle w0 lanes rejoin while main waits on w0; 0 = off)\n", v); us = v; }
+    return us;
+}
+static void spurs_lane_poke(int wid)
+{
+    static int en = -1;
+    if (__builtin_expect(en < 0, 0)) { const char* e = getenv("LANE_POKE"); en = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "[spurs-kern] v248 LANE_POKE=%d (wake idle lanes of an open round on new work)\n", en); }
+    if (!en || wid < 0 || wid >= 16) return;
+    struct LanePool* lp = s_lp_all[wid];
+    { static long n = 0; static long miss[3];
+      const int why = !lp ? 0 : lp->hot_active <= 0 ? 1 : lp->hot_idle <= 0 ? 2 : -1;
+      if (why >= 0) InterlockedIncrement(&miss[why]);
+      if ((InterlockedIncrement(&n) & 0x3FFF) == 0)
+          fprintf(stderr, "[POKE] v248 %ld pokes: woke %ld, no pool %ld, no open round %ld, no idle lane %ld\n", n, s_poke_woke, miss[0], miss[1], miss[2]);
+      if (why >= 0) return; }   /* no open round with idle lanes */
+    InterlockedIncrement(&lp->ch_epoch);
+    AcquireSRWLockExclusive(&lp->lk); WakeAllConditionVariable(&lp->cv_hot); ReleaseSRWLockExclusive(&lp->lk);
+    InterlockedIncrement(&s_poke_woke);
+}
 /* v96a SPURS_LANE_SPIN_US (default 200; 0 = off; also off in PS3_AB phase 1 = "worker A off").
  * A parallel pass hands lanes 1..n-1 to the pool workers through a condition variable and the
  * kernel joins them through another, so EVERY pass paid two OS thread wake-ups (the workers'
@@ -2615,7 +2662,13 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
      * the next kernel round (~260-290 us per round, ~12-25 rounds per slow PPU wait). Scheduling only. */
     /* v147: ABX 0x800 = hot mode + spin-poll while the PPU waits, for SPURS_HOT_WIDS only */
     const int hotpoll = cus && (g_abx & 0x800) && wid < 16 && (((spurs_hot_wids() | v241a_hotx()) >> wid) & 1) && !v242a_lean_bit(0x04);   /* v241A lean: no hot-poll spin (v242A: component 04) */
-    const int hot = cus && (hotpoll || (g_abx & 0x200));
+    /* v248 LANE_HOTWAIT (default 1; 0 = old): lanes of SPURS_HOT_WIDS keep the v132 hot round (idle lanes SLEEP on
+     * cv_hot, no spin) even when lean mode drops the v147 hot-poll spin; spurs_lane_poke wakes them on new work.
+     * Before, under lean (< 17 CPUs) an idle lane left the round and parked until the slowest lane's chain ended. */
+    static int s_hw = -1;
+    if (__builtin_expect(s_hw < 0, 0)) { const char* e = getenv("LANE_HOTWAIT"); s_hw = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "[spurs-kern] v248 LANE_HOTWAIT=%d (hot-wid lanes sleep in the round instead of leaving it)\n", s_hw); }
+    const int hot = cus && (hotpoll || (g_abx & 0x200) || (s_hw && wid < 16 && ((spurs_hot_wids() >> wid) & 1)));
     if (hot) InterlockedIncrement(&lp->hot_active);
     long e = cus ? lp->ch_epoch : 0;
     bjc_pm(fn, image_id, pm, sz, arg, wid, ea, lane);
@@ -2921,25 +2974,34 @@ static DWORD WINAPI spurs_lane_worker(LPVOID p)
     struct LaneWorkerArg* wa = (struct LaneWorkerArg*)p;
     struct LanePool* lp = wa->lp;
     long my = 0;
+    long late_seen = 0;   /* LANE_LATE_US */
     int last_busy = 0;   /* v96a: last lane run found work -> spin for the next pass first */
 #ifdef _WIN32
     int pcore_applied = 0;
 #endif
     for (;;) {
-        struct spurs_pm_worker_arg j;
+        struct spurs_pm_worker_arg j; int late;
         if (last_busy && lp->gen == my) { int su = spurs_lane_spin_us(); if (su) spurs_lane_spin(&lp->gen, my, 1, su); }
         /* v132 ABX 0x04: while the PPU waits on THIS workload, its lanes stay hot (spin) instead of parking */
-        while (lp->gen == my && spurs_tw_boost_wid(lp->job.wid) && !v242a_feat(&s_v242a_noboost, -1)) spurs_lane_spin(&lp->gen, my, 1, 50);   /* v242A V242A_NOBOOST */
+        while (lp->gen == my && lp->late == late_seen && spurs_tw_boost_wid(lp->job.wid) && !v242a_feat(&s_v242a_noboost, -1)) spurs_lane_spin(&lp->gen, my, 1, 50);   /* v242A V242A_NOBOOST */
         AcquireSRWLockExclusive(&lp->lk);
         for (;;) {   /* v242A V242A_WIDTH: a worker outside this pass's width skips the pass and parks on cv_idle */
-            while (lp->gen == my) SleepConditionVariableSRW(&lp->cv_go, &lp->lk, INFINITE, 0);
+            late = 0;
+            while (lp->gen == my) {
+                /* LANE_LATE_US: main is stuck on this workload and the pass is still open -> run this lane again in it.
+                 * done-- under the lock keeps the kernel's join waiting for the extra run. */
+                if (lp->late != late_seen && lp->open) { late = 1; lp->done--; break; }
+                SleepConditionVariableSRW(&lp->cv_go, &lp->lk, INFINITE, 0);
+            }
+            late_seen = lp->late;
+            if (late) break;
             if (!(lp->v242_w && wa->idx >= (u32)lp->v242_w)) break;
             my = lp->gen;
             while (lp->v242_w && wa->idx >= (u32)lp->v242_w) SleepConditionVariableSRW(&lp->cv_idle, &lp->lk, INFINITE, 0);
         }
         const long w242 = lp->v242_w;   /* v242A */
         my = lp->gen; j = lp->job;
-        unsigned long long kt = lp->kick_tsc;
+        unsigned long long kt = late ? 0 : lp->kick_tsc;
         ReleaseSRWLockExclusive(&lp->lk);
         if (kt && spu_laneprof_on() && j.wid < 16) {   /* v96a: gen++ -> this worker running */
             unsigned long long d = __rdtsc() - kt;
@@ -2990,8 +3052,8 @@ static DWORD WINAPI spurs_lane_worker(LPVOID p)
         if (stats) QueryPerformanceCounter(&q1);
         last_busy = w242_polls != 0;
         AcquireSRWLockExclusive(&lp->lk);
-        lp->polls[wa->idx] = w242_polls;
-        lp->spin[wa->idx] = stats ? g_spu_spin_polls - sp0 : 0;
+        lp->polls[wa->idx] = w242_polls + (late ? lp->polls[wa->idx] : 0);
+        lp->spin[wa->idx] = (stats ? g_spu_spin_polls - sp0 : 0) + (late ? lp->spin[wa->idx] : 0);
         if (stats) {
             lp->st_ms_q[lane] += q1.QuadPart - q0.QuadPart;
             if (g_spurs_pm_polls) lp->st_busy[lane]++;
@@ -3130,7 +3192,7 @@ static void spurs_par_kick_cb(void)
     if (!lp || t_kicked) return;
     AcquireSRWLockExclusive(&lp->lk);
     t_kick_w = v242a_width_set(lp);   /* v242A */
-    lp->done = 0; lp->gen++; lp->kick_tsc = __rdtsc();
+    lp->done = 0; lp->gen++; lp->open = 1; lp->kick_tsc = __rdtsc();
     WakeAllConditionVariable(&lp->cv_go);
     ReleaseSRWLockExclusive(&lp->lk);
     t_kicked = 1;
@@ -3141,6 +3203,37 @@ static int spurs_par_kick_on(void)
     if (s < 0) { const char* e = getenv("SPURS_PAR_KICK"); s = (e && *e == '0') ? 0 : 1;
         fprintf(stderr, "[spurs-kern] SPURS_PAR_KICK %s (v31: rotate lane wakes the other lanes on first poll)\n", s ? "ON" : "off"); }
     return s;
+}
+/* LANE_LATE_US: call the parked lanes of wid back into its open pass (no pass open = nothing to do, the kernel
+ * thread itself is looking for work then). */
+static void spurs_lane_late(u32 wid)
+{
+    struct LanePool* lp = s_lp_all[wid];
+    if (!lp || !lp->open) return;
+    AcquireSRWLockExclusive(&lp->lk);
+    if (lp->open) { lp->late++; WakeAllConditionVariable(&lp->cv_go); WakeAllConditionVariable(&lp->cv_done); }
+    ReleaseSRWLockExclusive(&lp->lk);
+}
+/* Join a pass: called with lp->lk held, returns with it held and the pass closed. While it waits, the kernel's own lane
+ * answers LANE_LATE_US calls too. Returns the polls of those extra runs. */
+static unsigned spurs_lane_join(struct LanePool* lp, u32 tgt, long* late_seen, spu_lifted_entry_fn fn, int image_id,
+                                const uint8_t* pm, uint32_t sz, uint64_t arg, u32 wid, u32 ea, u32 lane)
+{
+    extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+    unsigned sum = 0;
+    while (lp->done < (long)tgt) {
+        if (lp->late != *late_seen) {
+            *late_seen = lp->late;
+            ReleaseSRWLockExclusive(&lp->lk);
+            spurs_lane_run_chain(lp, fn, image_id, pm, sz, arg, wid, ea, lane);
+            sum += g_spurs_pm_polls;
+            AcquireSRWLockExclusive(&lp->lk);
+            continue;
+        }
+        SleepConditionVariableSRW(&lp->cv_done, &lp->lk, INFINITE, 0);
+    }
+    lp->open = 0;
+    return sum;
 }
 /* Run ONE lane (sn) of a PAR workload on this thread; if it finds work, the other
  * lanes join in (see above). Returns the summed polls. */
@@ -3159,13 +3252,14 @@ static unsigned spurs_run_lane_kickable(u32 wid, u32 nl, u32 sn, spu_lifted_entr
     g_spurs_pm_poll_hook = spurs_par_kick_cb;
     spurs_lane_run_chain(lp, fn, image_id, pm, sz, arg, wid, ea, sn);   /* v97f: was one run */
     g_spurs_pm_poll_hook = 0;
+    const long late0 = lp->late;   /* LANE_LATE_US: calls from before this lane ran dry are stale */
     unsigned sum = g_spurs_pm_polls;
     if (t_kicked) {
         const long kw = t_kick_w; const u32 tgt = kw ? (u32)kw : lp->nworkers;   /* v242A V242A_WIDTH */
         if (kw) { g_spurs_pm_poll_hook = 0; sum += v242a_kernel_extra(lp, kw, sn, fn, image_id, pm, sz, arg, wid, ea); }
-        if ((u32)lp->done < tgt) { int su = spurs_lane_spin_us(); if (su) spurs_lane_spin(&lp->done, (long)tgt, 0, su); }   /* v96a */
+        if (lp->done < (long)tgt) { int su = spurs_lane_spin_us(); if (su) spurs_lane_spin(&lp->done, (long)tgt, 0, su); }   /* v96a */
         AcquireSRWLockExclusive(&lp->lk);
-        while ((u32)lp->done < tgt) SleepConditionVariableSRW(&lp->cv_done, &lp->lk, INFINITE, 0);
+        { long ls = late0; sum += spurs_lane_join(lp, tgt, &ls, fn, image_id, pm, sz, arg, wid, ea, sn); }
         for (u32 i = 0; i < tgt; i++) { sum += lp->polls[i]; g_spu_spin_polls += lp->spin[i]; }
         if (spurs_stats_on()) lp->st_kicks++;
         ReleaseSRWLockExclusive(&lp->lk);
@@ -3185,7 +3279,7 @@ static unsigned spurs_run_lanes_parallel(u32 wid, u32 nl, spu_lifted_entry_fn fn
     lp->job.fn = fn; lp->job.image_id = image_id; lp->job.pm = pm; lp->job.pm_size = sz;
     lp->job.arg = arg; lp->job.wid = wid; lp->job.ea = ea; lp->job.spu_num = 0;
     const long pw = v242a_width_set(lp);   /* v242A V242A_WIDTH */
-    lp->done = 0; lp->gen++; lp->kick_tsc = __rdtsc();
+    lp->done = 0; lp->gen++; lp->open = 1; lp->kick_tsc = __rdtsc();
     WakeAllConditionVariable(&lp->cv_go);
     ReleaseSRWLockExclusive(&lp->lk);
     extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
@@ -3193,19 +3287,20 @@ static unsigned spurs_run_lanes_parallel(u32 wid, u32 nl, spu_lifted_entry_fn fn
     LARGE_INTEGER q0, q1; if (stats) QueryPerformanceCounter(&q0);
     spurs_lane_run_chain(lp, fn, image_id, pm, sz, arg, wid, ea, 0);   /* v97f: was one run */
     if (stats) QueryPerformanceCounter(&q1);
+    const long late0 = lp->late;   /* LANE_LATE_US: calls from before this lane ran dry are stale */
     unsigned sum = g_spurs_pm_polls;
     const unsigned k0_polls = g_spurs_pm_polls;   /* v242A: lane 0's own polls (stats below) */
     const u32 tgt = pw ? (u32)pw : lp->nworkers;   /* v242A V242A_WIDTH join target */
     if (pw) sum += v242a_kernel_extra(lp, pw, 0, fn, image_id, pm, sz, arg, wid, ea);
     unsigned long long jw0 = spu_laneprof_on() ? __rdtsc() : 0;   /* v96a: kernel lane done -> all lanes done */
-    if ((u32)lp->done < tgt) { int su = spurs_lane_spin_us(); if (su) spurs_lane_spin(&lp->done, (long)tgt, 0, su); }   /* v96a */
+    if (lp->done < (long)tgt) { int su = spurs_lane_spin_us(); if (su) spurs_lane_spin(&lp->done, (long)tgt, 0, su); }   /* v96a */
     AcquireSRWLockExclusive(&lp->lk);
     if (stats) {
         lp->st_ms_q[0] += q1.QuadPart - q0.QuadPart;
         if (pw ? k0_polls : g_spurs_pm_polls) lp->st_busy[0]++;
         lp->st_runs++;
     }
-    while ((u32)lp->done < tgt) SleepConditionVariableSRW(&lp->cv_done, &lp->lk, INFINITE, 0);
+    { long ls = late0; sum += spurs_lane_join(lp, tgt, &ls, fn, image_id, pm, sz, arg, wid, ea, 0); }
     for (u32 i = 0; i < tgt; i++) { sum += lp->polls[i]; g_spu_spin_polls += lp->spin[i]; }
     ReleaseSRWLockExclusive(&lp->lk);
     if (jw0 && wid < 16) {
@@ -3456,7 +3551,9 @@ static long long tw_now_us(void)
  * waits / ms / >=100 us waits / max per wid every 10 s with [TASKWAIT]. LANEPROF=0 -> off. */
 #include "../../runtime/ppu/ppu_context.h"
 extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+int ps3_cur_ppu(uint32_t* lr) { ppu_context* c = g_active_ctx; if (!c) return -1; *lr = (uint32_t)c->lr; return (int)c->thread_id; }   /* local W0WP */
 static SPU_PM_TLS int t_tw_wid = -1;
+static SPU_PM_TLS u32 t_tw_obj = 0;   /* v248: waited object for ps3_taskwait_begin_obj (0 = read guest r30) */
 static long long s_tww_n[17], s_tww_us[17], s_tww_long[17], s_tww_max[17];
 /* v241A [TWSPLIT] (with LANEPROF): how much of each workload's PPU wait is idle re-polling (consecutive ps3_taskwait_spin
  * calls <= 6 us apart = a rescan that found nothing to do) vs PPU work inside the wait loop (item updates that kick the
@@ -3482,7 +3579,7 @@ static int tw_wid_of_wait(void)
 {
     ppu_context* c = g_active_ctx;
     if (!c) return 16;
-    const u32 obj = (u32)c->gpr[30];
+    const u32 obj = t_tw_obj ? t_tw_obj : (u32)c->gpr[30];
     if (!obj || obj >= 0xF0000000u) return 16;
     const u32 base = vm_read32(obj);
     static volatile u32 s_last_base = 0; static volatile int s_last_wid = 16;
@@ -3805,8 +3902,242 @@ static inline void w16p_end(void) { if (s_w16p_mode > 0 && g_active_ctx && g_act
 static inline void w16p_begin(int wid) { (void)wid; }
 static inline void w16p_end(void) {}
 #endif
+/* local JOBOV=1: frame-overlap sizing. The frame loop func_00192C90 waits at 0x192D88 (func_002CEFD8, lr 0x2CF004)
+ * for the render workloads w5-w9, then for w1 (func_001164E8, lr 0x116568), then runs the game update. Phase 1 (R) =
+ * from the first render-barrier wait to the end of the w1 wait: lanes mark the pages w5-w9 / w1 jobs GET
+ * (spu_channels.c). Phase 2 (U) = from there to the next barrier: GetWriteWatch gives the pages anybody wrote. The
+ * overlap R & W is what a snapshot of the jobs' inputs would have to cover for main to run the update during R. */
+extern volatile int g_jobov_phase; extern uint8_t g_jobov_rd[2][1u << 17]; extern volatile long long g_jobov_bytes[2], g_jobov_gets[2];
+static int s_jobov = -1;
+static int jobov_on(void)
+{
+    if (__builtin_expect(s_jobov < 0, 0)) { s_jobov = getenv("JOBOV") ? 1 : 0;
+        if (s_jobov) fprintf(stderr, "[JOBOV] frame-overlap sizing on (needs the write-watched reservation)\n"); }
+    return s_jobov;
+}
+static PVOID* s_jo_buf; static const ULONG_PTR s_jo_cap = 1u << 20;
+static struct { long fr; double rp[3], rb[2], rg[2], wp, ov[3]; uint64_t t; } s_jo;
+static uint64_t s_jo_tr;
+static ULONG_PTR jobov_ww(void)
+{
+    if (!s_jo_buf) s_jo_buf = (PVOID*)malloc(sizeof(PVOID) * s_jo_cap);
+    ULONG_PTR n = s_jo_cap; DWORD gran = 0;
+    if (!s_jo_buf || GetWriteWatch(WRITE_WATCH_FLAG_RESET, vm_base, (SIZE_T)0x100000000ull, s_jo_buf, &n, &gran)) return (ULONG_PTR)-1;
+    return n;
+}
+static void jobov_unlock_all(void); static void jobov_report2(long fr);
+static void jobov_rstart(void)
+{
+    if (g_jobov_phase == 2) {   /* close the frame: W = pages written during U */
+        jobov_unlock_all();
+        const ULONG_PTR n = jobov_ww();
+        if (n != (ULONG_PTR)-1) {
+            long rp0 = 0, rp1 = 0, rpu = 0, ov0 = 0, ov1 = 0, ovu = 0;
+            for (size_t i = 0; i < sizeof g_jobov_rd[0]; i++) { const uint8_t a = g_jobov_rd[0][i], b = g_jobov_rd[1][i];
+                rp0 += __builtin_popcount(a); rp1 += __builtin_popcount(b); rpu += __builtin_popcount(a | b); }
+            static int s_dump = 0; int dump = 0;
+            if (s_dump < 3 && s_jo.fr == 120) { dump = 1; s_dump++; fprintf(stderr, "[JOBOV] sample frame: written pages the jobs read (runs of 4 KB pages: ea, pages, group r=render 1=w1 b=both)\n"); }
+            uint32_t run_a = 0, run_n = 0; int run_g = 0;
+            for (ULONG_PTR i = 0; i < n; i++) {
+                const uint32_t p = (uint32_t)(((uint8_t*)s_jo_buf[i] - vm_base) >> 12);
+                const int a = g_jobov_rd[0][p >> 3] >> (p & 7) & 1, b = g_jobov_rd[1][p >> 3] >> (p & 7) & 1;
+                ov0 += a; ov1 += b; ovu += a | b;
+                if (dump && (a | b)) { const int g = a && b ? 3 : a ? 1 : 2;
+                    if (run_n && p == run_a + run_n && g == run_g) run_n++;
+                    else { if (run_n >= 4) fprintf(stderr, "  %08X %5u %c\n", run_a << 12, run_n, " r1b"[run_g]); run_a = p; run_n = 1; run_g = g; } }
+            }
+            if (dump && run_n >= 4) fprintf(stderr, "  %08X %5u %c\n", run_a << 12, run_n, " r1b"[run_g]);
+            s_jo.fr++; s_jo.rp[0] += rp0; s_jo.rp[1] += rp1; s_jo.rp[2] += rpu; s_jo.wp += (double)n;
+            s_jo.ov[0] += ov0; s_jo.ov[1] += ov1; s_jo.ov[2] += ovu;
+            s_jo.rb[0] += (double)g_jobov_bytes[0]; s_jo.rb[1] += (double)g_jobov_bytes[1];
+            s_jo.rg[0] += (double)g_jobov_gets[0]; s_jo.rg[1] += (double)g_jobov_gets[1];
+        }
+        const uint64_t now = GetTickCount64();
+        if (!s_jo_tr) s_jo_tr = now;
+        if (now - s_jo_tr >= 5000 && s_jo.fr) {
+            const double f = (double)s_jo.fr, kb = 4.0 / f;
+            fprintf(stderr, "[JOBOV] %ld frames: jobs read during the barrier (KB/frame, unique 4K pages) render %.0f, w1 %.0f, union %.0f;"
+                    " GET bytes/frame render %.0f KB (%.0f GETs), w1 %.0f KB (%.0f GETs); written during update %.0f KB;"
+                    " read AND later written: render %.0f, w1 %.0f, union %.0f KB/frame\n", s_jo.fr,
+                    s_jo.rp[0] * kb, s_jo.rp[1] * kb, s_jo.rp[2] * kb, s_jo.rb[0] / f / 1024, s_jo.rg[0] / f,
+                    s_jo.rb[1] / f / 1024, s_jo.rg[1] / f, s_jo.wp * kb, s_jo.ov[0] * kb, s_jo.ov[1] * kb, s_jo.ov[2] * kb);
+            jobov_report2(s_jo.fr);
+            memset(&s_jo, 0, sizeof s_jo); s_jo_tr = now; s_jo.fr = 0;
+        }
+    }
+    memset(g_jobov_rd, 0, sizeof g_jobov_rd);
+    g_jobov_bytes[0] = g_jobov_bytes[1] = g_jobov_gets[0] = g_jobov_gets[1] = 0;
+    g_jobov_phase = 1;
+}
+/* JOBOV part 2: at the start of the update, the pages the render jobs / w1 PUT during the barrier are made
+ * PAGE_NOACCESS; the first touch of each (jobov_veh, registered first) unlocks it and is counted by thread (main =
+ * guest thread 1, with its guest lr) and access (read / write). Still-locked pages are unlocked at the next barrier. */
+extern uint8_t g_jobov_wr[2][1u << 17];
+static volatile uint8_t* s_jo_prot;   /* per 4K page: 0 none, 1|2 = locked (group bits), 0x80 = being unlocked */
+static volatile long long s_jo_ft[2][2][3];   /* [main?][write?][group: render, w1, both] */
+static volatile long long s_jo_locked, s_jo_lockruns;
+static long s_jo_vs[3][2];   /* JOBOV part 3 */
+#define JO_LR_N 4096
+static volatile u32 s_jo_lr[JO_LR_N]; static volatile LONG s_jo_lrn[JO_LR_N];
+/* JOBOV_IN=1 (part 4): also make the pages the render jobs / w1 GET during the barrier (g_jobov_rd) read-only for
+ * the update; a write to one is the update overwriting a job input that a pipelined frame would still need.
+ * Counted per frame by thread, with the main thread's guest lr (s_jo_wlr). */
+static volatile u32 s_jo_wlr[JO_LR_N]; static volatile LONG s_jo_wlrn[JO_LR_N];
+static volatile long long s_jo_in_locked, s_jo_in_w[2][3];
+static int s_jo_in = -1;
+static void jo_wlr_note(u32 lr)
+{
+    u32 h = (lr * 2654435761u) >> 20;
+    for (int i = 0; i < 64; i++, h = (h + 1) & (JO_LR_N - 1)) {
+        if (s_jo_wlr[h] == lr) { InterlockedIncrement(&s_jo_wlrn[h]); return; }
+        if (!s_jo_wlr[h] && InterlockedCompareExchange((volatile LONG*)&s_jo_wlr[h], (LONG)lr, 0) == 0) { InterlockedIncrement(&s_jo_wlrn[h]); return; }
+        if (s_jo_wlr[h] == lr) { InterlockedIncrement(&s_jo_wlrn[h]); return; }
+    }
+}
+static void jo_lr_note(u32 lr)
+{
+    u32 h = (lr * 2654435761u) >> 20;
+    for (int i = 0; i < 64; i++, h = (h + 1) & (JO_LR_N - 1)) {
+        if (s_jo_lr[h] == lr) { InterlockedIncrement(&s_jo_lrn[h]); return; }
+        if (!s_jo_lr[h] && InterlockedCompareExchange((volatile LONG*)&s_jo_lr[h], (LONG)lr, 0) == 0) { InterlockedIncrement(&s_jo_lrn[h]); return; }
+        if (s_jo_lr[h] == lr) { InterlockedIncrement(&s_jo_lrn[h]); return; }
+    }
+}
+static LONG WINAPI jobov_veh(EXCEPTION_POINTERS* ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !s_jo_prot) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t f = ep->ExceptionRecord->ExceptionInformation[1], base = (uintptr_t)vm_base;
+    if (f < base || f >= base + 0x100000000ull) return EXCEPTION_CONTINUE_SEARCH;
+    const u32 p = (u32)((f - base) >> 12);
+    const uint8_t v = s_jo_prot[p];
+    if (!v) return EXCEPTION_CONTINUE_SEARCH;
+    if (v & 0x80) return EXCEPTION_CONTINUE_EXECUTION;   /* another thread is unlocking it */
+    uint8_t exp = v; if (!__atomic_compare_exchange_n((uint8_t*)&s_jo_prot[p], &exp, (uint8_t)(0x80 | v), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EXCEPTION_CONTINUE_EXECUTION;
+    DWORD old; VirtualProtect(vm_base + ((size_t)p << 12), 4096, PAGE_READWRITE, &old);
+    const int mainth = g_active_ctx && g_active_ctx->thread_id == 1, wr = ep->ExceptionRecord->ExceptionInformation[0] != 0;
+    if (v & 3) {
+        InterlockedIncrement64(&s_jo_ft[mainth][wr][(v & 3) - 1]);
+        if (mainth && !wr) jo_lr_note((u32)g_active_ctx->lr);
+    }
+    if ((v & 12) && wr) {   /* part 4: a write to a job input page */
+        InterlockedIncrement64(&s_jo_in_w[mainth][((v >> 2) & 3) - 1]);
+        if (mainth) jo_wlr_note((u32)g_active_ctx->lr);
+    }
+    s_jo_prot[p] = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void jobov_unlock_all(void)
+{
+    if (!s_jo_prot) return;
+    for (u32 p = 0; p < (1u << 20); ) {
+        if (!s_jo_prot[p] || (s_jo_prot[p] & 0x80)) { p++; continue; }
+        u32 e = p; while (e < (1u << 20) && s_jo_prot[e] && !(s_jo_prot[e] & 0x80)) e++;
+        DWORD old; VirtualProtect(vm_base + ((size_t)p << 12), (SIZE_T)(e - p) << 12, PAGE_READWRITE, &old);
+        for (u32 i = p; i < e; i++) s_jo_prot[i] = 0;
+        p = e;
+    }
+}
+static void jobov_lock(void)
+{
+    if (!s_jo_prot) { s_jo_prot = (volatile uint8_t*)calloc(1u << 20, 1); AddVectoredExceptionHandler(1, jobov_veh);
+        fprintf(stderr, "[JOBOV] page-lock check of job outputs on\n"); }
+    if (!s_jo_prot) return;
+    if (s_jo_in < 0) { s_jo_in = getenv("JOBOV_IN") ? 1 : 0; if (s_jo_in) fprintf(stderr, "[JOBOV4] job-input write check on\n"); }
+    for (u32 i = 0; i < (1u << 17); i++) {
+        const uint8_t a = g_jobov_wr[0][i], b = g_jobov_wr[1][i];
+        const uint8_t c = s_jo_in ? g_jobov_rd[0][i] : 0, d = s_jo_in ? g_jobov_rd[1][i] : 0;
+        if (!(a | b | c | d)) continue;
+        for (int k = 0; k < 8; k++) { const int g = (a >> k & 1) | ((b >> k & 1) << 1) | ((c >> k & 1) << 2) | ((d >> k & 1) << 3); if (g) s_jo_prot[i * 8 + k] = (uint8_t)g; }
+    }
+    for (u32 p = 0; p < (1u << 20); ) {
+        if (!s_jo_prot[p]) { p++; continue; }
+        const int ro = !(s_jo_prot[p] & 3);   /* input-only pages: read-only; any output page: no access */
+        u32 e = p; while (e < (1u << 20) && s_jo_prot[e] && !(s_jo_prot[e] & 3) == ro) e++;
+        DWORD old;
+        if (!VirtualProtect(vm_base + ((size_t)p << 12), (SIZE_T)(e - p) << 12, ro ? PAGE_READONLY : PAGE_NOACCESS, &old)) for (u32 i = p; i < e; i++) s_jo_prot[i] = 0;
+        else if (ro) s_jo_in_locked += e - p;
+        else { s_jo_locked += e - p; s_jo_lockruns++; }
+        p = e;
+    }
+    memset(g_jobov_wr, 0, sizeof g_jobov_wr);
+}
+static void jobov_report2(long fr)
+{
+    const double f = (double)fr;
+    fprintf(stderr, "[JOBOV2] %ld frames: job-output pages locked %.0f KB/frame (%.0f runs); first touches per frame (render, w1, both):"
+            " MAIN read %.1f %.1f %.1f, MAIN write %.1f %.1f %.1f, other threads read %.1f %.1f %.1f, write %.1f %.1f %.1f\n",
+            fr, (double)s_jo_locked * 4 / f, (double)s_jo_lockruns / f,
+            s_jo_ft[1][0][0] / f, s_jo_ft[1][0][1] / f, s_jo_ft[1][0][2] / f, s_jo_ft[1][1][0] / f, s_jo_ft[1][1][1] / f, s_jo_ft[1][1][2] / f,
+            s_jo_ft[0][0][0] / f, s_jo_ft[0][0][1] / f, s_jo_ft[0][0][2] / f, s_jo_ft[0][1][0] / f, s_jo_ft[0][1][1] / f, s_jo_ft[0][1][2] / f);
+    fprintf(stderr, "[JOBOV3] render-view list non-empty: after drain %ld/%ld, after update %ld/%ld, at next barrier %ld/%ld\n",
+            s_jo_vs[0][1], s_jo_vs[0][0], s_jo_vs[1][1], s_jo_vs[1][0], s_jo_vs[2][1], s_jo_vs[2][0]);
+    memset(s_jo_vs, 0, sizeof s_jo_vs);
+    if (s_jo_in > 0) {
+        fprintf(stderr, "[JOBOV4] %ld frames: job-input pages read-only during the update %.0f KB/frame; writes per frame (render, w1, both):"
+                " MAIN %.1f %.1f %.1f, other threads %.1f %.1f %.1f\n", fr, (double)s_jo_in_locked * 4 / f,
+                s_jo_in_w[1][0] / f, s_jo_in_w[1][1] / f, s_jo_in_w[1][2] / f, s_jo_in_w[0][0] / f, s_jo_in_w[0][1] / f, s_jo_in_w[0][2] / f);
+        s_jo_in_locked = 0; memset((void*)s_jo_in_w, 0, sizeof s_jo_in_w);
+        u32 wt[12] = {0}; long wn[12] = {0};
+        for (int h = 0; h < JO_LR_N; h++) { const long n = s_jo_wlrn[h]; if (!n) continue;
+            for (int i = 0; i < 12; i++) if (n > wn[i]) { for (int j = 11; j > i; j--) { wt[j] = wt[j - 1]; wn[j] = wn[j - 1]; } wt[i] = s_jo_wlr[h]; wn[i] = n; break; } }
+        if (wn[0]) { fprintf(stderr, "[JOBOV4] MAIN input writes so far by guest lr:"); for (int i = 0; i < 12 && wn[i]; i++) fprintf(stderr, " %08X:%ld", wt[i], wn[i]); fprintf(stderr, "\n"); }
+    }
+    memset((void*)s_jo_ft, 0, sizeof s_jo_ft); s_jo_locked = s_jo_lockruns = 0;
+    u32 top[8] = {0}; long topn[8] = {0};
+    for (int h = 0; h < JO_LR_N; h++) { const long n = s_jo_lrn[h]; if (!n) continue;
+        for (int i = 0; i < 8; i++) if (n > topn[i]) { for (int j = 7; j > i; j--) { top[j] = top[j - 1]; topn[j] = topn[j - 1]; } top[i] = s_jo_lr[h]; topn[i] = n; break; } }
+    if (topn[0]) { fprintf(stderr, "[JOBOV2] MAIN read first touches so far by guest lr:"); for (int i = 0; i < 8 && topn[i]; i++) fprintf(stderr, " %08X:%ld", top[i], topn[i]); fprintf(stderr, "\n"); }
+}
+/* JOBOV part 3: the render-view list func_000B20D0 drains (head = [[[TOC-0x7E98]-0x7FA4]+0x10000-0x4834]).
+ * Sampled at A = end of the w1 wait (after the drain), B = start of the w16 wait at 0x192F4C (after the update),
+ * C = the next render barrier (before the drain). */
+static void jo_views(int at)
+{
+    const u32 t = vm_read32(0x0078BFC0u - 0x7E98u); if (!t) return;
+    const u32 g = vm_read32(t - 0x7FA4u); if (!g) return;
+    const u32 h = vm_read32(g + 0x10000u - 0x4834u);
+    s_jo_vs[at][0]++; if (h) s_jo_vs[at][1]++;
+}
+static void jobov_ustart(void) { g_jobov_phase = 0; (void)jobov_ww(); jobov_lock(); jo_views(0); g_jobov_phase = 2; }
+static SPU_PM_TLS u32 t_jobov_lr;
+static u32 tw_lr1(void)
+{
+    ppu_context* c = g_active_ctx; if (!c) return 0;
+    u32 sp = (u32)c->gpr[1];
+    if (!sp || sp >= 0xF0000000u || (sp & 7)) return 0;
+    sp = (u32)vm_read64(sp);
+    if (!sp || sp >= 0xF0000000u || (sp & 7)) return 0;
+    return (u32)vm_read64(sp + 16);
+}
+static SPU_PM_TLS uint64_t t_ft_tw0; static SPU_PM_TLS int t_ft_tww;   /* PS3_FTRACE */
+static SPU_PM_TLS u32 t_ft_lr[3];   /* PS3_FTRACE: guest return addresses of the wait's callers (back-chain walk) */
+static void tw_ft_stack(void)
+{
+    t_ft_lr[0] = t_ft_lr[1] = t_ft_lr[2] = 0;
+    ppu_context* c = g_active_ctx;
+    if (!c) return;
+    u32 sp = (u32)c->gpr[1];
+    for (int i = 0; i < 3; i++) {
+        if (!sp || sp >= 0xF0000000u || (sp & 7)) return;
+        sp = (u32)vm_read64(sp);
+        if (!sp || sp >= 0xF0000000u || (sp & 7)) return;
+        t_ft_lr[i] = (u32)vm_read64(sp + 16);
+    }
+}
+void ps3_cntw_phase(int ph); int ps3_cntw_armed(void);   /* CNTW phases */
+int ps3_kmap_on(void); void ps3_kmap_kick(int wid, u32 value);   /* KICKMAP */
+static int dw_on(void); static void dw_wait(int end, u32 lr, int wid);   /* DRAINW */
 void ps3_taskwait_begin(void)
 {
+    if (__builtin_expect(ps3_cntw_armed() || ps3_kmap_on(), 0) && g_active_ctx && g_active_ctx->thread_id == 1) { tw_ft_stack();
+        if (t_ft_lr[0] == 0x2CF004u && t_ft_lr[1] == 0xB2168u) ps3_cntw_phase(1); else if (t_ft_lr[0] == 0x116568u) ps3_cntw_phase(2); else if (t_ft_lr[0] == 0x192F4Cu) ps3_cntw_phase(4); }
+    if (__builtin_expect(dw_on(), 0) && g_active_ctx && g_active_ctx->thread_id == 1) { tw_ft_stack(); dw_wait(0, t_ft_lr[0] == 0x2CF004u && t_ft_lr[1] != 0xB2168u ? 1u : t_ft_lr[0], tw_wid_of_wait()); }
+    if (PS3_FT_ON()) { t_ft_tw0 = ps3_ft_now(); t_ft_tww = tw_wid_of_wait(); if (t_ft_tww < 0 || t_ft_tww > 16) t_ft_tww = 16; tw_ft_stack(); } else t_ft_tw0 = 0;
+    if (__builtin_expect(s_jobov != 0, 0) && jobov_on() && g_active_ctx && g_active_ctx->thread_id == 1) {   /* local JOBOV */
+        t_jobov_lr = tw_lr1();
+        if (t_jobov_lr == 0x2CF004u && g_jobov_phase != 1) { const int w = tw_wid_of_wait(); if (w >= 5 && w <= 9) { jo_views(2); jobov_rstart(); } }
+        if (t_jobov_lr == 0x192F4Cu && g_jobov_phase == 2) jo_views(1);
+    }
     bj_begin();   /* v202 */
     fr_start();   /* v113 */
     t_tw_t0 = tw_now_us();
@@ -3831,9 +4162,38 @@ void ps3_taskwait_begin(void)
         t_tw_event_wid = (w < 16 && taskwait_event_active()) ? w : -1;
         if (w < 16 && v221a_on() && v221a_env(0)) (void)ps3_spurs_kick_wid(w);   /* v221A: owners of w only */
         else ps3_spurs_kick();
+        if (w < 16) spurs_lane_poke(w);   /* v248 */
     }
     if (spurs_tw_sweep_on()) { InterlockedIncrement(&g_spurs_ppu_tw); t_tw_marked |= 2; }
     if (spurs_taskwait_mode()) { InterlockedIncrement(&g_spurs_ppu_waiting); t_tw_marked |= 1; ps3_spurs_kick(); }
+}
+/* v248: task-wait hooks for the usleep(1) poll func_002CFFE0 (hand patch); TASKWAIT2=0 = off */
+int ps3_taskwait2_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("TASKWAIT2"); on = (e && *e == '0') ? 0 : 1;
+        fprintf(stderr, "[spurs-kern] v248 TASKWAIT2=%d (task-wait hooks on the usleep job poll, lr 002D0054)\n", on); }
+    return on;
+}
+void ps3_taskwait_begin_obj(u32 obj)
+{
+    t_tw_obj = obj;
+    ps3_taskwait_begin();
+    t_tw_obj = 0;
+}
+static SPU_PM_TLS int t_late; static SPU_PM_TLS long long t_late_next;
+/* From sys_timer_usleep for sleeps of 1 us (the job-completion poll at lr 002D0054). */
+void ps3_taskwait_late(void)
+{
+    const int us = lane_late_us();
+    if (t_tw_bw != 0 || !us) return;   /* not in a wait on w0 */
+    const long long now = tw_now_us();
+    if (now - t_tw_t0 < us || (t_late && now < t_late_next)) return;
+    if (!t_late) { t_late = 1; InterlockedIncrement(&s_late_waits); }
+    t_late_next = now + 200;
+    spurs_lane_late(0);
+    if ((InterlockedIncrement(&s_late_pokes) & 0x3FF) == 0)
+        fprintf(stderr, "[LATE] %ld long w0 waits, %ld lane wake-ups\n", s_late_waits, s_late_pokes);
 }
 void ps3_taskwait_spin(void)
 {
@@ -3873,10 +4233,23 @@ void ps3_taskwait_spin(void)
         t_tw_adapt_pauses += extra;
     }
 }
+static __attribute__((noinline)) void tw_ft_spans(uint32_t tid, uint64_t t1)
+{
+    if (g_ps3_ft.jobs && (uint32_t)t_ft_tww + 1u == g_ps3_ft.jobs && t1 - t_ft_tw0 < 5000u) return;   /* PS3_FTRACE_JOBS: returned at once */
+    ps3_ft_span(PS3_FT_MAIN_WAIT, tid, (uint32_t)t_ft_tww, t_ft_lr[0], t_ft_tw0, t1);
+    ps3_ft_span(PS3_FT_WAIT_STACK, tid, t_ft_lr[1], t_ft_lr[2], t_ft_tw0, t1);
+}
 void ps3_taskwait_end(void)
 {
+    if (__builtin_expect(ps3_cntw_armed() || ps3_kmap_on(), 0) && g_active_ctx && g_active_ctx->thread_id == 1) { const u32 l = tw_lr1();
+        if (l == 0x116568u) ps3_cntw_phase(3); else if (l == 0x192F4Cu) ps3_cntw_phase(5); }
+    if (__builtin_expect(dw_on(), 0) && g_active_ctx && g_active_ctx->thread_id == 1) dw_wait(1, tw_lr1(), -1);
+    if (t_ft_tw0) { const uint64_t t1 = ps3_ft_now(); const uint32_t tid = g_active_ctx ? (uint32_t)g_active_ctx->thread_id : 999u;
+        tw_ft_spans(tid, t1); t_ft_tw0 = 0; }
+    if (t_jobov_lr) { if (t_jobov_lr == 0x116568u && g_jobov_phase == 1) jobov_ustart(); t_jobov_lr = 0; }   /* local JOBOV */
     w16p_end();   /* v241A W16PROF */
     if (t_tw_bw >= 0) { InterlockedDecrement(&g_tw_wid_n[t_tw_bw]); t_tw_bw = -1; }   /* v132 */
+    t_late = 0;   /* LANE_LATE_US */
     if (t_tw_marked & 1) InterlockedDecrement(&g_spurs_ppu_waiting);
     if (t_tw_marked & 2) InterlockedDecrement(&g_spurs_ppu_tw);
     g_spurs_tw_open_us = 0;
@@ -4443,7 +4816,8 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                     if (s_seq < 0) { const char* e = getenv("SPURS_SEQ_LANES"); s_seq = (e && *e == '0') ? 0 : 1; }
                     u32 nl = s_seq ? si->nspus : 1u;
                     if (nl < 1) nl = 1;
-                    if (nl > 6) nl = 6;
+                    { static int s_lcap = 0; if (!s_lcap) { const char* e = getenv("SPURS_NSPUS"); const int n = e ? atoi(e) : 0; s_lcap = n > 6 && n <= CELL_SPURS_MAX_SPU ? n : 6; }
+                      if (nl > (u32)s_lcap) nl = (u32)s_lcap; }   /* was a fixed 6; SPURS_NSPUS raises it */
                     const int parallel_sweep = spurs_parallel_sweep_allowed(wid, nl, maxcont);
                     /* v29: g_spurs_pm_polls is reset at the start of EVERY lane's run, so
                      * after this loop it only described the LAST lane: a workload whose work
@@ -4608,6 +4982,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                                                 stl_t(), sl2, wid, idle_ms, s_stl_chg[sl2][wid], tw0 ? (now_us - tw0) / 1000.0 : 0.0,
                                                 mode == 2 ? "log only (SPURS_STALL_MODE=2)" : (mode == 4 && twl) ? "no restart (v100: PPU wait < SPURS_STALL_HARD_MS)" : "no restart (no stuck PPU wait)", s_skip_n);
                                     if (!tw0) { extern void ps3_freeze_note_spurs_idle(int, unsigned); ps3_freeze_note_spurs_idle(sl2, wid); }   /* v98b FREEZE */
+                                    { extern void ps3_jh_dump_all(void); ps3_jh_dump_all(); }   /* local JOBHIST */
                                 }
                             }
                         }
@@ -4631,8 +5006,11 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
     *(vm_base + (u32)(uintptr_t)spurs + SPURS_WKL_READY1 + wid) = (u8)value;
     if (wid < 16) {   /* v221A V221A_RCS: the kernel that owns wid sees the new ready count now, not after its nap */
         InterlockedIncrement(&s_rcs_n[wid]);
+        if (value) { extern __declspec(thread) long t_pipe_kicks[16]; t_pipe_kicks[wid]++; }   /* PIPE: kicks by this thread (ps3_pipe_kicks) */
+        if (__builtin_expect(ps3_kmap_on(), 0)) ps3_kmap_kick((int)wid, value);
         if ((int)wid == bjc_wid() && bj_on() && bjev_on()) { const unsigned long long t = __rdtsc(); bjev_add(t, t, -1, (int)value, 2); }   /* v241A */
         if (value && v221a_on() && v221a_env(2)) { const long k = ps3_spurs_kick_wid((int)wid); if (k) InterlockedExchangeAdd(&s_rcs_woke, k); }
+        if (value) spurs_lane_poke((int)wid);   /* v248 */
     }
     {   static int _n = 0;
         if (_n < 32)
@@ -6249,6 +6627,8 @@ static int fios_hle_try(uint32_t q, uint32_t data)
             if (got < (int)(skip + n)) why = got < 0 ? "inflate failed" : "inflate short";
             else {
                 memcpy(vm_base + dst, t_buf + skip, n);
+                { extern uint32_t* volatile g_texsf_pg; void texsf_note(uint32_t, uint32_t);   /* local TEX_SF: streamed textures arrive here */
+                  if (g_texsf_pg) texsf_note(dst, n); }
                 atomic_thread_fence(memory_order_seq_cst);
                 vm_write32(st & ~3u, 0);                   /* busy word 1 -> 0 */
                 spurs_ef_set_from_spu(ef, (u16)bits);      /* wake the mediathread */
@@ -6345,3 +6725,429 @@ s32 cellSpursLFQueueAttachLv2EventQueue(u64 queue_ea)
     if ((_n < 8 && _n++ < 8)) printf("[cellSpurs] LFQueueAttachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
 }
+
+/* Frame-overlap prototype (FRAME_OVL=1): the lifted frame loop func_00192C90 (hand patch in
+ * recompiled/ppu_recomp_000.cpp) asks here whether to skip its render-job drain (func_000B20D0) and
+ * w1 wait (func_001164E8) at the loop head; if skipped, they run just before func_00287058 (the w16
+ * stage) after the game update, so the render jobs and w1 overlap the update. Order-only: no copy of
+ * the jobs' inputs yet, so a job can read data the update already changed. */
+static int s_fovl_on = -1, s_fovl_pend[2];
+int ps3_fovl_defer(int which)   /* which: 0 = render drain, 1 = w1 wait; FRAME_OVL bit 1 = render, bit 2 = w1 */
+{
+    if (s_fovl_on < 0) { const char *e = getenv("FRAME_OVL"); s_fovl_on = e ? atoi(e) & 3 : 0; if (s_fovl_on) fprintf(stderr, "[FOVL] frame overlap mask %d (1 = render drain, 2 = w1 wait) after the update\n", s_fovl_on); }
+    if (!(s_fovl_on & (1 << which))) return 0;
+    if (s_fovl_pend[which]) { s_fovl_pend[which] = 0; return 0; }
+    s_fovl_pend[which] = 1; return 1;
+}
+int ps3_fovl_take(int which) { if (!s_fovl_pend[which]) return 0; s_fovl_pend[which] = 0; return 1; }
+
+#ifdef _WIN32
+/* CNTW=1 (2026-12-16, diagnostic): who advances the counter func_001167C4 sleeps on (usleep loop, guest lr 0x116824:
+ * while ((int)(obj->+8 - this->+0x7C) < 0) usleep(5), obj = *(u32*)r28). On the first such sleep the counter's page is
+ * made read-only; each write to the page is single-stepped (trap flag) and, when the counter word changed, the writer
+ * is recorded: PPU guest thread + lr, SPU workload + job overlay, or another host thread. Report every 10 s. */
+extern int spurs_cur_put_tag(void);
+extern unsigned long long ps3_qpc_us(void);
+static volatile u32 s_cw_addr, s_cw_page, s_cw_obj;
+#define CW_N 64
+static __declspec(thread) int t_cw_step; static __declspec(thread) u32 t_cw_old, t_cw_oldp;
+/* phase of main's frame (set from the task-wait hooks): 0 ?, 1 D drain, 2 W1 wait, 3 U update, 4 P w16 wait, 5 T tail */
+static volatile int s_cw_ph; static const char* const s_cw_phn[6] = {"?", "D", "W1", "U", "P", "T"};
+static struct { volatile LONG key; volatile LONG lr; volatile LONG n; volatile LONG ph; long long adv; } s_cw_put[CW_N];
+static volatile long long s_cw_refph[6], s_cw_putph[6];
+static struct { volatile LONG key; volatile LONG lr; volatile LONG n; } s_cw_who[CW_N];
+static volatile LONG s_cw_log, s_cw_pf, s_cw_ch;
+static long long s_cw_sl, s_cw_lag[4];
+static unsigned long long s_cw_rep;
+static u32 cw_rd(u32 a) { return _byteswap_ulong(*(volatile u32*)(vm_base + a)); }
+static void cw_put_note(u32 key, u32 lr, int ph, u32 adv)
+{
+    for (int i = 0; i < CW_N; i++) {
+        if ((u32)s_cw_put[i].key == key && (u32)s_cw_put[i].lr == lr && s_cw_put[i].ph == ph) { InterlockedIncrement(&s_cw_put[i].n); s_cw_put[i].adv += adv; return; }
+        if (!s_cw_put[i].key && InterlockedCompareExchange(&s_cw_put[i].key, (LONG)key, 0) == 0) { s_cw_put[i].lr = (LONG)lr; s_cw_put[i].ph = ph; InterlockedIncrement(&s_cw_put[i].n); s_cw_put[i].adv += adv; return; }
+    }
+}
+void ps3_cntw_phase(int ph) { s_cw_ph = ph; }
+/* PIPE=1 (2026-12-16, prototype): frame pipelining. The frame loop (func_00192C90, hand patch in ppu_recomp_000.cpp)
+ * runs the render drain, w1 wait, list reset and present of frame N after the update of frame N+1, so the render jobs
+ * of N run while N+1 updates. The list reset at the top of the update skips the lists those jobs still run on: the
+ * ones whose workload is in PIPE_WIDS (hex mask, default 0x3E2 = w1, w5..w9). */
+static int s_pipe = -1; static u32 s_pipe_mask;
+int ps3_pipe_on(void)
+{
+    if (s_pipe < 0) { const char* e = getenv("PIPE"); s_pipe = e && *e == '1';
+        const char* m = getenv("PIPE_WIDS"); s_pipe_mask = m && *m ? (u32)strtoul(m, NULL, 16) : 0x3E2u;
+        if (s_pipe) fprintf(stderr, "[PIPE] frame pipelining on, in-flight workloads mask 0x%X\n", s_pipe_mask); }
+    return s_pipe;
+}
+static int s_pipe_early = -1;
+__declspec(thread) long t_pipe_kicks[16];
+long ps3_pipe_kicks(int wid) { return (wid >= 0 && wid < 16) ? t_pipe_kicks[wid] : 0; }   /* PIPE: the calling thread's ReadyCountStore kicks (value != 0) of wid */
+int ps3_pipe_early(void)   /* PIPE_EARLY bits: 1 func_0024EC70, 2 func_0021A020, 4 func_0055D06C keep their place before the update (default 7) */
+{
+    if (s_pipe_early < 0) { const char* e = getenv("PIPE_EARLY"); s_pipe_early = e && *e ? (int)strtol(e, NULL, 0) : 7;
+        fprintf(stderr, "[PIPE] PIPE_EARLY %d\n", s_pipe_early); }
+    return s_pipe_early;
+}
+/* PIPE gate (2026-12-16): pipeline only gameplay frames. On a loading screen the update can fill the GCM command
+ * buffer and wait (func_001167C4, usleep loop) for GPU progress that only the deferred drain/present would submit ->
+ * permanent stall (put == get). Off at the first frame under PIPE_MINDRAWS draws (default 300), on again after
+ * 30 frames in a row at or over it. */
+unsigned rsx_last_frame_draws(void);
+int ps3_pipe_allow(void)
+{
+    static int s_min = -1, s_off, s_on, s_run, s_low; static long s_sw;
+    if (s_min < 0) { const char* e = getenv("PIPE_MINDRAWS"); s_min = e && *e ? atoi(e) : 300; e = getenv("PIPE_OFFDRAWS"); s_off = e && *e ? atoi(e) : 50;
+        fprintf(stderr, "[PIPE] gate: on after 30 frames with >= %d draws, off after 10 frames with < %d (loading screens)\n", s_min, s_off); }
+    if (!s_min) return 1;
+    const unsigned d = rsx_last_frame_draws();
+    if (s_on) {   /* only a real loading screen (a few draws, several frames) switches back: each switch is a risk */
+        if (d < (unsigned)s_off) { if (++s_low >= 10) { s_on = 0; s_run = 0; if (++s_sw <= 40) fprintf(stderr, "[PIPE] gate off (last frame %u draws)\n", d); } }
+        else s_low = 0;
+    } else {
+        if (d >= (unsigned)s_min) { if (++s_run >= 30) { s_on = 1; s_low = 0; if (++s_sw <= 40) fprintf(stderr, "[PIPE] gate on (last frame %u draws)\n", d); } }
+        else s_run = 0;
+    }
+    return s_on;
+}
+volatile int g_pipe_ph;
+/* local W0WP: the 0xD0-block bump allocator (func_002223C4: cursor word at [[[TOC-0x7C8C]-0x7F38]], absolute pointer):
+ * at each phase mark note how far it moved and in which phase interval it went backwards (= reset). 10 s report. */
+static long long s_ca_rst[10][10], s_ca_used[10]; static u32 s_ca_prev; static int s_ca_pph, s_ca_on = -1;
+static void ca_phase(int ph)
+{
+    if (s_ca_on < 0) s_ca_on = getenv("W0WP") ? 1 : 0;
+    if (!s_ca_on) return;
+    const u32 base = vm_read32(0x0078BFC0u - 0x7C8Cu); if (base < 0x10000 || base >= 0xF0000000u) return;
+    const u32 pp = vm_read32(base - 0x7F38u); if (pp < 0x10000 || pp >= 0xF0000000u) return;
+    const u32 cur = vm_read32(pp);
+    if (s_ca_prev) { if (cur < s_ca_prev) s_ca_rst[s_ca_pph][ph]++; else s_ca_used[s_ca_pph] += cur - s_ca_prev; }
+    s_ca_prev = cur; s_ca_pph = ph;
+    static uint64_t t; const uint64_t now = GetTickCount64(); if (!t) t = now;
+    if (now - t >= 10000) { t = now;
+        const u32 q = vm_read32(base - 0x7F3Cu);
+        fprintf(stderr, "[W0WP] alloc cursor ptr %08X = %08X, limit [%08X+0x10] = %08X; bytes allocated after phase:", pp, cur, q, q > 0x10000 ? vm_read32(q + 0x10) : 0);
+        for (int a = 0; a < 10; a++) if (s_ca_used[a]) fprintf(stderr, " ph%d:%lld", a, s_ca_used[a]);
+        fprintf(stderr, "; resets between phases:");
+        for (int a = 0; a < 10; a++) for (int b = 0; b < 10; b++) if (s_ca_rst[a][b]) fprintf(stderr, " ph%d->ph%d:%lld", a, b, s_ca_rst[a][b]);
+        fprintf(stderr, "\n"); memset(s_ca_rst, 0, sizeof s_ca_rst); memset(s_ca_used, 0, sizeof s_ca_used); }
+}
+/* DFREE (local, 2026-12-16): delayed free for the game's 0x190-byte particle object pool. With pipelining, the game
+ * frees these objects (func_0022C0D8) at the top of the frame while last frame's particle (w0) jobs still read them;
+ * the free-list push writes the object's first word and the allocator (func_0022B940) hands the slot out again.
+ * Here a free is queued and pushed to the pool's free list only once it is a frame old and every w0 lane that was
+ * running at free time has left its policy module. Flushed from the pool's own free/alloc calls (same thread as the
+ * game's pool use). DFREE=1 turns it on (with PIPE); off by default: alone it did not stop the particle crash (run dfree1). Stats every 10 s. */
+unsigned ps3_w0_snap(long gen[8]); int ps3_w0_passed(const long gen[8], unsigned m);
+#define DF_N 8192
+static struct { u32 pool, obj; int f0; unsigned m; long gen[8]; } s_df[DF_N];
+static int s_df_h, s_df_t, s_df_on = -1;
+static long long s_df_q, s_df_rel, s_df_forced, s_df_full, s_df_maxq;
+volatile int g_w0wp_frame;
+int ps3_dfree_on(void)
+{
+    if (s_df_on < 0) { const char* e = getenv("DFREE"); s_df_on = (e && *e == '1' && ps3_pipe_on()) ? 1 : 0;
+        fprintf(stderr, "[DFREE] delayed particle free %s\n", s_df_on ? "on" : "off"); }
+    return s_df_on;
+}
+static void df_push(u32 pool, u32 obj)   /* the game's own push: [obj] = head; head = obj */
+{
+    vm_write32(obj, vm_read32(pool + 0x130)); vm_write32(pool + 0x130, obj); s_df_rel++;
+}
+static void df_report(void)
+{
+    static uint64_t t; const uint64_t now = GetTickCount64(); if (!t) t = now; if (now - t < 10000) return; t = now;
+    fprintf(stderr, "[DFREE] 10s: queued %lld, released %lld, max queue %lld, forced early (pool empty) %lld, queue full %lld\n",
+            s_df_q, s_df_rel, s_df_maxq, s_df_forced, s_df_full);
+    s_df_q = s_df_rel = s_df_forced = s_df_full = s_df_maxq = 0;
+}
+static void df_flush(void)
+{
+    while (s_df_h != s_df_t) {
+        const int i = s_df_h % DF_N;
+        if (g_w0wp_frame - s_df[i].f0 < 1 || !ps3_w0_passed(s_df[i].gen, s_df[i].m)) break;   /* FIFO: later ones are younger */
+        df_push(s_df[i].pool, s_df[i].obj); s_df_h++;
+    }
+}
+/* Called by the lifted free instead of its push (count already decremented). */
+void ps3_dfree(u32 pool, u32 obj)
+{
+    df_flush(); df_report();
+    if (s_df_t - s_df_h >= DF_N) { const int i = s_df_h % DF_N; df_push(s_df[i].pool, s_df[i].obj); s_df_h++; s_df_full++; }
+    const int i = s_df_t % DF_N;
+    s_df[i].pool = pool; s_df[i].obj = obj; s_df[i].f0 = g_w0wp_frame; s_df[i].m = ps3_w0_snap(s_df[i].gen); s_df_t++; s_df_q++;
+    if (s_df_t - s_df_h > s_df_maxq) s_df_maxq = s_df_t - s_df_h;
+}
+/* Called at the top of the lifted allocator: release what is safe; if the pool would still be empty, release the oldest. */
+void ps3_dfree_alloc(u32 pool)
+{
+    df_flush();
+    if (!vm_read32(pool + 0x130) && s_df_h != s_df_t) {
+        for (int k = s_df_h; k != s_df_t; k++) { const int i = k % DF_N; if (s_df[i].pool == pool) {   /* oldest of this pool */
+            const u32 o = s_df[i].obj; for (int j = k; j != s_df_h; j--) s_df[j % DF_N] = s_df[(j - 1) % DF_N];
+            s_df_h++; df_push(pool, o); s_df_forced++; break; } }
+    }
+}
+volatile int g_w0wp_bit;
+void ps3_pipe_ph(int ph) { g_pipe_ph = ph; g_w0wp_bit = 0; if (ph == 1) g_w0wp_frame++; ca_phase(ph); }   /* PIPE/DESCCHK: main's frame phase */
+double ps3_pipe_now_ms(void) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return (double)t.QuadPart * 1000.0 / (double)f.QuadPart; }
+int ps3_pipe_list_wid(u32 list)   /* PIPE: the workload a CTaskMgr job list feeds (16 = unknown) */
+{
+    const u32 base = vm_read32(list + 0x24);
+    for (int w = 0; w < 16 && base; w++) {
+        if (!s_workloads[w].in_use) continue;
+        const u64 a = vm_read64(s_workloads[w].spurs_ea + SPURS_WKL_INFO1 + (u32)w * SPURS_WKL_INFO_SZ + 8);
+        if ((u32)a == base || (u32)(a >> 32) == base) return w;
+    }
+    return 16;
+}
+int ps3_pipe_inflight(u32 list)
+{
+    const u32 base = vm_read32(list + 0x24);
+    int wid = 16;
+    for (int w = 0; w < 16 && base; w++) {
+        if (!s_workloads[w].in_use) continue;
+        const u64 a = vm_read64(s_workloads[w].spurs_ea + SPURS_WKL_INFO1 + (u32)w * SPURS_WKL_INFO_SZ + 8);
+        if ((u32)a == base || (u32)(a >> 32) == base) { wid = w; break; }
+    }
+    static u32 seen[64]; static int ns = 0; int i = 0;
+    for (; i < ns; i++) if (seen[i] == list) break;
+    if (i == ns && ns < 64) { seen[ns++] = list; fprintf(stderr, "[PIPE] list 0x%08X -> w%d%s\n", list, wid, wid < 16 && (s_pipe_mask >> wid & 1) ? " (deferred)" : ""); }
+    return wid < 16 && (s_pipe_mask >> wid & 1);
+}
+/* KICKMAP=1 (2026-12-16, diagnostic): who kicks each workload (cellSpursReadyCountStore n > 0): thread, 3 guest return
+ * addresses, main's frame phase at the time. 10 s report. */
+extern volatile int g_pipe_ph;
+static int s_km = -1;
+int ps3_kmap_on(void) { if (s_km < 0) { const char* e = getenv("KICKMAP"); s_km = e && *e == '1'; } return s_km; }
+#define KM_N 96
+static struct { volatile LONG key; u32 l0, l1, l2; volatile LONG n; } s_km_t[KM_N];
+static unsigned long long s_km_rep;
+void ps3_kmap_kick(int wid, u32 value)
+{
+    if (!value) return;
+    ppu_context* c = g_active_ctx; const u32 tid = c ? (u32)c->thread_id : 0xFFu;
+    u32 l[3] = {0, 0, 0};
+    if (c) { u32 sp = (u32)c->gpr[1]; l[0] = (u32)c->lr;
+      for (int i = 1; i < 3; i++) { if (!sp || sp >= 0xF0000000u || (sp & 7)) break; sp = (u32)vm_read64(sp); if (!sp || sp >= 0xF0000000u || (sp & 7)) break; l[i] = (u32)vm_read64(sp + 16); } }
+    const LONG key = (LONG)(((u32)wid << 24) | ((tid & 0xFFFu) << 8) | ((u32)g_pipe_ph & 0xFu) | 0x80u);
+    for (int i = 0; i < KM_N; i++) {
+        if (s_km_t[i].key == key && s_km_t[i].l0 == l[0] && s_km_t[i].l1 == l[1] && s_km_t[i].l2 == l[2]) { InterlockedIncrement(&s_km_t[i].n); break; }
+        if (!s_km_t[i].key && InterlockedCompareExchange(&s_km_t[i].key, -1, 0) == 0) { s_km_t[i].l0 = l[0]; s_km_t[i].l1 = l[1]; s_km_t[i].l2 = l[2]; s_km_t[i].n = 1; s_km_t[i].key = key; break; }
+    }
+    const unsigned long long now = ps3_qpc_us();
+    if (!s_km_rep) s_km_rep = now;
+    if (now - s_km_rep >= 10000000ull) { s_km_rep = now;
+        fprintf(stderr, "[KICKMAP] 10s kicks (wid thread phase: lr chain = count):\n");
+        for (int i = 0; i < KM_N && s_km_t[i].key; i++) if (s_km_t[i].key != -1 && s_km_t[i].n) {
+            const u32 k = (u32)s_km_t[i].key, ph = k & 0xF;
+            fprintf(stderr, "  w%u t%u ph%u: %08X %08X %08X = %ld\n", k >> 24, (k >> 8) & 0xFFF, ph, s_km_t[i].l0, s_km_t[i].l1, s_km_t[i].l2, s_km_t[i].n);
+            s_km_t[i].n = 0; }
+    }
+}
+int ps3_cntw_armed(void) { return s_cw_addr != 0; }
+static void cw_note(u32 key, u32 lr)
+{
+    for (int i = 0; i < CW_N; i++) {
+        if ((u32)s_cw_who[i].key == key && (u32)s_cw_who[i].lr == lr) { InterlockedIncrement(&s_cw_who[i].n); return; }
+        if (!s_cw_who[i].key && InterlockedCompareExchange(&s_cw_who[i].key, (LONG)key, 0) == 0) { s_cw_who[i].lr = (LONG)lr; InterlockedIncrement(&s_cw_who[i].n); return; }
+    }
+}
+static LONG WINAPI cw_veh(EXCEPTION_POINTERS* ep)
+{
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_SINGLE_STEP && t_cw_step) {
+        t_cw_step = 0;
+        const u32 nv = cw_rd(s_cw_addr), np = cw_rd(s_cw_addr - 8);
+        const int tag = spurs_cur_put_tag();
+        u32 key, lr = 0;
+        if (tag >= 0) key = 0x20000000u | (u32)tag;
+        else if (g_active_ctx) { key = 0x10000000u | (u32)g_active_ctx->thread_id; lr = (u32)g_active_ctx->lr; }
+        else key = 0x30000000u | (GetCurrentThreadId() & 0xFFFFFFF);
+        if (np != t_cw_oldp) { const int ph = s_cw_ph; s_cw_putph[ph]++; cw_put_note(key, lr, ph, np - t_cw_oldp); }
+        if (nv != t_cw_old) {
+            s_cw_refph[s_cw_ph]++;
+            cw_note(key, lr); InterlockedIncrement(&s_cw_ch);
+            if (InterlockedIncrement(&s_cw_log) <= 40)
+                fprintf(stderr, "[CNTW] t=%lluus counter 0x%08X %u -> %u by %s %X lr 0x%X\n", ps3_qpc_us(), s_cw_addr, t_cw_old, nv,
+                        tag >= 0 ? "SPU wid/ovl" : (key >> 28) == 1 ? "PPU tid" : "host tid", key & 0xFFFFFFF, lr);
+        }
+        DWORD old; VirtualProtect(vm_base + ((size_t)s_cw_page << 12), 4096, PAGE_READONLY, &old);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code != EXCEPTION_ACCESS_VIOLATION || !s_cw_addr || !ep->ExceptionRecord->ExceptionInformation[0]) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t f = ep->ExceptionRecord->ExceptionInformation[1], base = (uintptr_t)vm_base;
+    if (f < base || f >= base + 0x100000000ull || (u32)((f - base) >> 12) != s_cw_page) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&s_cw_pf);
+    t_cw_old = cw_rd(s_cw_addr); t_cw_oldp = cw_rd(s_cw_addr - 8);
+    DWORD old; VirtualProtect(vm_base + ((size_t)s_cw_page << 12), 4096, PAGE_READWRITE, &old);
+    ep->ContextRecord->EFlags |= 0x100; t_cw_step = 1;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void ps3_cntw_usleep(ppu_context* ctx)
+{
+    const u32 obj = cw_rd((u32)ctx->gpr[28]), exp = cw_rd((u32)ctx->gpr[31] + 0x7C), a = obj + 8;
+    const int lag = (int)(exp - cw_rd(a));
+    { static u32 seen[32]; static int ns = 0; const u32 th = (u32)ctx->gpr[31]; int i = 0; for (; i < ns; i++) if (seen[i] == th) break;
+      if (i == ns && ns < 32) { seen[ns++] = th; fprintf(stderr, "[CNTW] new sleeper this 0x%08X\n", th); } }
+    { static u32 st[16][6]; static int nst = 0; u32 l[6] = {0}; u32 sp = (u32)ctx->gpr[1];
+      for (int i = 0; i < 6; i++) { if (!sp || sp >= 0xF0000000u || (sp & 7)) break; sp = (u32)vm_read64(sp); if (!sp || sp >= 0xF0000000u || (sp & 7)) break; l[i] = (u32)vm_read64(sp + 16); }
+      int k = 0; for (; k < nst; k++) if (!memcmp(st[k], l, sizeof l)) break;
+      if (k == nst && nst < 16) { memcpy(st[nst++], l, sizeof l); fprintf(stderr, "[CNTW] sleeper stack: %08X %08X %08X %08X %08X %08X\n", l[0], l[1], l[2], l[3], l[4], l[5]); } }
+    s_cw_sl++; s_cw_lag[lag <= 0 ? 0 : lag == 1 ? 1 : lag == 2 ? 2 : 3]++;
+    if (obj != s_cw_obj) {
+        fprintf(stderr, "[CNTW] sleep at 0x116824: this 0x%08X obj 0x%08X counter 0x%08X = %u, waits for %u (r28 0x%08X)\n",
+                (u32)ctx->gpr[31], obj, a, cw_rd(a), exp, (u32)ctx->gpr[28]);
+        s_cw_obj = obj;
+        if (!s_cw_addr) {
+            s_cw_page = a >> 12; s_cw_addr = a;
+            AddVectoredExceptionHandler(1, cw_veh);
+            DWORD old; VirtualProtect(vm_base + ((size_t)s_cw_page << 12), 4096, PAGE_READONLY, &old);
+        }
+    }
+    const unsigned long long now = ps3_qpc_us();
+    if (!s_cw_rep) s_cw_rep = now;
+    if (now - s_cw_rep >= 10000000ull) {
+        s_cw_rep = now;
+        fprintf(stderr, "[CNTW] 10s: %lld sleeps (lag<=0 %lld, 1 %lld, 2 %lld, 3+ %lld), %ld page write faults, %ld counter changes; writers:",
+                s_cw_sl, s_cw_lag[0], s_cw_lag[1], s_cw_lag[2], s_cw_lag[3], s_cw_pf, s_cw_ch);
+        for (int i = 0; i < CW_N && s_cw_who[i].key; i++)
+            fprintf(stderr, " [%X lr %X: %ld]", (u32)s_cw_who[i].key, (u32)s_cw_who[i].lr, s_cw_who[i].n);
+        fprintf(stderr, "\n[CNTW] REF advances by main phase:"); for (int i = 0; i < 6; i++) fprintf(stderr, " %s %lld", s_cw_phn[i], s_cw_refph[i]);
+        fprintf(stderr, "; PUT advances by phase:"); for (int i = 0; i < 6; i++) fprintf(stderr, " %s %lld", s_cw_phn[i], s_cw_putph[i]);
+        fprintf(stderr, "\n[CNTW] PUT writers (writer, lr, phase: count, bytes):");
+        for (int i = 0; i < CW_N && s_cw_put[i].key; i++) if (s_cw_put[i].n) fprintf(stderr, " [%X lr %X %s: %ld, %lld]", (u32)s_cw_put[i].key, (u32)s_cw_put[i].lr, s_cw_phn[s_cw_put[i].ph], s_cw_put[i].n, s_cw_put[i].adv);
+        fprintf(stderr, "\n");
+        memset((void*)s_cw_refph, 0, sizeof s_cw_refph); memset((void*)s_cw_putph, 0, sizeof s_cw_putph);
+        for (int i = 0; i < CW_N; i++) { s_cw_put[i].n = 0; s_cw_put[i].adv = 0; }
+        s_cw_sl = 0; memset(s_cw_lag, 0, sizeof s_cw_lag); s_cw_pf = s_cw_ch = 0;
+        for (int i = 0; i < CW_N; i++) s_cw_who[i].n = 0;
+    }
+}
+#endif
+
+#ifdef _WIN32
+/* DRAINW=1 (2026-12-16, diagnostic): does the game update use what the render drain func_000B20D0 writes back?
+ * The drain walks the view queue (head [[[TOC-0x7E98]-0x7FA4]+0x10000-0x4834], next at V+0x2F4); for each view, after
+ * its jobs finish, it writes a resolved handle into *(entry+0x38) for each entry (V+0x700 array, V+0x704 count, stride
+ * 0x50, entry+0x10 != 0). At the start of the drain the target words are collected; during the update (end of the w1
+ * wait at 0x116568 -> start of the w16 wait at 0x192F4C) their pages are PAGE_NOACCESS and every access to a page is
+ * single-stepped; accesses that hit a target word are counted by thread / read-write (main: by guest lr). */
+#define DW_H 16384
+static volatile u32 s_dw_t[DW_H]; static long s_dw_tn;   /* target word addresses (hash set, this frame) */
+static volatile uint8_t* s_dw_prot; static u32 s_dw_pl[8192]; static long s_dw_pn;
+static volatile int s_dw_open, s_dw_state;   /* state 0 wait for drain, 1 snapshotted, 2 window open */
+static __declspec(thread) u32 t_dw_step;   /* page+1 being single-stepped */
+static volatile long long s_dw_hit[2][2], s_dw_pf, s_dw_fr, s_dw_tg, s_dw_vw, s_dw_chg, s_dw_cmp;
+static volatile u32 s_dw_lr[2][JO_LR_N]; static volatile LONG s_dw_lrn[2][JO_LR_N];
+static unsigned long long s_dw_rep;
+static u32 s_dw_v0[DW_H];   /* value of each target at the snapshot (in s_dw_t order) */
+static int dw_has(u32 a)
+{
+    u32 h = (a * 2654435761u) & (DW_H - 1);
+    for (int i = 0; i < 64; i++, h = (h + 1) & (DW_H - 1)) { const u32 v = s_dw_t[h]; if (v == a) return 1; if (!v) return 0; }
+    return 0;
+}
+static void dw_lr_note(int wr, u32 lr)
+{
+    u32 h = (lr * 2654435761u) >> 20;
+    for (int i = 0; i < 64; i++, h = (h + 1) & (JO_LR_N - 1)) {
+        if (s_dw_lr[wr][h] == lr) { InterlockedIncrement(&s_dw_lrn[wr][h]); return; }
+        if (!s_dw_lr[wr][h] && InterlockedCompareExchange((volatile LONG*)&s_dw_lr[wr][h], (LONG)lr, 0) == 0) { InterlockedIncrement(&s_dw_lrn[wr][h]); return; }
+    }
+}
+static LONG WINAPI dw_veh(EXCEPTION_POINTERS* ep)
+{
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_SINGLE_STEP && t_dw_step) {
+        const u32 p = t_dw_step - 1; t_dw_step = 0;
+        if (s_dw_open && s_dw_prot[p]) { DWORD old; VirtualProtect(vm_base + ((size_t)p << 12), 4096, PAGE_NOACCESS, &old); }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code != EXCEPTION_ACCESS_VIOLATION || !s_dw_prot) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t f = ep->ExceptionRecord->ExceptionInformation[1], base = (uintptr_t)vm_base;
+    if (f < base || f >= base + 0x100000000ull) return EXCEPTION_CONTINUE_SEARCH;
+    const u32 ga = (u32)(f - base), p = ga >> 12;
+    if (!s_dw_prot[p]) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement64(&s_dw_pf);
+    DWORD old; VirtualProtect(vm_base + ((size_t)p << 12), 4096, PAGE_READWRITE, &old);
+    if (dw_has(ga & ~3u) || dw_has((ga + 7) & ~3u) || dw_has((ga + 4) & ~3u)) {
+        const int mainth = g_active_ctx && g_active_ctx->thread_id == 1 && spurs_cur_put_tag() < 0, wr = ep->ExceptionRecord->ExceptionInformation[0] != 0;
+        InterlockedIncrement64(&s_dw_hit[mainth][wr]);
+        if (mainth) dw_lr_note(wr, (u32)g_active_ctx->lr);
+    }
+    if (s_dw_open) { ep->ContextRecord->EFlags |= 0x100; t_dw_step = p + 1; }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void dw_unprot(void)
+{
+    s_dw_open = 0;
+    for (long i = 0; i < s_dw_pn; i++) { DWORD old; VirtualProtect(vm_base + ((size_t)s_dw_pl[i] << 12), 4096, PAGE_READWRITE, &old); s_dw_prot[s_dw_pl[i]] = 0; }
+    s_dw_pn = 0;
+}
+static int dw_on(void) { static int on = -1; if (on < 0) { on = getenv("DRAINW") ? 1 : 0; if (on) fprintf(stderr, "[DRAINW] drain write-back check on\n"); } return on; }
+static void dw_report(void)
+{
+    const unsigned long long now = ps3_qpc_us();
+    if (!s_dw_rep) s_dw_rep = now;
+    if (now - s_dw_rep < 10000000ull || !s_dw_fr) return;
+    s_dw_rep = now;
+    const double f = (double)s_dw_fr;
+    fprintf(stderr, "[DRAINW] %lld frames: views/frame %.1f, write-back targets/frame %.1f; during the update, accesses to a target word"
+            " per frame: main read %.2f write %.2f, other threads read %.2f write %.2f; target words changed between snapshot and"
+            " next drain (not by the drain) %.2f of %.1f/frame; page faults/frame %.0f\n", s_dw_fr, s_dw_vw / f, s_dw_tg / f,
+            s_dw_hit[1][0] / f, s_dw_hit[1][1] / f, s_dw_hit[0][0] / f, s_dw_hit[0][1] / f, s_dw_chg / f, s_dw_cmp / f, s_dw_pf / f);
+    for (int wr = 0; wr < 2; wr++) {
+        u32 top[10] = {0}; long tn[10] = {0};
+        for (int h = 0; h < JO_LR_N; h++) { const long n = s_dw_lrn[wr][h]; if (!n) continue;
+            for (int i = 0; i < 10; i++) if (n > tn[i]) { for (int j = 9; j > i; j--) { top[j] = top[j - 1]; tn[j] = tn[j - 1]; } top[i] = s_dw_lr[wr][h]; tn[i] = n; break; } }
+        if (tn[0]) { fprintf(stderr, "[DRAINW] main %s by guest lr:", wr ? "writes" : "reads"); for (int i = 0; i < 10 && tn[i]; i++) fprintf(stderr, " %08X:%ld", top[i], tn[i]); fprintf(stderr, "\n"); }
+    }
+    memset((void*)s_dw_hit, 0, sizeof s_dw_hit); s_dw_pf = s_dw_fr = s_dw_tg = s_dw_vw = s_dw_chg = s_dw_cmp = 0;
+    memset((void*)s_dw_lrn, 0, sizeof s_dw_lrn);
+}
+/* called from ps3_taskwait_begin/end on the main thread with the wait's caller lr */
+static void dw_wait(int end, u32 lr, int wid)
+{
+    if (!end && lr == 0x2CF004u && wid >= 5 && wid <= 9 && s_dw_state != 1) {   /* drain start: close the window, snapshot */
+        dw_unprot();
+        if (s_dw_state == 2) {   /* compare last frame's targets: changed by someone other than the drain? */
+            long k = 0;
+            for (int h = 0; h < DW_H; h++) if (s_dw_t[h]) { s_dw_cmp++; if (vm_read32(s_dw_t[h]) != s_dw_v0[h]) s_dw_chg++; k++; }
+            s_dw_fr++;
+            dw_report();
+        }
+        memset((void*)s_dw_t, 0, sizeof s_dw_t); s_dw_tn = 0;
+        const u32 t = vm_read32(0x0078BFC0u - 0x7E98u); if (!t) return;
+        const u32 g = vm_read32(t - 0x7FA4u); if (!g) return;
+        u32 v = vm_read32(g + 0x10000u - 0x4834u);
+        for (int nv = 0; v && nv < 256; nv++, v = vm_read32(v + 0x2F4)) {
+            s_dw_vw++;
+            { static int k = 0; if (k < 40) { k++; fprintf(stderr, "[DRAINW] queued view 0x%08X jobobj(+0x8A0) 0x%08X entries %u\n", v, vm_read32(v + 0x8A0), vm_read32(v + 0x704)); } }
+            const u32 n = vm_read32(v + 0x704), arr = vm_read32(v + 0x700);
+            for (u32 i = 0; i < n && i < 4096; i++) {
+                const u32 e = arr + i * 0x50;
+                if (!vm_read32(e + 0x10)) continue;
+                const u32 a = vm_read32(e + 0x38);
+                if (!a || (a & 3) || s_dw_tn >= DW_H / 2) continue;
+                u32 h = (a * 2654435761u) & (DW_H - 1);
+                while (s_dw_t[h] && s_dw_t[h] != a) h = (h + 1) & (DW_H - 1);
+                if (!s_dw_t[h]) { s_dw_t[h] = a; s_dw_tn++; s_dw_tg++; }
+            }
+        }
+        s_dw_state = 1;
+    } else if (end && lr == 0x116568u && s_dw_state == 1) {   /* update starts: record values, lock the target pages */
+        if (!s_dw_prot) { s_dw_prot = (volatile uint8_t*)calloc(1u << 20, 1); AddVectoredExceptionHandler(1, dw_veh); }
+        for (int h = 0; h < DW_H; h++) if (s_dw_t[h]) {
+            s_dw_v0[h] = vm_read32(s_dw_t[h]);
+            const u32 p = s_dw_t[h] >> 12;
+            if (!s_dw_prot[p] && s_dw_pn < 8192) { s_dw_prot[p] = 1; s_dw_pl[s_dw_pn++] = p; }
+        }
+        s_dw_open = 1;
+        for (long i = 0; i < s_dw_pn; i++) { DWORD old; VirtualProtect(vm_base + ((size_t)s_dw_pl[i] << 12), 4096, PAGE_NOACCESS, &old); }
+        s_dw_state = 2;
+    } else if (!end && lr == 0x192F4Cu && s_dw_state == 2) {   /* update ends */
+        dw_unprot();
+    }
+}
+#endif

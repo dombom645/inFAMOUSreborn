@@ -98,9 +98,16 @@ static inline void ll_acq(volatile long* l)
             if (++spins >= 4096) { spins = 0; ll_slow_round(l, &t0, &rounds, &reported); }
         } while (*l);
     }
-    ((LLStripe*)(void*)l)->owner = GetCurrentThreadId();
+    ((LLStripe*)(void*)l)->owner = __readgsdword(0x48);   /* GetCurrentThreadId, without the call (TEB, x64) */
 }
 static inline void ll_rel(volatile long* l) { _InterlockedExchange(l, 0); }
+/* spurs_policy.c, STALL_WATCH: who holds a stripe right now */
+unsigned long spu_ll_holders(unsigned long* tid, int max)
+{
+    unsigned long n = 0;
+    for (int i = 0; i < LL_STRIPES && (int)n < max; i++) if (g_ll[i].v) tid[n++] = g_ll[i].owner;
+    return n;
+}
 #else
 static inline int ll_count(void);
 #define LL_STRIPES 64
@@ -190,7 +197,7 @@ static inline int coh221_on(void)
 }
 
 /* v243A: per-line store-flag table of the lean lifted-code accessors (ppu_memory_v243.h); see the block at the end. */
-unsigned char g_v243a_stflag[1u << 25];          /* one byte per 128-byte guest line, 32 MiB BSS, touched lazily */
+__attribute__((aligned(64))) unsigned char g_v243a_stflag[1u << 25];          /* one byte per 128-byte guest line, 32 MiB BSS, touched lazily */
 static volatile int s_v243a_mirror = 0;          /* 1 = spu_coh_reserve mirrors reserved lines into bit0 */
 static inline void v243a_mirror(uint32_t line)
 {
@@ -330,6 +337,16 @@ int spu_coh_is_reserved(uint32_t addr)
     return (s_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
 }
 
+/* local: which of the 64 slots of group w hold a reservation on line lv - 1. The same test as the one per slot below,
+ * eight at a time: this runs for every store to a line that was ever reserved. */
+#include <immintrin.h>
+static inline uint64_t coh_match64(int w, uint32_t lv)
+{
+    const __m256i* p = (const __m256i*)(const void*)&s_coh_rline[w * 64]; const __m256i v = _mm256_set1_epi32((int)lv); uint64_t m = 0;
+    for (int k = 0; k < 8; k++) m |= (uint64_t)(uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_loadu_si256(p + k), v))) << (8 * k);
+    return m;
+}
+
 /* A DMA PUT is issued BY an SPU, and hardware does not take that SPU's own
  * reservation away for its own MFC write -- the MFC is part of the same SPE.
  * Our notify had no way to say "everyone but me", so an SPU that reserved a
@@ -346,6 +363,7 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
     const int filt = coh221_on(); const uint32_t lv = (ea >> SPU_COH_LINE_SHIFT) + 1u;   /* v221A */
     for (int w = 0; w < SPU_COH_MAX_CTX / 64; w++) {
       uint64_t bits = __atomic_load_n(&s_coh_active[w], __ATOMIC_RELAXED);
+      if (filt && bits) bits &= coh_match64(w, lv);
       while (bits) {
         int b = __builtin_ctzll(bits), i = w * 64 + b; bits &= bits - 1;
         if (filt && s_coh_rline[i] != lv) continue;   /* v221A: reserved line differs -> no context load */
@@ -370,6 +388,7 @@ void spu_coh_notify_write(uint32_t ea)
     const int filt = coh221_on(); const uint32_t lv = (ea >> SPU_COH_LINE_SHIFT) + 1u;   /* v221A */
     for (int w = 0; w < SPU_COH_MAX_CTX / 64; w++) {
       uint64_t bits = __atomic_load_n(&s_coh_active[w], __ATOMIC_RELAXED);
+      if (filt && bits) bits &= coh_match64(w, lv);
       while (bits) {
         int b = __builtin_ctzll(bits), i = w * 64 + b; bits &= bits - 1;
         if (filt && s_coh_rline[i] != lv) continue;   /* v221A: reserved line differs -> no context load */
@@ -482,6 +501,101 @@ int v243a_lean_require(void)
     fflush(stderr);
     return 0;
 }
+
+/* TEX_SF (local; rsx_d3d12_backend.c turns it on with TEX_SF=1). The D3D12 texture cache sets bit1 of
+ * g_v243a_stflag on the 128-byte lines of the guest pages its cached textures cover. bit1 means "out of line
+ * for every width", so every lean-accessor PPU store there leaves the fast path. The out-of-line writers call
+ * texsf_note: vm_write / stvx / dcbz (ppu_loader.cpp VM_WRITE_COH), SPU DMA PUTs (the GCM put hook), raw-SPU
+ * PUTs, HLE memcpy/memset, file reads and the NV3089 blit. texsf_note raises the stamp of each flagged page it
+ * touches to g_texsf_stamp (never lowers it). The cache trusts a texture none of whose pages carries a stamp
+ * from the frame of its last checksum or later. g_texsf_pg stays NULL while TEX_SF is off: one load + branch. */
+uint32_t* volatile g_texsf_pg = 0;
+volatile uint32_t g_texsf_stamp = 0;
+__attribute__((aligned(64))) volatile long long g_texsf_hits = 0;    /* stamps raised (statistics) */
+__attribute__((aligned(64))) volatile long long g_texsf_flagged = 0; /* notes that touched a flagged line (racy) */
+void texsf_note(uint32_t ea, uint32_t n)
+{
+    uint32_t* const pg = g_texsf_pg;
+    if (!pg || !n) return;
+    unsigned long long e = (unsigned long long)ea + n - 1u; if (e > 0xFFFFFFFFull) e = 0xFFFFFFFFull;
+    const uint32_t l1 = (uint32_t)(e >> 7);
+    int any = 0;
+    for (uint32_t l = ea >> 7; ; l++) {
+        if (__atomic_load_n(&g_v243a_stflag[l], __ATOMIC_RELAXED) & 2u) {
+            if (!any) { any = 1; g_texsf_flagged++;
+                        __atomic_thread_fence(__ATOMIC_SEQ_CST); }   /* the caller's guest write before the stamp load */
+            const uint32_t s = __atomic_load_n(&g_texsf_stamp, __ATOMIC_SEQ_CST);
+            uint32_t* const p = &pg[l >> 5];
+            uint32_t o = __atomic_load_n(p, __ATOMIC_RELAXED);
+            const uint32_t o0 = o;
+            while (o < s && !__atomic_compare_exchange_n(p, &o, s, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}
+            if (o0 < s) __atomic_fetch_add(&g_texsf_hits, 1, __ATOMIC_RELAXED);
+            l |= 31u;   /* the rest of this page */
+        }
+        if (l >= l1) break;
+    }
+}
+/* relay 11: a guest store of 1..16 bytes inside one line that an SPU has reserved at some time (flag bit0, never cleared),
+ * maybe also a line of a cached texture (bits 8|2), nothing else. Same steps as VM_WRITE_COH, without its calls: the line's
+ * lock, the store, the reservations on the line taken away, unlock; then the texture page's stamp, tested like texsf_store
+ * (ppu_loader.cpp) does. Only in the standard fast mode (the flags are only used there): no bounds, tracing or watch.
+ * g_coh_quick: PPU_COH_QUICK=0 off; the renderer clears it for LIVE_AB opt 256. */
+volatile int g_coh_quick = 1;
+/* the rare parts, out of line: a held lock, a reservation somewhere, an old page stamp */
+static __attribute__((noinline, preserve_most)) void coh_quick_wait(volatile long* l) { ll_acq(l); }
+static __attribute__((noinline, preserve_most)) void coh_quick_notify(uint32_t a) { spu_coh_notify_write(a); }
+static __attribute__((noinline, preserve_most)) void coh_quick_note(uint32_t a, uint32_t n) { texsf_note(a, n); }
+static inline __attribute__((always_inline)) void coh_quick(uint32_t a, const void* src, uint32_t n)
+{
+    volatile long* const l = &g_ll[g_ll_n == 1 ? 0u : ((a >> 7) & (LL_STRIPES - 1))].v;   /* ll_idx; g_ll_n is set long before (first reservation) */
+    if (__builtin_expect(_InterlockedExchange(l, 1) != 0, 0)) coh_quick_wait(l);
+    else ((LLStripe*)(void*)l)->owner = __readgsdword(0x48);
+    memcpy(vm_base + a, src, n);
+    if (s_coh_active[0] | s_coh_active[1] | s_coh_active[2] | s_coh_active[3]) coh_quick_notify(a);
+    /* unlock: on x86 a plain store is a release. The full barrier the old unlock gave is not promised by the PPU either
+     * (it needs its own sync), and everything that looks at the line does so under this lock. */
+    __atomic_store_n(l, 0, __ATOMIC_RELEASE);
+    if (g_v243a_stflag[a >> 7] & 2u) {
+        uint32_t* const pg = g_texsf_pg;
+        if (pg && __atomic_load_n(&pg[a >> 12], __ATOMIC_RELAXED) < g_texsf_stamp) coh_quick_note(a, n);
+    }
+}
+/* one per width, all registers kept: ppu_slow_w* (ppu_loader.cpp) jump here */
+__attribute__((preserve_most)) void coh_quick_w8 (uint32_t a, uint8_t v)  { coh_quick(a, &v, 1); }
+__attribute__((preserve_most)) void coh_quick_w16(uint32_t a, uint16_t v) { v = __builtin_bswap16(v); coh_quick(a, &v, 2); }
+__attribute__((preserve_most)) void coh_quick_w32(uint32_t a, uint32_t v) { v = __builtin_bswap32(v); coh_quick(a, &v, 4); }
+__attribute__((preserve_most)) void coh_quick_w64(uint32_t a, uint64_t v) { v = __builtin_bswap64(v); coh_quick(a, &v, 8); }
+__attribute__((preserve_most)) void coh_quick_v16(uint32_t a, const void* src) { coh_quick(a, src, 16); }
+_Static_assert(SPU_COH_MAX_CTX == 256, "coh_quick reads four words of s_coh_active");
+/* render thread: flag (on) or unflag the 32 lines of 4 KB guest page p. Page 0 and the last page hold the fixed
+ * bit1 lines (null page, top line) and are left alone; no texture lives there. */
+void texsf_flag_page(uint32_t p, int on)
+{
+    if (p == 0 || p >= (1u << 20) - 1u) return;
+    /* 8 = "bit1 only because of a texture": ppu_slow_w* (ppu_loader.cpp) take their short way on such a line */
+    unsigned long long* const f = (unsigned long long*)(void*)&g_v243a_stflag[p << 5];
+    for (int k = 0; k < 4; k++) {
+        if (on) __atomic_fetch_or(&f[k], 0x0A0A0A0A0A0A0A0Aull, __ATOMIC_SEQ_CST);
+        else    __atomic_fetch_and(&f[k], ~0x0A0A0A0A0A0A0A0Aull, __ATOMIC_SEQ_CST);
+    }
+}
+/* the same for the lines a..b (inclusive, all of one page) only: a texture's checksum reads nothing else of the page, so
+ * a write to the other lines cannot change it, and those stores keep their fast path. Returns 1 if a line was not flagged yet. */
+int texsf_flag_lines(uint32_t a, uint32_t b)
+{
+    const uint32_t p = a >> 5;
+    if (p == 0 || p >= (1u << 20) - 1u) return 1;
+    int fresh = 0;
+    for (uint32_t w = a >> 3; w <= b >> 3; w++) {
+        unsigned long long m = 0x0A0A0A0A0A0A0A0Aull;
+        if (w == a >> 3) m &= ~0ull << ((a & 7u) * 8u);
+        if (w == b >> 3) m &= ~0ull >> ((7u - (b & 7u)) * 8u);
+        if ((__atomic_fetch_or((unsigned long long*)(void*)&g_v243a_stflag[(size_t)w << 3], m, __ATOMIC_SEQ_CST) & m) != m) fresh = 1;
+    }
+    return fresh;
+}
+/* the flags are only tested while the lean accessors run in every phase (sel 3) */
+int texsf_available(void) { return __atomic_load_n(&g_v243a_sel, __ATOMIC_ACQUIRE) == 3; }
 
 #ifdef __cplusplus
 }

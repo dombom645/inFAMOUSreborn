@@ -373,6 +373,38 @@ static void sys_lwmutex_lock(ppu_context* ctx)
     if (lwm_trace_ea() == lwm) lwm_trace_log(ctx, lwm, "lock", 1);
     ctx->gpr[3] = 0;   // CELL_OK
 }
+/* 2026-12-19: lock / unlock of a mutex nobody else wants, for ps3_hle_call's short way. Does exactly what the two
+ * handlers do in that case; returns 0 with nothing changed whenever there is anything else to it (first use of the
+ * address, held by another thread, waiters, traces on) and the caller takes the normal way. */
+extern "C" unsigned char g_v243a_stflag[];
+static inline void lwm_st32(uint32_t a, uint32_t v)
+{
+    if (__builtin_expect(g_v243a_stflag[a >> 7] != 0, 0)) { vm_write32(a, v); return; }
+    v = __builtin_bswap32(v); memcpy(vm_base + a, &v, 4);
+}
+static inline uint32_t lwm_ld32(uint32_t a) { uint32_t v; memcpy(&v, vm_base + a, 4); return __builtin_bswap32(v); }
+extern "C" int ps3_lwm_quick_ok(void) { return lwm_fast() && !lwm_trace() && !lwm_trace_ea(); }
+extern "C" int ps3_lwm_quick(ppu_context* ctx, int lock)
+{
+    const uint32_t lwm = (uint32_t)ctx->gpr[3];
+    if (lwm < 0x10000u || lwm >= 0xD0000000u || (lwm & 3u)) return 0;
+    uint32_t at = (lwm * 2654435761u) & (LWM_HASH - 1);   /* only the low 16 address bits count: mutexes 64 KB apart collide */
+    for (int i = 0; (uint32_t)g_lwm[at].addr != lwm; at = (at + 1) & (LWM_HASH - 1)) if (!g_lwm[at].addr || ++i == 16) return 0;
+    struct LwmSlot* const sl = &g_lwm[at];
+    if (lock) {
+        const uint32_t self = LWM_SELF(ctx), rc = lwm_ld32(lwm + LWM_RECUR);
+        if (rc > 0 && lwm_ld32(lwm + LWM_OWNER) == self) { lwm_st32(lwm + LWM_RECUR, rc + 1); ctx->gpr[3] = 0; return 1; }
+        if (sl->waiters > 0 || !lwm_word_trylock(sl)) return 0;
+        lwm_st32(lwm + LWM_OWNER, self); lwm_st32(lwm + LWM_RECUR, 1);
+    } else {
+        const uint32_t rc = lwm_ld32(lwm + LWM_RECUR);
+        if (rc > 1) { lwm_st32(lwm + LWM_RECUR, rc - 1); ctx->gpr[3] = 0; return 1; }
+        lwm_st32(lwm + LWM_RECUR, 0); lwm_st32(lwm + LWM_OWNER, 0);
+        lwm_word_unlock(sl);
+    }
+    ctx->gpr[3] = 0;
+    return 1;
+}
 static void sys_lwmutex_trylock(ppu_context* ctx)
 {
     uint32_t lwm = (uint32_t)ctx->gpr[3];

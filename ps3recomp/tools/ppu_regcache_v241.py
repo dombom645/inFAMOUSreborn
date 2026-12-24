@@ -56,6 +56,47 @@ if VRAB is not None:
 # 0 when a non-setter returns and the drain loop would not run. The setter set is computed over ALL sibling TUs
 # (ppu_recomp_00N.cpp next to the input); a call to anything not defined there keeps its drain.
 NODRAIN = '--nodrain' in sys.argv
+# translator v2 layer 1+2 prototype --abi2=<plan.json>: plan = {"fast": {func: [param regs]}, "keep": {func: [regs]}}.
+# Every function in "fast" gets a preserve_none twin func_X__f(ctx, a_gN...) that receives its params (guest GPRs it
+# reads at entry, from the whole-program analysis) in host registers instead of ctx, and writes back at a plain return
+# only the dirty cached registers in "keep" (= its live-out: regs some caller may read before writing; a return that
+# sets g_trampoline_fn still writes back everything). func_X(ctx) stays as the entry for every other caller (indirect
+# calls, untransformed code) and just forwards ctx->gpr[params]. Inside transformed functions an unconditional direct
+# call to a fast function passes the params from the cached locals and skips storing them. Exact if the plan's
+# live-out sets are supersets of the truth (abi2.py: callers' reads, PPC-ABI results + non-volatile regs for any
+# indirect caller); a param list may be too small, never wrong (missing params just go through ctx).
+ABI2 = None
+for _a in sys.argv:
+    if _a.startswith('--abi2='):
+        import json as _json
+        ABI2 = _json.load(open(_a[7:]))
+ABI2_FAST = ABI2['fast'] if ABI2 else {}
+ABI2_KEEP = {k: frozenset(v) for k, v in ABI2['keep'].items()} if ABI2 else {}
+FASTCALL = re.compile(r'^(func_[0-9A-Fa-f]{8})\(ctx\);')
+def abi2_hdr(name):
+    ps = ABI2_FAST[name]
+    return 'PPU_PN void %s__f(ppu_context* ctx%s) {' % (name, ''.join(', uint64_t a_' + p for p in ps))
+def abi2_wrap(name):
+    ps = ABI2_FAST[name]
+    return 'void %s(ppu_context* ctx) { %s__f(ctx%s); }   /* abi2 entry */\n' % (name, name, ''.join(', ctx->gpr[%s]' % p[1:] for p in ps))
+def abi2_protos():
+    o = ['#define PPU_PN __attribute__((preserve_none))   /* abi2 */\n']
+    for n in sorted(ABI2_FAST):
+        o.append('PPU_PN void %s__f(ppu_context* ctx%s);\n' % (n, ''.join(', uint64_t' for p in ABI2_FAST[n])))
+    return ''.join(o)
+# v246 --ipa: call-boundary trimming from per-callee register summaries. For every lifted function f (ALL sibling TUs,
+# original lifted text) TOUCH(f) = the GPR/FPR/CR/XER/VR it references in ctx and WRITE(f) = the ones it may write
+# (assignment / compound assignment / ++ / -- / address taken; every VR reference counts as a write), closed over its
+# direct callees and the trampoline targets it assigns (g_trampoline_fn = func_X runs in the caller's drain). A function
+# that calls ps3_indirect_call / lv2_syscall / ps3_hle_call / ps3_taskwait_* / anything outside the known helper set, a
+# function not defined in the sibling TUs, or one that uses ctx in any other way is ALL. At a sync `func_X(ctx);
+# [DRAIN_TRAMPOLINE(ctx);]` the caller then stores back only its dirty locals in TOUCH(X) and reloads only its eager
+# locals in WRITE(X); a cached register outside TOUCH(X) stays valid (and dirty) across the call, one in TOUCH \ WRITE
+# stays valid. Exact without any ABI assumption: the callee (and everything it runs) never reads or writes the other
+# ctx slots, and the transformed callee's own ctx traffic is a subset of its original references. No control flow
+# changes (PGO profiles stay valid). Every other sync (indirect / syscall / HLE / taskwait / bare drain) is unchanged.
+IPA = '--ipa' in sys.argv
+IPA_SUM = None      # name -> (touch frozenset or None for ALL, write frozenset)
 
 FN_START = re.compile(r'^void (func_\w+)\(ppu_context\* ctx\) \{\s*$')
 REG_V = re.compile(r'ctx->(gpr|fpr)\[(\d+)\]|ctx->(cr|xer)\b|ctx->vr\[(\d+)\]')
@@ -369,6 +410,9 @@ def transform_fn(name, body, stats, vr=None, vexcl=frozenset(), minref=None):
         return None
     U = sorted(used, key=order)
     bit = {r: 1 << k for k, r in enumerate(U)}
+    FP = ABI2_FAST.get(name) if ABI2 else None          # abi2: this function's fast params
+    Pm = sum(bit[r] for r in (FP or ()) if r in bit)
+    KEEPm = sum(bit[r] for r in U if r in ABI2_KEEP[name]) if FP is not None else (1 << len(U)) - 1
     tl = []          # transformed lines (registers -> locals)
     for l in body:
         if vr and 'ctx->vr[' in l and not (vexcl and any('ctx->vr[%s]' % x[1:] in l for x in vexcl)):
@@ -401,17 +445,25 @@ def transform_fn(name, body, stats, vr=None, vexcl=frozenset(), minref=None):
             if pre == '&' or not wa or not re.match(r'\s*=(?!=)', nl[m.end():]):
                 e.append((m.start(), 'R', mk))   # plain read, compound assignment, ++/--, &x
         for m in EVT.finditer(nl):
-            k = 'r'
+            k = 'r'; tw = 0
             if m.group(1):
                 # a sync resets the state only when it runs unconditionally: nothing but an
                 # `ctx->lr = imm;` in front of it on its line (else: `if (c) { ...; sync }` etc.)
                 k = 's' if UNCOND_PREFIX.match(COMMENT.sub('', nl[:m.start()])) else 'c'
-            e.append((m.start(), k, 0))
+                if IPA_SUM is not None:
+                    tw = ipa_masks(m.group(1), bit)
+                if ABI2 and k == 's':
+                    fm = FASTCALL.match(m.group(1))
+                    if fm and fm.group(1) in ABI2_FAST:
+                        k = 'f'; tw = sum(bit[r] for r in ABI2_FAST[fm.group(1)] if r in bit)
+            elif ABI2 and 'g_trampoline_fn' in nl:
+                k = 'T'                               # abi2: a return that leaves a trampoline: write back all
+            e.append((m.start(), k, tw))
         e.sort(key=lambda t: (t[0], t[1] != 'R'))
         evs.append(e)
         r_all = 0; seen_sync = False
         for pos, k, mk in e:
-            if k in ('s', 'c'): seen_sync = True
+            if k in ('s', 'c', 'f'): seen_sync = True
             elif k == 'R':
                 if seen_sync: late |= mk     # read after a call on the same line: keep it eager
                 else: r_all |= mk
@@ -426,7 +478,7 @@ def transform_fn(name, body, stats, vr=None, vexcl=frozenset(), minref=None):
     while True:
         it += 1
         vin = [ALL] * (n + 1); din = [0] * (n + 1); reach = [False] * (n + 1)
-        vin[0] = E; reach[0] = True
+        vin[0] = E | Pm; din[0] = Pm; reach[0] = True
         conflict = 0
         def run(i, v, d, emit=None):
             need = rd_line[i] & ~v
@@ -436,9 +488,22 @@ def transform_fn(name, body, stats, vr=None, vexcl=frozenset(), minref=None):
             if emit is not None: emit.append(need & ~d)
             for pos, k, mk in evs[i]:
                 if k == 'w': v |= mk; d |= mk
-                elif k in ('s', 'c', 'r'):
+                elif k == 'f':                        # abi2 fast call: params (mk) passed by value, not stored
+                    conflict |= d & ~v
+                    if emit is not None: emit.append(('f', d & ~mk, v))
+                    v = E; d = 0
+                elif k == 'T':
                     conflict |= d & ~v
                     if emit is not None: emit.append(d)
+                elif k in ('s', 'c', 'r') and mk:     # v246 --ipa: callee touches only t, writes only w
+                    t, w = mk
+                    conflict |= d & t & ~v
+                    if emit is not None: emit.append((d & t, E & w))
+                    if k == 's': v = (v & ~w) | (E & w); d &= ~t
+                    elif k == 'c': v &= ~w | E          # merge of taken and not-taken paths (d: may-dirty, kept)
+                elif k in ('s', 'c', 'r'):
+                    conflict |= d & ~v
+                    if emit is not None: emit.append(d & KEEPm if k == 'r' else d)
                     if k == 's': v = E; d = 0
                     elif k == 'c': v &= E   # merge of taken (V=E, D=0) and not-taken paths
             return v, d
@@ -462,7 +527,7 @@ def transform_fn(name, body, stats, vr=None, vexcl=frozenset(), minref=None):
     # left as they were): 16-byte reloads at each of many call sites cost more than the cached local saves.
     evr = frozenset(r for r in U if r[0] == 'v' and r not in ('cr', 'xer') and E & bit[r])
     if vr and evr:
-        nsy = sum(1 for e in evs for _, k, _ in e if k in ('s', 'c'))
+        nsy = sum(1 for e in evs for _, k, _ in e if k in ('s', 'c', 'f'))
         nvl = sum(1 for x in body if 'ctx->vr[' in x)
         if nsy * len(evr) > VR_EAGER_K * nvl:   # many call sites x many eager VRs: the reloads would dominate
             return transform_fn(name, body, stats, vr, vexcl | evr, minref)
@@ -470,7 +535,7 @@ def transform_fn(name, body, stats, vr=None, vexcl=frozenset(), minref=None):
         return ''.join(st_reg(r) for r in U if d & bit[r])
     def loads(m):
         return ''.join(ld_reg(r) for r in U if m & bit[r])
-    out = []; nsync = 0; nst = 0; nld = 0
+    out = []; nsync = 0; nst = 0; nld = 0; nrl = 0
     for i, nl in enumerate(tl):
         if not reach[i]:
             out.append(nl); continue
@@ -479,11 +544,26 @@ def transform_fn(name, body, stats, vr=None, vexcl=frozenset(), minref=None):
         ld = loads(sp[0]); nld += ld.count(';')
         k = iter(sp[1:])
         def _s(m):
-            d = next(k); s_ = spill(d)
-            nonlocal nsync, nst
+            d = next(k)
+            nonlocal nsync, nst, nrl
+            if isinstance(d, tuple) and d[0] == 'f':     # abi2 fast call
+                _, smk, vv = d
+                s_ = spill(smk); nst += s_.count(';'); nsync += 1; nrl += bin(E).count('1')
+                callee = FASTCALL.match(m.group(1)).group(1)
+                args = ''.join(', ' + (local(p) if (p in bit and vv & bit[p]) else ctxref(p)) for p in ABI2_FAST[callee])
+                txt = m.group(0).replace(callee + '(ctx);', '%s__f(ctx%s);' % (callee, args), 1)
+                stats['abi2_calls'] = stats.get('abi2_calls', 0) + 1
+                return '{ ' + s_ + txt + ' RC_RL }'
+            if isinstance(d, tuple):            # v246 --ipa
+                d, rlm = d; s_ = spill(d); nst += s_.count(';')
+                nsync += 1
+                rl_ = loads(rlm); nrl += rl_.count(';')
+                return '{ ' + s_ + m.group(0) + ' ' + rl_ + '}'
+            s_ = spill(d)
             nst += s_.count(';')
             if m.group(1):
                 nsync += 1
+                nrl += bin(E).count('1')
                 return '{ ' + s_ + m.group(0) + ' RC_RL }'
             return '{ ' + s_ + 'return; }'
         nl2 = EVT.sub(_s, nl)
@@ -494,18 +574,23 @@ def transform_fn(name, body, stats, vr=None, vexcl=frozenset(), minref=None):
             else:
                 nl2 = '        ' + ld + nl2.lstrip(' ')
         out.append(nl2)
-    end = spill(din[n]) if reach[n] else ''
+    end = spill(din[n] & KEEPm) if reach[n] else ''
     nst += end.count(';')
     stats['fns'] += 1; stats['sync'] += nsync; stats['regs'] += len(U); stats['spills'] += nst
     stats['lazyloads'] = stats.get('lazyloads', 0) + nld
+    stats['reloads'] = stats.get('reloads', 0) + nrl
     stats['eager'] = stats.get('eager', 0) + bin(E).count('1')
     stats['iters'] = max(stats.get('iters', 0), it)
     rl = ' '.join(ld_reg(r).strip() for r in U if E & bit[r])
     def init(r):
+        if Pm & bit[r]:
+            return 'a_' + r
         if E & bit[r]:
             return ld_reg(r)[len(local(r)) + 3:].rstrip('; ')
         return '_mm_setzero_si128()' if r[0] == 'v' and r not in ('cr', 'xer') else '0'
     decl = ''.join('    %s %s = %s;\n' % (ctype(r), local(r), init(r)) for r in U)
+    if FP is not None:   # abi2: params this function does not cache go to ctx at entry
+        decl += ''.join('    %s = a_%s;\n' % (ctxref(p), p) for p in FP if p not in bit)
     head = '#define RC_RL %s\n' % rl
     return head, decl, out, end
 
@@ -558,6 +643,90 @@ def scan_setters(src):
     return defined, setters
 
 
+IPA_CALL = re.compile(r'(func_[0-9A-Fa-f]{8}\w*)\(ctx\);(?:\s*DRAIN_TRAMPOLINE\(ctx\);)?$')
+IPA_TRAMP = re.compile(r'g_trampoline_fn = \(void\(\*\)\(void\*\)\)(func_\w+);')
+IPA_OK_CTX = re.compile(r'\b(?:func_\w+|DRAIN_TRAMPOLINE)\(ctx\)|ctx->(?:lr|ctr|fpscr|vscr|reserve_addr|reserve_value|reserve_valid)\b')
+IPA_ALL_CALLS = ('ps3_indirect_call', 'lv2_syscall', 'ps3_hle_call')
+
+
+def ipa_masks(text, bit):
+    """(touch mask, write mask) over the caller's cached registers for one sync's text; ALL for anything unknown."""
+    allm = (1 << len(bit)) - 1
+    m = IPA_CALL.match(text)
+    if not m:
+        return (allm, allm)
+    s = IPA_SUM.get(m.group(1))
+    if s is None or s[0] is None:
+        return (allm, allm)
+    t = w = 0
+    for r, b in bit.items():
+        if r in s[0]: t |= b
+        if r in s[1]: w |= b
+    return (t, w)
+
+
+def ipa_scan(src, stats):
+    """v246 --ipa: per-function register summaries over every sibling lifted TU (see IPA above)."""
+    import glob
+    d = os.path.dirname(os.path.abspath(src))
+    files = sorted(glob.glob(os.path.join(d, 'ppu_recomp_[0-9][0-9][0-9].cpp')))
+    if not files:
+        raise SystemExit('--ipa: no sibling ppu_recomp_NNN.cpp next to ' + src)
+    T, W, C, A = {}, {}, {}, {}
+    why = {}
+    bodies = {}
+    for f in files:
+        cur = None
+        for l in open(f, 'r', encoding='latin-1'):
+            mm = FN_START.match(l.rstrip('\r\n'))
+            if mm:
+                cur = mm.group(1); bodies[cur] = []
+                continue
+            if l.startswith('}'):
+                cur = None; continue
+            if cur is not None:
+                bodies[cur].append(l)
+    CMT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
+    for cur, bl in bodies.items():
+        # the whole body as one text: a statement split over lines is still seen whole
+        code = CMT.sub(' ', ''.join(bl))
+        T[cur] = set(); W[cur] = set(); C[cur] = set(); A[cur] = False
+        for m in REG_V.finditer(code):
+            r = regname(m)
+            T[cur].add(r)
+            if r[0] == 'v' or code[max(0, m.start() - 1):m.start()] == '&' or WRITE_AFTER.match(code, m.end()):
+                W[cur].add(r)
+        for m in IPA_TRAMP.finditer(code):
+            C[cur].add(m.group(1))
+        for c in CALL.finditer(code):
+            n = c.group(1)
+            if n.startswith('func_'):
+                C[cur].add(n)
+            elif n in IPA_ALL_CALLS or n.startswith('ps3_taskwait_') or n not in ALLOWED:
+                A[cur] = True; why[cur] = n; break
+        if not A[cur]:
+            rest = IPA_OK_CTX.sub('', REG_V.sub('', code))
+            if re.search(r'\bctx\b', rest) or 'g_active_ctx' in rest:
+                A[cur] = True; why[cur] = 'ctx'
+    # close over callees (and trampoline targets); anything undefined is ALL
+    changed = True
+    while changed:
+        changed = False
+        for f in T:
+            if A[f]:
+                continue
+            for c in C[f]:
+                if c not in T or A[c]:
+                    A[f] = True; why[f] = why.get(f) or ('->' + c); changed = True; break
+                if not (T[c] <= T[f] and W[c] <= W[f]):
+                    T[f] |= T[c]; W[f] |= W[c]; changed = True
+    out = {}
+    for f in T:
+        out[f] = (None, None) if A[f] else (frozenset(T[f]), frozenset(W[f]))
+    stats['ipa_fns'] = len(out); stats['ipa_all'] = sum(1 for f in A if A[f])
+    return out
+
+
 def main():
     src, dst = sys.argv[1], sys.argv[2]
     data = open(src, 'r', encoding='latin-1', newline='').read()
@@ -576,6 +745,9 @@ def main():
             lines = [ND_SUB(l) for l in lines]
             ND_SUB = None
     stats = dict(fns=0, skipped=0, skipped_ctx=0, sync=0, regs=0, spills=0, total=0)
+    if IPA:
+        global IPA_SUM
+        IPA_SUM = ipa_scan(src, stats)
     vmb = '--vmb' in sys.argv
     if vmb:
         stats['vmb'] = 0
@@ -595,6 +767,7 @@ def main():
             o.append(l); i += 1
             if not helpers_done and l.startswith('#include "ppu_recomp.h"'):
                 o.append(VR_HELPERS); helpers_done = True
+                if ABI2: o.append(abi2_protos())
             continue
         j = i + 1
         while j < n and not lines[j].startswith('}'):
@@ -610,11 +783,19 @@ def main():
                 i = j + 1
                 continue
         r = transform_fn(m.group(1), body, stats)
+        fast = ABI2 and m.group(1) in ABI2_FAST
+        if fast:
+            if vmb: raise SystemExit('--abi2 with --vmb is not supported')
+            l = abi2_hdr(m.group(1)) + '\n'
+            stats['abi2_fns'] = stats.get('abi2_fns', 0) + 1
         if vmb:
             o.append(VMB_ON); stats['vmb'] += 1
         if r is None:
             o.append(l)
             if vmb: o.append(VMB_DECL)
+            if fast:
+                o.append(''.join('    ctx->gpr[%s] = a_%s;\n' % (p[1:], p) for p in ABI2_FAST[m.group(1)]))
+                stats['abi2_plain'] = stats.get('abi2_plain', 0) + 1
             o.extend(lines[i + 1:j + 1])
         else:
             head, decl, out, end = r
@@ -623,6 +804,8 @@ def main():
             o.append(decl); o.extend(out)
             o.append('    ' + end + '\n'); o.append(lines[j])
             o.append('#undef RC_RL\n')
+        if fast:
+            o.append(abi2_wrap(m.group(1)))
         if vmb:
             o.append(VMB_OFF)
         i = j + 1

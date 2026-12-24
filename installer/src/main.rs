@@ -568,6 +568,10 @@ fn cmd_update(s: &Session) -> Result<()> {
         );
     }
 
+    if s.root.join(".git").exists() && !s.o.force {
+        bail!("this folder is a git checkout: update it with git, then run the installer again.");
+    }
+
     util::heading("Checking for updates");
     util::info(&format!(
         "github.com/{}  (branch {})",
@@ -669,6 +673,24 @@ fn write_update_script(s: &Session) -> Result<()> {
 
 fn write_launcher(s: &Session, vars: &Vars, exe: &Path, elf: &Path) -> Result<PathBuf> {
     write_update_script(s)?;
+    // An install made from the repository's own files has the programs in installer/bin only.
+    if cfg!(windows) {
+        for (from, to) in [
+            (
+                "infamous-installer.exe",
+                "installer/infamous-installer.exe".to_string(),
+            ),
+            ("infamous-launch.exe", format!("{}.exe", s.m.game_title)),
+        ] {
+            let (from, to) = (
+                s.installer_dir.join("bin").join(from),
+                util::join_slash(&s.root, &to),
+            );
+            if from.is_file() && !to.is_file() {
+                util::copy_file(&from, &to)?;
+            }
+        }
+    }
     let cwd = vars.expand(&s.m.launch_cwd)?;
     let out = vars.expand(s.m.launch_stdout.as_deref().unwrap_or(""))?;
     let err = vars.expand(s.m.launch_stderr.as_deref().unwrap_or(""))?;
@@ -811,29 +833,23 @@ fn cmd_extract_iso(o: &Opts) -> Result<()> {
 }
 
 fn cmd_package(s: &Session) -> Result<()> {
-    let out = s.o.out.clone().ctx(|| "package needs --out <setup.exe>")?;
+    let out =
+        s.o.out
+            .clone()
+            .ctx(|| "package needs --out <inFamous.exe>")?;
     if lock::Lock::load(&s.installer_dir.join("generated.lock"))?.is_none() {
         bail!("installer/generated.lock is missing; run make-patches first");
     }
     let me = std::env::current_exe()?;
     let dir = me.parent().ctx(|| "no exe folder")?.to_path_buf();
     let ext = if cfg!(windows) { ".exe" } else { "" };
-    let stub = dir.join(format!("infamous-setup{ext}"));
     let launcher = dir.join(format!("infamous-launch{ext}"));
-    for p in [&stub, &launcher] {
-        if !p.is_file() {
-            bail!(
-                "{} is missing; build everything first: cargo build --release",
-                p.display()
-            );
-        }
+    if !launcher.is_file() {
+        bail!(
+            "{} is missing; build everything first: cargo build --release",
+            launcher.display()
+        );
     }
-    // Keep updater-downloadable copies in the published repository. The package itself maps these
-    // binaries directly to their installed locations below, so it does not carry duplicate copies.
-    let bin_dir = s.installer_dir.join("bin");
-    std::fs::create_dir_all(&bin_dir)?;
-    std::fs::copy(&me, bin_dir.join(format!("infamous-installer{ext}")))?;
-    std::fs::copy(&launcher, bin_dir.join(format!("infamous-launch{ext}")))?;
     let mut skip = Vec::new();
     if let Some(l) = &s.m.link_name {
         skip.push(l.clone());
@@ -850,8 +866,22 @@ fn cmd_package(s: &Session) -> Result<()> {
         .map(|f| (f.clone(), util::join_slash(&s.root, f)))
         .collect();
     list.push((format!("installer/infamous-installer{ext}"), me.clone()));
-    list.push((format!("{}{ext}", s.m.game_title), launcher));
-    let size = payload::write(&stub, &list, &out)?;
+    list.push((format!("{}{ext}", s.m.game_title), launcher.clone()));
+    // Library sources leave their paths in the programs, and with them the name of whoever built them.
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        for (rel, p) in &list {
+            if util::contains_path(&std::fs::read(p)?, &home) {
+                bail!("{rel} contains the path of your user folder. Build the programs with installer\\release.cmd.");
+            }
+        }
+    }
+    // Keep updater-downloadable copies in the published repository. The package itself maps these
+    // binaries directly to their installed locations below, so it does not carry duplicate copies.
+    let bin_dir = s.installer_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    std::fs::copy(&me, bin_dir.join(format!("infamous-installer{ext}")))?;
+    std::fs::copy(&launcher, bin_dir.join(format!("infamous-launch{ext}")))?;
+    let size = payload::write(&launcher, &list, &out)?;
     util::info(&format!(
         "{} files -> {} ({})",
         list.len(),

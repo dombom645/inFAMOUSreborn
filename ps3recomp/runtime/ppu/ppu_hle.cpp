@@ -18,6 +18,7 @@
  */
 #include "ppu_recomp.h"   /* ppu_context */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
 #include <stdlib.h>       /* getenv */
 #include <stdint.h>
@@ -122,6 +123,8 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd,
                                     uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
 /* Weak: builds that don't link cellGcmSys.c (test harnesses) get a null and skip. */
 extern "C" __attribute__((weak)) void ppu_gcm_pump(void);
+/* the only place with the weak reference: ThinLTO copied its users into the lifted modules, and lld-link then saw ppu_gcm_pump defined twice */
+static __attribute__((noinline)) void gcm_pump_if(void) { if (ppu_gcm_pump) ppu_gcm_pump(); }
 /* The SPURS SPU kernel spawn hook, whose real definition is per-port
  * (flow_spurs_kernel.c). This used to be a weak extern DECLARATION written at
  * block scope inside ps3_hle_call, guarded by a test of its own address -- so
@@ -350,7 +353,7 @@ extern "C" void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx)   /* v213: wra
     /* Deliver any pending vblank/flip tick on THIS (guest) thread, serialized with
      * guest execution -- the vblank ticker only marks ticks pending; the handlers
      * run here so guest code never executes concurrently on the ticker thread. */
-    if (ppu_gcm_pump) ppu_gcm_pump();
+    if ((ctx->thread_id & ~0xFull) != 0x5AF0u) gcm_pump_if();   /* local: not on anim_par.cpp's helpers */
 
     /* YDKJ_TUNERFIX (at the top so it wins over any registered handler): the
      * profiler-presence query sysPrxForUser 0xE0998DBF, called by libsre
@@ -904,8 +907,42 @@ volatile unsigned long long g_icall_main = 0;
 extern "C" int g_hlestat_on;
 int g_hlestat_on = -1;
 static struct { uint32_t nid; const char* name; unsigned long long n, cyc; } s_hs[512];
+/* 2026-12-19: sys_lwmutex_lock / unlock are most of the main thread's HLE calls, and the general dispatch (guards, trace
+ * switches, two table lookups) cost more than the handlers. When every diagnostic this path would serve is off, take an
+ * uncontended lock / unlock directly: pump, caller's TOC slot and result as ps3_hle_call_impl leaves them.
+ * HLE_QUICK=0 = old. Decided after the first 20000 calls: by then the PRXs are loaded. */
+extern "C" int ps3_lwm_quick(ppu_context* ctx, int lock);
+extern "C" int ps3_lwm_quick_ok(void);
+static int s_hle_quick = -1;
+static void hle_quick_decide(void)
+{
+    static volatile long n = 0;
+    if (_InterlockedIncrement(&n) != 20000) return;
+    static const char* const diag[] = { "HLE_BT_EVERY", "PS3_HLE_TRACE", "PS3_HLE_TRACE_AT", "PS3_HLE_ARGS", "PS3_MILESTONE_OUT", "FLOW_NOSPILL", "DEP_TRACE" };
+    const char* e = getenv("HLE_QUICK");
+    int ok = !(e && *e == '0') && !hle_fz_needed() && ps3_lwm_quick_ok() &&
+             !prx_resolve_export(0x1573DC3Fu) && !prx_resolve_export(0x1BC200F4u);
+    for (const char* d : diag) { const char* v = getenv(d); if (v && *v && *v != '0') ok = 0; }
+    fprintf(stderr, "[HLE] short way for free lwmutexes: %s (HLE_QUICK=0 = off)\n", ok ? "ON" : "off");
+    s_hle_quick = ok;
+}
+extern "C" int g_hle_nolock; int g_hle_nolock = 0;
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+    if (__builtin_expect(g_hle_nolock, 0) && (nid == 0x1573DC3Fu || nid == 0x1BC200F4u)) { ctx->gpr[3] = 0; return; }   /* offline replay: one thread, locks as another thread left them */
+    if ((nid == 0x1573DC3Fu || nid == 0x1BC200F4u) && ctx && s_hle_quick) {
+        if (s_hle_quick < 0) hle_quick_decide();
+        else {
+            gcm_pump_if();
+            if (ps3_lwm_quick(ctx, nid == 0x1573DC3Fu)) { vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]); return; }
+        }
+    }
+    if (__builtin_expect(PS3_FT_ON(), 0) && ctx) {   /* PS3_FTRACE: HLE calls that block (lwcond/lwmutex/...) */
+        const uint64_t t0 = ps3_ft_now();
+        ps3_hle_call_impl(nid, ctx);
+        ps3_ft_span_min(PS3_FT_SYSCALL, (uint32_t)ctx->thread_id, nid, 1, t0, ps3_ft_now());
+        return;
+    }
     if (__builtin_expect(g_hlestat_on < 0, 0)) { const char* e = getenv("HLESTAT"); g_hlestat_on = (e && *e == '1'); }
     if (!g_hlestat_on || !ctx || ctx->thread_id != 1) { ps3_hle_call_impl(nid, ctx); return; }
     const unsigned long long t0 = __rdtsc();

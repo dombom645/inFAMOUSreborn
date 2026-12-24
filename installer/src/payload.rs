@@ -21,7 +21,7 @@ pub fn write(stub: &Path, files: &[(String, PathBuf)], out: &Path) -> Result<u64
     let exe = std::fs::read(stub).ctx(|| format!("reading {}", stub.display()))?;
     if find(&exe).is_some() {
         bail!(
-            "{} already carries a payload; use the freshly built infamous-setup.exe",
+            "{} already carries a payload; use the freshly built infamous-launch.exe",
             stub.display()
         );
     }

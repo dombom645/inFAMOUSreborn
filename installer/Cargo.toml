@@ -15,29 +15,24 @@ path = "src/lib.rs"
 name = "infamous-installer"
 path = "src/main.rs"
 
-# inFamous.exe: the launcher (native settings dialog, then starts the game without a console).
+# inFamous.exe: installs the game the first time, and is its launcher from then on
+# (`infamous-installer package` appends the port to it for the download).
 [[bin]]
 name = "infamous-launch"
 path = "src/bin/infamous-launch.rs"
-
-# inFamous Setup: the point-and-click installer (`infamous-installer package` appends the port).
-[[bin]]
-name = "infamous-setup"
-path = "src/bin/infamous-setup.rs"
 required-features = ["gui"]
 
 [features]
 default = ["gui"]
 gui = ["dep:eframe", "dep:rfd"]
+# Tests only: the window writes a picture of itself when the file named by INFAMOUS_UI_SHOT + ".req" appears.
+shots = []
 
-# Only the setup window (eframe) and the launcher dialog (windows-sys, Windows only) have dependencies. Everything that touches the game files (ISO reading,
-# decryption, patching, hashing) is in this crate with no third-party code.
+# Only the window (eframe) and its file dialogs (rfd) have dependencies. Everything that touches the game files
+# (ISO reading, decryption, patching, hashing) is in this crate with no third-party code.
 [dependencies]
 eframe = { version = "0.29", optional = true }
 rfd = { version = "0.15", optional = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

@@ -35,6 +35,9 @@ const uiov_trainer_api* volatile g_uiov_trainer = 0;
 #include "rsx_d3d12_abi.h"   /* struct-returning D3D12 calls for every Windows SDK */
 #include <d3dcompiler.h>
 #include <xinput.h>
+#ifdef PS3RECOMP_SDL3
+#include "../input/pad_sdl3.h"
+#endif
 #include <math.h>
 #include <limits.h>
 
@@ -190,7 +193,8 @@ int uiov_pad_gate(void)
 }
 
 /* ---------------- input ---------------- */
-enum { IN_OK = 1, IN_BACK = 2, IN_LEFT = 4, IN_RIGHT = 8, IN_TAB = 16, IN_UP = 32, IN_DOWN = 64, IN_SELECT = 128 };
+enum { IN_OK = 1, IN_BACK = 2, IN_LEFT = 4, IN_RIGHT = 8, IN_TAB = 16, IN_UP = 32, IN_DOWN = 64, IN_SELECT = 128,
+       IN_TABL = 256, IN_TABR = 512 };   /* local: settings tabs, L1 / R1, Q / E */
 static unsigned read_input(HWND hwnd)
 {
     unsigned b = 0;
@@ -205,13 +209,34 @@ static unsigned read_input(HWND hwnd)
         if ((w & XINPUT_GAMEPAD_DPAD_UP) || st.Gamepad.sThumbLY > 16000) b |= IN_UP;
         if ((w & XINPUT_GAMEPAD_DPAD_DOWN) || st.Gamepad.sThumbLY < -16000) b |= IN_DOWN;
         if (w & XINPUT_GAMEPAD_BACK) b |= IN_SELECT;
+        if (w & XINPUT_GAMEPAD_LEFT_SHOULDER) b |= IN_TABL;
+        if (w & XINPUT_GAMEPAD_RIGHT_SHOULDER) b |= IN_TABR;
     }
     { extern volatile unsigned g_pad_file_held;   /* v219: PAD_FILE (unattended bench driver), PS3 button mask */
       const unsigned m = g_pad_file_held;
       if (m & 0x4000) b |= IN_OK;     if (m & 0x2000) b |= IN_BACK;
       if (m & 0x0080) b |= IN_LEFT;   if (m & 0x0020) b |= IN_RIGHT;
       if (m & 0x0010) b |= IN_UP;     if (m & 0x0040) b |= IN_DOWN;
-      if (m & 0x0001) b |= IN_SELECT; }
+      if (m & 0x0001) b |= IN_SELECT;
+      if (m & 0x0400) b |= IN_TABL;   if (m & 0x0800) b |= IN_TABR; }
+#ifdef PS3RECOMP_SDL3
+    {   /* local: PlayStation / Steam pads read through SDL3 (pad_sdl3.c) -- a DualShock 4's Cross must confirm these
+         * dialogs too; this read only saw XInput pads and the keyboard (Enter), so "Press X" needed Enter. */
+        PadSdlPad sp[4];
+        const int ns = pad_sdl3_get(sp, 4);
+        for (int i = 0; i < ns; i++) {
+            if (!sp[i].connected) continue;
+            const unsigned m = sp[i].buttons;
+            if (m & 0x4000) b |= IN_OK;     if (m & 0x2000) b |= IN_BACK;
+            if ((m & 0x0080) || sp[i].lx < 64)  b |= IN_LEFT;
+            if ((m & 0x0020) || sp[i].lx > 192) b |= IN_RIGHT;
+            if ((m & 0x0010) || sp[i].ly < 64)  b |= IN_UP;
+            if ((m & 0x0040) || sp[i].ly > 192) b |= IN_DOWN;
+            if (m & 0x0001) b |= IN_SELECT;
+            if (m & 0x0400) b |= IN_TABL;   if (m & 0x0800) b |= IN_TABR;
+        }
+    }
+#endif
     if (hwnd && GetForegroundWindow() == hwnd) {
         #define K(vk) (GetAsyncKeyState(vk) & 0x8000)
         if (K(VK_RETURN) || K(VK_SPACE) || K('Z')) b |= IN_OK;
@@ -219,6 +244,8 @@ static unsigned read_input(HWND hwnd)
         if (K(VK_LEFT) || K('A')) b |= IN_LEFT;
         if (K(VK_RIGHT) || K('D')) b |= IN_RIGHT;
         if (K(VK_TAB)) b |= IN_TAB;
+        if (K('Q')) b |= IN_TABL;
+        if (K('E')) b |= IN_TABR;
         if (K(VK_UP) || K('W')) b |= IN_UP;
         if (K(VK_DOWN) || K('S')) b |= IN_DOWN;
         #undef K
@@ -503,6 +530,16 @@ static int gfx_init(ID3D12Device* dev, DXGI_FORMAT rtfmt)
  * environment at startup (it overrides the launcher). Live settings apply at once through the g_* hooks below;
  * the ones marked "restart" are read once at startup.
  * =========================================================================*/
+/* local: hold Cross to skip a comic (infamous-recomp/cutscene_skip.cpp sets these, skip_tick draws them) */
+/* COMIC_SKIP_TEST: does not work yet, so only builds with this define have it (whatever settings.ini says) */
+#ifdef COMIC_SKIP_TEST
+volatile int g_ui_comic_skip = 1, g_skip_state = 0;
+#else
+volatile int g_ui_comic_skip = 0, g_skip_state = 0;
+#endif
+volatile unsigned long long g_skip_t = 0, g_skip_seen = 0, g_skip_hint_t = 0;
+volatile float g_skip_hold = 0.0f;
+extern volatile float g_audio_fade;   /* cellAudio.c */
 volatile int g_ui_fps_cap = -2;      /* -2 not set (launcher F7 behaviour), 0 off, 1 auto (v209), else fps -- infamous_clock_probe.h */
 volatile int g_ui_kbm_glyphs = -1;   /* -1 env, 0 controller, 1 auto, 2 keyboard/mouse -- rsx_d3d12_backend.c */
 volatile int g_ui_mouse_speed = 0;   /* 0 env, else px/s for a full stick -- cellPad.c */
@@ -514,13 +551,26 @@ volatile unsigned long long g_pause_menu_built_ms = 0;   /* infamous-recomp/stub
 /* v195: set by the native pause-menu entries (stubs.cpp, script natives on the PPU thread): 1 = Settings, 2 = Quit Game */
 volatile int g_uiov_request = 0;
 /* v243K: val/name 8 -> 12 (Language has 12 choices) */
-typedef struct { const char* key; const char* label; int restart; int n; const char* val[12]; const char* name[12]; int cur, saved; } MItem;
+/* local: 16 -> 24 (the stick rows have 21 steps) */
+#define MI_MAXV 24
+typedef struct { const char* key; const char* label; int restart; int n; const char* val[MI_MAXV]; const char* name[MI_MAXV]; int cur, saved; } MItem;
+/* local: controller stick rows, read by cellPad.c (-1 = not set here) */
+extern volatile int g_ui_pad_port_dz, g_ui_pad_dz_l, g_ui_pad_dz_r, g_ui_pad_cam_accel;
+#define PCT21(a, b) { "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95", "100" }, \
+    { a, "5%", "10%", "15%", "20%", "25%", "30%", "35%" b, "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%" }
 static MItem s_mi[] = {
     { "FULLSCREEN",      "Display Mode",       0, 2, { "0", "1" }, { "Windowed", "Fullscreen" } },
     { "PRESENT_VSYNC",   "VSync",              0, 2, { "0", "1" }, { "Off", "On" } },
-    { "UI_FPS_CAP",      "Frame Rate Limit",   0, 6, { "0", "60", "50", "45", "40", "30" }, { "Off", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS" } },   /* v209b: Auto removed */
+    { "UI_FPS_CAP",      "Frame Rate Limit",   0, 16, { "0", "240", "200", "180", "165", "144", "120", "100", "90", "82", "72", "60", "50", "45", "40", "30" },
+                                                     { "Off", "240 FPS", "200 FPS", "180 FPS", "165 FPS", "144 FPS", "120 FPS", "100 FPS", "90 FPS", "82 FPS", "72 FPS", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS" } },   /* v209b: Auto removed; local: 72..240 added, stays a < > row (mi_slider) */
     { "KBM_GLYPHS",      "Button Prompts",     0, 3, { "1", "0", "2" }, { "Automatic", "Controller", "Keyboard & Mouse" } },
     { "PAD_MOUSE_SPEED", "Mouse Speed",        0, 5, { "900", "650", "450", "325", "225" }, { "1 (Slow)", "2", "3", "4", "5 (Fast)" } },
+    /* local: controller sticks (cellPad.c): the port's extra dead zone, the game's own dead zone per stick, camera turn acceleration */
+    { "PAD_PORT_DZ",     "Extra Stick Dead Zone (port)", 0, 2, { "0", "1" }, { "Off", "On (24%)" } },
+    { "PAD_DZ_RIGHT",    "Camera Stick Dead Zone", 0, 21, PCT21("0% (none)", " (original)") },
+    { "PAD_DZ_LEFT",     "Move Stick Dead Zone",   0, 21, PCT21("0% (none)", " (original)") },
+    { "PAD_CAM_ACCEL",   "Camera Acceleration",    0, 21, { "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95", "100" },
+                                                           { "Off", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100% (original)" } },
     { "RES_SCALE",       "Resolution",         1, 5, { "1", "1.5", "2", "2.5", "3" }, { "720p", "1080p", "1440p", "1800p", "2160p (4K)" } },
     { "SHADOWS",         "Shadows",            1, 2, { "1", "0" }, { "On", "Off" } },
     { "TEX_ANISO",       "Texture Filtering",  1, 5, { "-1", "0", "4", "8", "16" }, { "Game Default", "Bilinear", "4x Anisotropic", "8x Anisotropic", "16x Anisotropic" } },
@@ -528,24 +578,32 @@ static MItem s_mi[] = {
     /* v243K (from PR #25): DLSS / FSR upscaling and FSR frame generation -- rows exist only in a build made with the
      * NVIDIA DLSS SDK (PS3RECOMP_NGX) and/or the AMD FSR SDK (PS3RECOMP_FFX); rsx_dlss.cpp reads UPSCALER / FSR_FG. */
 #if defined(PS3RECOMP_NGX) && defined(PS3RECOMP_FFX)
-    { "UPSCALER",        "Upscaling",          1, 9, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance" },
-                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance" } },
+    { "UPSCALER",        "Upscaling",          1, 13, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
+                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
 #elif defined(PS3RECOMP_NGX)
-    { "UPSCALER",        "Upscaling",          1, 5, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance" },
-                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance" } },
+    { "UPSCALER",        "Upscaling",          1, 9, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
+                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
 #elif defined(PS3RECOMP_FFX)
-    { "UPSCALER",        "Upscaling",          1, 5, { "off", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance" },
-                                                     { "Off", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance" } },
+    { "UPSCALER",        "Upscaling",          1, 9, { "off", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
+                                                     { "Off", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
+#elif defined(PS3RECOMP_DLSS)   /* FSR 1.0 needs no SDK */
+    { "UPSCALER",        "Upscaling",          1, 5, { "off", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
+                                                     { "Off", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
 #endif
 #ifdef PS3RECOMP_FFX
     { "FSR_FG",          "Frame Generation",   1, 2, { "0", "1" }, { "Off", "On (FSR)" } },
 #endif
+#ifdef COMIC_SKIP_TEST
+    { "CUTSCENE_SKIP",   "Skip Comics",        0, 2, { "1", "0" }, { "Hold Cross", "Off" } },   /* local: cutscene_skip.cpp */
+#endif
+    /* local: skip the startup logo movie and the autosave notice (ppu_fs.cpp, cellMsgDialog.c; read at the next start) */
+    { "SKIP_INTRO",      "Skip Intro Logos and Notice", 0, 2, { "0", "1" }, { "Off", "On" } },
     /* v243K (from PR #25): game language (dialogue, subtitles, HUD); cellSysutil.c + infamous_lang.h read PS3_LANG */
     { "PS3_LANG",        "Language",           1, 12, { "english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t" },
                                                       { "English (US)", "English (UK)", "French", "German", "Italian", "Spanish", "Dutch", "Polish", "Portuguese", "Russian", "Korean (text)", "Chinese (text)" } },
 };
 #define MI_N ((int)(sizeof s_mi / sizeof s_mi[0]))
-enum { MR_RESUME = MI_N, MR_QUIT = MI_N + 1, MR_N = MI_N + 2 };
+enum { MR_RESET = MI_N, MR_RESUME = MI_N + 1, MR_QUIT = MI_N + 2, MR_N = MI_N + 3 };   /* local: + Reset to Defaults */
 static int s_menu_inited, s_menu_sel, s_menu_confirm, s_menu_csel, s_restart_note;
 static ULONGLONG s_menu_t_open;
 static unsigned s_menu_prev;
@@ -553,6 +611,33 @@ static float s_row_y0[MR_N], s_row_y1[MR_N], s_row_x0, s_row_x1, s_hint_r[4];
 static int s_hint_on, s_menu_quitonly;
 static int s_wm_on; static ULONGLONG s_wm_last;   /* v238 pause watermark */
 static float s_cbtn[2][4];   /* v195: confirm buttons (mouse) */
+/* local: tabs (Q / E, L1 / R1, or click). General = display + language, Graphics = the restart settings, Controls = PAD_*. */
+static const char* const s_tab_name[] = { "General", "Graphics", "Controls" };
+#define TAB_N 3
+static int s_menu_tab;
+static float s_tab_r[TAB_N][4];
+static float s_trk_x0[MR_N], s_trk_x1[MR_N];   /* slider tracks of the last layout (0 = not a slider) */
+static int mi_tab(int i)
+{
+    const char* k = s_mi[i].key;
+    if (!strncmp(k, "PAD_", 4)) return 2;
+    if (s_mi[i].restart && strcmp(k, "PS3_LANG")) return 1;
+    return 0;
+}
+static int mi_slider(int i) { return i < MI_N && s_mi[i].n >= 11 && strcmp(s_mi[i].key, "UI_FPS_CAP"); }
+/* the rows of the current tab: its settings, then Reset to Defaults, Back and Quit Game */
+static int menu_rows(int* out)
+{
+    int n = 0;
+    for (int i = 0; i < MI_N; i++) if (mi_tab(i) == s_menu_tab) out[n++] = i;
+    out[n++] = MR_RESET; out[n++] = MR_RESUME; out[n++] = MR_QUIT;
+    return n;
+}
+static void menu_set_tab(int t)
+{
+    s_menu_tab = (t + TAB_N) % TAB_N;
+    int rows[MR_N]; menu_rows(rows); s_menu_sel = rows[0];
+}
 static int mi_match(const MItem* m, const char* v)
 {
     if (!v || !*v) return -1;
@@ -566,20 +651,38 @@ static void menu_apply(int i, HWND hwnd)
 {
     const MItem* m = &s_mi[i]; const char* v = m->val[m->cur];
     _putenv_s(m->key, v);
-    if (!strcmp(m->key, "FULLSCREEN")) { if (hwnd && (atoi(v) != 0) != (g_win_fullscreen != 0)) PostMessageA(hwnd, WM_KEYDOWN, VK_F11, 0); }
+    if (!strcmp(m->key, "FULLSCREEN")) {
+        /* local: never for the hidden bench window (PS3_WINDOW_HIDDEN): F11 shows the window */
+        const char* hid = getenv("PS3_WINDOW_HIDDEN");
+        if (hwnd && !(hid && *hid && *hid != '0') && (atoi(v) != 0) != (g_win_fullscreen != 0)) PostMessageA(hwnd, WM_KEYDOWN, VK_F11, 0);
+    }
     else if (!strcmp(m->key, "PRESENT_VSYNC")) g_set_vsync = atoi(v);
     else if (!strcmp(m->key, "UI_FPS_CAP")) g_ui_fps_cap = atoi(v);
+    else if (!strcmp(m->key, "CUTSCENE_SKIP")) g_ui_comic_skip = atoi(v);
     else if (!strcmp(m->key, "KBM_GLYPHS")) g_ui_kbm_glyphs = atoi(v);
     else if (!strcmp(m->key, "PAD_MOUSE_SPEED")) g_ui_mouse_speed = atoi(v);
+    else if (!strcmp(m->key, "PAD_PORT_DZ")) g_ui_pad_port_dz = atoi(v);
+    else if (!strcmp(m->key, "PAD_DZ_RIGHT")) g_ui_pad_dz_r = atoi(v);
+    else if (!strcmp(m->key, "PAD_DZ_LEFT")) g_ui_pad_dz_l = atoi(v);
+    else if (!strcmp(m->key, "PAD_CAM_ACCEL")) g_ui_pad_cam_accel = atoi(v);
 }
+static const char* settings_path(void) { const char* e = getenv("SETTINGS_FILE"); return e && *e ? e : "settings.ini"; }   /* SETTINGS_FILE: benches */
 static void menu_save(void)
 {
-    FILE* f = fopen("settings.ini", "w");
+    FILE* f = fopen(settings_path(), "w");
     if (!f) { fprintf(stderr, "[settings] could not write settings.ini\n"); return; }
     fprintf(f, "; inFamous recomp settings (written by the in-game Settings menu, pause menu > Settings). Loaded at startup; overrides the launcher.\n");
     for (int i = 0; i < MI_N; i++) fprintf(f, "%s=%s\n", s_mi[i].key, s_mi[i].val[s_mi[i].cur]);
     fclose(f);
     fprintf(stderr, "[settings] saved settings.ini\n");
+}
+static int mi_default(int i)   /* the built-in default's index */
+{
+    const char* k = s_mi[i].key;
+    if (!strcmp(k, "PAD_MOUSE_SPEED")) return 2;
+    if (!strcmp(k, "FULLSCREEN")) return 1;   /* local: fullscreen by default */
+    if (!strcmp(k, "PAD_DZ_RIGHT") || !strcmp(k, "PAD_DZ_LEFT")) return 7;   /* 35 %, the game's own */
+    return 0;
 }
 static void menu_init(HWND hwnd)
 {
@@ -587,21 +690,18 @@ static void menu_init(HWND hwnd)
     for (int i = 0; i < MI_N; i++) {
         MItem* m = &s_mi[i];
         int k = mi_match(m, getenv(m->key));
-        if (k < 0) {   /* not set: show the built-in default */
-            if (!strcmp(m->key, "PAD_MOUSE_SPEED")) k = 2;
-            else if (!strcmp(m->key, "TEX_ANISO")) k = 0;
-            else k = 0;
-        }
+        if (k < 0) k = mi_default(i);   /* not set: show the built-in default */
         m->cur = m->saved = k;
     }
     /* live settings from settings.ini take effect now (restart ones were read at startup) */
-    { FILE* f = fopen("settings.ini", "r");
+    { FILE* f = fopen(settings_path(), "r");
       if (f) { fclose(f);
-          for (int i = 0; i < MI_N; i++) if (!s_mi[i].restart) menu_apply(i, hwnd); } }
+          for (int i = 0; i < MI_N; i++) if (!s_mi[i].restart) menu_apply(i, hwnd); }
+      else for (int i = 0; i < MI_N; i++) if (!strcmp(s_mi[i].key, "FULLSCREEN")) menu_apply(i, hwnd); }   /* local: the default applies too */
 }
 static void menu_open(void)
 {
-    s_menu_open = 1; g_uiov_menu_open = 1; s_menu_sel = 0; s_menu_confirm = 0; s_menu_t_open = GetTickCount64();
+    s_menu_open = 1; g_uiov_menu_open = 1; menu_set_tab(s_menu_tab); s_menu_confirm = 0; s_menu_t_open = GetTickCount64();
     s_menu_prev = 0xFFFFFFFFu;
     fprintf(stderr, "[settings] menu open\n");
 }
@@ -612,10 +712,23 @@ static void menu_close(void)
     if (dirty) { menu_save(); for (int i = 0; i < MI_N; i++) s_mi[i].saved = s_mi[i].cur; }
     fprintf(stderr, "[settings] menu closed\n");
 }
+static void menu_change(int i, int d, HWND hwnd);
+/* local: Reset to Defaults -- the current tab's settings go back to their built-in defaults */
+static void menu_reset_tab(HWND hwnd)
+{
+    for (int i = 0; i < MI_N; i++) if (mi_tab(i) == s_menu_tab) {
+        const int k = mi_default(i);
+        if (s_mi[i].cur != k) menu_change(i, k - s_mi[i].cur, hwnd);
+    }
+    fprintf(stderr, "[settings] %s tab reset to defaults\n", s_tab_name[s_menu_tab]);
+}
 static void menu_change(int i, int d, HWND hwnd)
 {
     MItem* m = &s_mi[i];
-    m->cur = (m->cur + d + m->n) % m->n;
+    const int was = m->cur;
+    if (mi_slider(i)) { m->cur += d; if (m->cur < 0) m->cur = 0; if (m->cur >= m->n) m->cur = m->n - 1; }   /* local: sliders stop at the ends */
+    else m->cur = (m->cur + d + m->n) % m->n;
+    if (m->cur == was) return;
     menu_apply(i, hwnd);
     if (m->restart) s_restart_note = 1;
     fprintf(stderr, "[settings] %s = %s%s\n", m->key, m->val[m->cur], m->restart ? " (after restart)" : "");
@@ -701,12 +814,25 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
             if (s_menu_quitonly) { menu_close(); return 0; }
         }
     } else {
-        if (dn & IN_UP)   s_menu_sel = (s_menu_sel + MR_N - 1) % MR_N;
-        if (dn & IN_DOWN) s_menu_sel = (s_menu_sel + 1) % MR_N;
+        if (dn & IN_TABL) menu_set_tab(s_menu_tab - 1);
+        if (dn & IN_TABR) menu_set_tab(s_menu_tab + 1);
+        { int rows[MR_N]; const int nr = menu_rows(rows); int at = 0;
+          for (int k = 0; k < nr; k++) if (rows[k] == s_menu_sel) at = k;
+          if (dn & IN_UP)   at = (at + nr - 1) % nr;
+          if (dn & IN_DOWN) at = (at + 1) % nr;
+          s_menu_sel = rows[at]; }
+        {   /* local: holding left / right on a slider repeats (after 350 ms, every 50 ms) */
+            static ULONGLONG rep_t; static unsigned rep_k;
+            if (dn & (IN_LEFT | IN_RIGHT)) { rep_k = dn & (IN_LEFT | IN_RIGHT); rep_t = now + 350; }
+            else if (rep_k && (in & rep_k) && mi_slider(s_menu_sel) && now >= rep_t) { dn |= rep_k; rep_t = now + 50; }
+            if (!(in & rep_k)) rep_k = 0;
+        }
         if (s_menu_sel < MI_N) {
             if (dn & IN_LEFT)  menu_change(s_menu_sel, -1, hwnd);
-            if (dn & (IN_RIGHT | IN_OK)) menu_change(s_menu_sel, +1, hwnd);
+            if (dn & IN_RIGHT) menu_change(s_menu_sel, +1, hwnd);
+            if ((dn & IN_OK) && !mi_slider(s_menu_sel)) menu_change(s_menu_sel, +1, hwnd);
         } else if (dn & IN_OK) {
+            if (s_menu_sel == MR_RESET) menu_reset_tab(hwnd);
             if (s_menu_sel == MR_RESUME) { menu_close(); return 0; }
             if (s_menu_sel == MR_QUIT) { s_menu_confirm = 1; s_menu_csel = 1; }
         }
@@ -715,11 +841,30 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
     /* mouse: hover selects, left click = next value / activate, right click = previous value */
     { float vx, vy; static POINT s_last;
       const int lb = fg && (GetAsyncKeyState(VK_LBUTTON) & 0x8000), rb = fg && (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+      static int s_drag = -1;   /* local: the slider being dragged */
+      if (!lb) s_drag = -1;
+      if (!s_menu_confirm && mouse_virt(hwnd, bbw, bbh, &vx, &vy)) {   /* local: tabs */
+          if (lb && !lb_was) for (int t = 0; t < TAB_N; t++)
+              if (vx >= s_tab_r[t][0] && vx <= s_tab_r[t][2] && vy >= s_tab_r[t][1] && vy <= s_tab_r[t][3]) { if (t != s_menu_tab) menu_set_tab(t); lb_was = lb; rb_was = rb; return 1; }
+          if (s_drag >= 0 && s_trk_x1[s_drag] > s_trk_x0[s_drag]) {
+              MItem* m = &s_mi[s_drag]; float f = (vx - s_trk_x0[s_drag]) / (s_trk_x1[s_drag] - s_trk_x0[s_drag]);
+              if (f < 0) f = 0; if (f > 1) f = 1;
+              const int k = (int)(f * (m->n - 1) + 0.5f);
+              if (k != m->cur) menu_change(s_drag, k - m->cur, hwnd);
+          }
+      }
       if (!s_menu_confirm && mouse_virt(hwnd, bbw, bbh, &vx, &vy) && vx >= s_row_x0 && vx <= s_row_x1) {
           POINT pt; GetCursorPos(&pt);
           for (int r = 0; r < MR_N; r++) if (vy >= s_row_y0[r] && vy <= s_row_y1[r]) {
               if (pt.x != s_last.x || pt.y != s_last.y) s_menu_sel = r;
-              if (lb && !lb_was) { if (r < MI_N) menu_change(r, +1, hwnd);
+              if (lb && !lb_was && mi_slider(r) && vx >= s_trk_x0[r] - 16.0f && vx <= s_trk_x1[r] + 16.0f) {   /* local: grab the slider */
+                  s_drag = r; MItem* m = &s_mi[r]; float f = (vx - s_trk_x0[r]) / (s_trk_x1[r] - s_trk_x0[r]);
+                  if (f < 0) f = 0; if (f > 1) f = 1;
+                  const int k = (int)(f * (m->n - 1) + 0.5f);
+                  if (k != m->cur) menu_change(r, k - m->cur, hwnd);
+              }
+              else if (lb && !lb_was) { if (r < MI_N) menu_change(r, +1, hwnd);
+                                   else if (r == MR_RESET) menu_reset_tab(hwnd);
                                    else if (r == MR_RESUME) { s_last = pt; lb_was = lb; menu_close(); return 0; }
                                    else { s_menu_confirm = 1; s_menu_csel = 1; } }
               if (rb && !rb_was && r < MI_N) menu_change(r, -1, hwnd);
@@ -762,7 +907,10 @@ static void build_menu(void)
 {
     static const float BLUE[3] = { 0.36f, 0.72f, 1.0f };
     /* v243K: rows shrink when the list grows (720-unit virtual height): 40 units / 26 pt up to 11 rows */
-    const float rh = MR_N <= 11 ? 40.0f : (376.0f / (float)MR_N > 30.0f ? 376.0f / (float)MR_N : 30.0f);
+    /* local: no 30-unit floor any more (17 rows with the stick settings): rows end above the footer lines */
+    /* local: tabs -- only the current tab's rows; 40-unit rows, smaller only when a tab would run into the footer */
+    int rows[MR_N]; const int nrow = menu_rows(rows);
+    const float rh = (nrow + 0.4f) * 40.0f <= 398.0f ? 40.0f : 398.0f / (nrow + 0.4f);
     const float cx = s_vw * 0.5f, lsz = rh * 0.65f;
     float c0[4], c1[4], wt[4], gr[4], bl[4];
     if (s_menu_quitonly) {   /* v195: "Quit Game" from the pause menu: only the confirmation */
@@ -780,12 +928,29 @@ static void build_menu(void)
     }
     rgba(wt, 0.97f, 0.97f, 0.97f, 1); rgba(gr, 0.60f, 0.60f, 0.60f, 1); rgba(bl, BLUE[0], BLUE[1], BLUE[2], 1);
     const char* title = "SETTINGS";
-    text_draw(title, 8, cx - text_width(title, 8, 38.0f) * 0.5f, top + 14.0f, 38.0f, wt);
+    text_draw(title, 8, cx - text_width(title, 8, 38.0f) * 0.5f, top + 10.0f, 38.0f, wt);
+    {   /* local: tab bar */
+        const float tsz = 24.0f, gap = 56.0f, ty = top + 62.0f;
+        float tw = 0; for (int t = 0; t < TAB_N; t++) tw += text_width(s_tab_name[t], (int)strlen(s_tab_name[t]), tsz) + (t ? gap : 0);
+        float tx = cx - tw * 0.5f;
+        const char* hl = "Q / L1", * hr = "E / R1"; const float hsz = 17.0f;
+        text_draw(hl, 6, tx - 40.0f - text_width(hl, 6, hsz), ty + 4.0f, hsz, gr);
+        for (int t = 0; t < TAB_N; t++) {
+            const float w = text_width(s_tab_name[t], (int)strlen(s_tab_name[t]), tsz);
+            text_draw(s_tab_name[t], (int)strlen(s_tab_name[t]), tx, ty, tsz, t == s_menu_tab ? wt : gr);
+            if (t == s_menu_tab) rect(tx - 6.0f, ty + tsz + 6.0f, tx + w + 6.0f, ty + tsz + 9.0f, bl, bl, 0);
+            s_tab_r[t][0] = tx - 14.0f; s_tab_r[t][1] = ty - 8.0f; s_tab_r[t][2] = tx + w + 14.0f; s_tab_r[t][3] = ty + tsz + 12.0f;
+            tx += w + gap;
+        }
+        text_draw(hr, 6, tx - gap + 40.0f, ty + 4.0f, hsz, gr);
+    }
     const float x0 = cx - 400.0f, x1 = cx + 400.0f;
     s_row_x0 = x0 - 20.0f; s_row_x1 = x1 + 20.0f;
-    float y = top + (MR_N <= 11 ? 72.0f : 62.0f);
-    for (int r = 0; r < MR_N; r++) {
-        if (r == MR_RESUME) y += MR_N <= 11 ? 14.0f : 6.0f;
+    for (int r = 0; r < MR_N; r++) { s_row_y0[r] = s_row_y1[r] = -1.0f; s_trk_x0[r] = s_trk_x1[r] = 0.0f; }
+    float y = top + 116.0f;
+    for (int ri = 0; ri < nrow; ri++) {
+        const int r = rows[ri];
+        if (r == MR_RESET) y += rh * 0.4f;
         const int on = (r == s_menu_sel) && !s_menu_confirm;
         s_row_y0[r] = y - 4.0f; s_row_y1[r] = y + rh - 4.0f;
         if (on) { rgba(c0, BLUE[0], BLUE[1], BLUE[2], 0.0f); rgba(c1, BLUE[0], BLUE[1], BLUE[2], 0.22f);
@@ -797,17 +962,30 @@ static void build_menu(void)
             text_draw(m->label, (int)strlen(m->label), x0, y, lsz, col);
             if (m->restart) { const char* rs = "(restart)"; float lw = text_width(m->label, (int)strlen(m->label), lsz);
                               float g2[4]; rgba(g2, 0.45f, 0.45f, 0.45f, 1); text_draw(rs, 9, x0 + lw + 12.0f, y + rh * 0.15f, lsz * 0.7f, g2); }   /* v243K: scales with the row */
+            if (mi_slider(r)) {   /* local: slider -- track, fill, knob, value on the right */
+                const float tx0 = cx - 30.0f, tx1 = cx + 170.0f, tyc = y + lsz * 0.55f, f = (float)m->cur / (float)(m->n - 1), kx = tx0 + (tx1 - tx0) * f;
+                float tr[4]; rgba(tr, 1, 1, 1, on ? 0.30f : 0.18f);
+                rect(tx0, tyc - 2.0f, tx1, tyc + 2.0f, tr, tr, 0);
+                float fl[4]; rgba(fl, BLUE[0], BLUE[1], BLUE[2], on ? 1.0f : 0.6f);
+                rect(tx0, tyc - 2.0f, kx, tyc + 2.0f, fl, fl, 0);
+                rect(kx - 5.0f, tyc - lsz * 0.42f, kx + 5.0f, tyc + lsz * 0.42f, on ? wt : gr, on ? wt : gr, 0);
+                s_trk_x0[r] = tx0; s_trk_x1[r] = tx1;
+                const char* nm = m->name[m->cur];
+                text_draw(nm, (int)strlen(nm), x1 - text_width(nm, (int)strlen(nm), lsz), y, lsz, on ? wt : gr);
+            } else {
             char v[96]; snprintf(v, sizeof v, "%s   %s   %s", on ? "<" : " ", m->name[m->cur], on ? ">" : " ");
             text_draw(v, (int)strlen(v), x1 - text_width(v, (int)strlen(v), lsz), y, lsz, on ? wt : gr);
+            }
         } else {
-            const char* t = r == MR_RESUME ? "Back" : "Quit Game";
+            const char* t = r == MR_RESET ? "Reset to Defaults" : r == MR_RESUME ? "Back" : "Quit Game";
             text_draw(t, (int)strlen(t), x0, y, lsz, col);
         }
         y += rh;
     }
-    const char* foot = s_menu_confirm ? "" : "Up/Down select    Left/Right or click change    Esc / B close";
+    const char* foot = s_menu_confirm ? "" : "Up/Down select    Left/Right, click or drag change    Q/E or L1/R1 tabs    Esc / B close";
     if (*foot) text_draw(foot, (int)strlen(foot), cx - text_width(foot, (int)strlen(foot), 19.0f) * 0.5f, bot - 34.0f, 19.0f, gr);
-    if (s_restart_note) { const char* n = "Settings marked (restart) apply the next time the game starts.";
+    int tab_rs = 0; for (int i = 0; i < MI_N; i++) if (mi_tab(i) == s_menu_tab && s_mi[i].restart) tab_rs = 1;   /* local: tabs */
+    if (s_restart_note && tab_rs) { const char* n = "Settings marked (restart) apply the next time the game starts.";
         float y2[4]; rgba(y2, 1.0f, 0.82f, 0.35f, 1); text_draw(n, (int)strlen(n), cx - text_width(n, (int)strlen(n), 19.0f) * 0.5f, bot - 62.0f, 19.0f, y2); }
 confirm:
     if (s_menu_confirm) {
@@ -994,6 +1172,50 @@ static void tr_hud_build(void)
     rect(x0, y0, x0 + w + 24.0f, y0 + 28.0f, bg, bg, 0);
     text_draw(s_tr_hud, len, x0 + 12.0f, y0 + 14.0f - sz * 0.62f, sz, fg);
 }
+/* local: comic skip. Black comes up in 350 ms, stays until the movie file is closed (at least 300, at most 5000 ms), then goes. */
+static float s_skip_black, s_skip_hint;
+static int skip_tick(void)
+{
+#ifdef COMIC_SKIP_TEST
+    static int init; if (!init) { init = 1; const char* e = getenv("CUTSCENE_SKIP"); if (e && *e) g_ui_comic_skip = atoi(e); }
+#endif
+    const ULONGLONG now = GetTickCount64(), dt = now - g_skip_t;
+    static ULONGLONG t_in;
+    float a = 0.0f;
+    if (g_skip_state == 1) { a = dt < 350 ? dt / 350.0f : 1.0f; if (now - g_skip_seen > 2000) { g_skip_t = now; g_skip_state = 2; } t_in = 0; }
+    else if (g_skip_state == 2) {
+        a = 1.0f;
+        if (!t_in && dt > 300 && (!g_fs_cutscene_open || dt > 5000)) t_in = now;
+        if (t_in) { a = 1.0f - (now - t_in) / 500.0f; if (a <= 0.0f) { a = 0.0f; t_in = 0; g_skip_state = 0; } }
+    } else t_in = 0;
+    s_skip_black = a;
+    g_audio_fade = 1.0f - a;
+    /* the hint: for 4 s from the start of a comic and after every button press */
+    float h = 0.0f;
+    if (g_ui_comic_skip && !g_skip_state && now - g_skip_seen < 250) {
+        const ULONGLONG t = now - g_skip_hint_t;
+        h = g_skip_hold > 0.0f ? 1.0f : t < 4000 ? 1.0f : t < 4400 ? 1.0f - (t - 4000) / 400.0f : 0.0f;
+    }
+    s_skip_hint = h;
+    return a > 0.0f || h > 0.0f;
+}
+static void skip_build(void)
+{
+    if (s_skip_hint > 0.0f) {
+        const char *t0 = "Hold", *t1 = "to skip";
+        const float sz = 22.0f, isz = 26.0f, a = s_skip_hint, w0 = text_width(t0, 4, sz), w1 = text_width(t1, 7, sz);
+        const float w = w0 + w1 + isz + 48.0f, x0 = s_vw - 40.0f - w, y0 = UIOV_VW_H - 84.0f, y1 = y0 + 42.0f;
+        float bg[4], fg[4], bl[4];
+        rgba(bg, 0, 0, 0, 0.60f * a); rgba(fg, 0.95f, 0.95f, 0.95f, a); rgba(bl, 0.36f, 0.72f, 1.0f, a);
+        rect(x0, y0, x0 + w, y1, bg, bg, 0);
+        if (g_skip_hold > 0.0f) rect(x0, y1 - 4.0f, x0 + w * g_skip_hold, y1, bl, bl, 0);
+        const float ty = y0 + 20.0f - sz * 0.62f;
+        text_draw(t0, 4, x0 + 16.0f, ty, sz, fg);
+        icon_draw(0xF083u, x0 + 24.0f + w0, y0 + 8.0f, isz, a);
+        text_draw(t1, 7, x0 + 32.0f + w0 + isz, ty, sz, fg);
+    }
+    if (s_skip_black > 0.0f) { float c[4]; rgba(c, 0, 0, 0, s_skip_black); rect(0, 0, s_vw, UIOV_VW_H, c, c, 0); }
+}
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 /* v212 F1 FPS counter: frames this overlay was drawn for (= presented guest frames), averaged over 0.5 s, top-left. */
 volatile int g_uiov_show_fps = 0;
@@ -1007,8 +1229,67 @@ static void fps_tick(void)
     const double dt = (double)(t.QuadPart - t0.QuadPart) / (double)f.QuadPart;
     if (dt >= 0.5) { s_fps_val = n / dt; n = 0; t0 = t; }
 }
+/* local (2026-12-20) REC key (F7, rsx_d3d12_backend.c WndProc): records the same profile as "Profile inFamous.cmd" -- the
+ * frame/job timeline (ps3_ftrace.h) and the main thread's call chains every 1 ms (ppu_loader.cpp) -- into
+ * _bench\runs\cap\prof-<date>-<time>.*, until F7 again or 8 minutes. Off: nothing runs; one test per frame here. */
+#include "ps3emu/ps3_ftrace.h"
+volatile int g_rec_req = 0;
+extern int ps3_prof_live_start(const char* path, const char* pc_path);
+extern void ps3_prof_live_stop(void);
+static int s_rec = 0;   /* 0 off, 1 recording, 2 saving, 3 "saved" message */
+static ULONGLONG s_rec_t0 = 0, s_rec_until = 0;
+static char s_rec_name[64];
+static void rec_tick(void)
+{
+    if (!g_rec_req && !s_rec) return;
+    const ULONGLONG now = GetTickCount64();
+    const int req = g_rec_req; g_rec_req = 0;
+    if (req && s_rec == 0) {
+        CreateDirectoryA("_bench", NULL); CreateDirectoryA("_bench\\runs", NULL); CreateDirectoryA("_bench\\runs\\cap", NULL);
+        SYSTEMTIME st; GetLocalTime(&st);
+        snprintf(s_rec_name, sizeof s_rec_name, "prof-%04u%02u%02u-%02u%02u%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        char rel[128], base[1024], path[1100];
+        snprintf(rel, sizeof rel, "_bench\\runs\\cap\\%s", s_rec_name);
+        if (!GetFullPathNameA(rel, sizeof base, base, NULL)) snprintf(base, sizeof base, "%s", rel);
+        snprintf(path, sizeof path, "%s.info.txt", base);
+        FILE* f = fopen(path, "w");
+        if (f) { char exe[1024]; exe[0] = 0; GetModuleFileNameA(NULL, exe, sizeof exe);
+            fprintf(f, "REC key profile\nexe %s\nstarted %02u:%02u:%02u\n", exe, st.wHour, st.wMinute, st.wSecond); fclose(f); }
+        snprintf(path, sizeof path, "%s.ftrace.txt", base);
+        if (!ps3_ft_live_start(path, 480.0, 32u << 20)) { fprintf(stderr, "[REC] could not start the trace%c", 10); return; }
+        snprintf(path, sizeof path, "%s.chain.bin", base);
+        { char pc[1100]; snprintf(pc, sizeof pc, "%s.pc.bin", base); ps3_prof_live_start(path, pc); }
+        { extern void (*g_zone_dump)(void); if (g_zone_dump) g_zone_dump(); }   /* streaming state at the press (zone_load.cpp) */
+        s_rec = 1; s_rec_t0 = now;
+        return;
+    }
+    if (s_rec == 1 && (req || ps3_ft_live_state() != 1)) {   /* F7 again, or 8 minutes / buffer full */
+        ps3_prof_live_stop();
+        ps3_ft_dump_bg();
+        s_rec = 2;
+        fprintf(stderr, "[REC] stopped after %.0f s%c", (now - s_rec_t0) / 1000.0, 10);
+        return;
+    }
+    if (s_rec == 2 && ps3_ft_live_state() == 0) { s_rec = 3; s_rec_until = now + 6000; return; }
+    if (s_rec == 3 && (now > s_rec_until || req)) s_rec = 0;
+}
+static void rec_build(void)
+{
+    if (!s_rec) return;
+    char t[64];
+    if (s_rec == 1) { const unsigned sec = (unsigned)((GetTickCount64() - s_rec_t0) / 1000);
+        snprintf(t, sizeof t, "REC %u:%02u   F7 = stop", sec / 60, sec % 60); }
+    else if (s_rec == 2) snprintf(t, sizeof t, "Saving profile...");
+    else snprintf(t, sizeof t, "Profile saved");
+    const float sz = 22.0f, w = text_width(t, (int)strlen(t), sz), y = g_uiov_show_fps ? 64.0f : 16.0f;
+    float bg[4], fg[4];
+    rgba(bg, 0, 0, 0, 0.55f); rect(16.0f, y, 16.0f + w + 24.0f, y + 36.0f, bg, bg, 0);
+    if (s_rec == 1) rgba(fg, 1.0f, 0.42f, 0.38f, 1); else rgba(fg, 0.55f, 1.0f, 0.55f, 1);
+    text_draw(t, (int)strlen(t), 28.0f, y + 18.0f - sz * 0.62f, sz, fg);
+}
 static void fps_build(void)
 {
+    rec_build();
     if (!g_uiov_show_fps) return;
     char t[32]; snprintf(t, sizeof t, "%.0f FPS", s_fps_val);
     const float sz = 26.0f, w = text_width(t, (int)strlen(t), sz);
@@ -1020,7 +1301,7 @@ static void fps_build(void)
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt)
 {
-    if (!g_uiov_show_fps || !font_load() || !gfx_init(dev, rtfmt)) return;
+    if ((!g_uiov_show_fps && !s_rec) || !font_load() || !gfx_init(dev, rtfmt)) return;
     s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
     s_vbi = (s_vbi + 1) % UIOV_FRAMES;
     s_v = s_vbmap[s_vbi]; s_nv = 0;
@@ -1031,15 +1312,18 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
                  unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, HWND hwnd)
 {
     fps_tick();   /* v212 */
+    rec_tick();   /* local REC key (F7) */
     /* v194: settings menu / pause hint (when no system dialog is up) */
     if (!D.active && font_load()) {
         s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
         int want = s_menu_open ? 0 : tr_tick(hwnd, bbw, bbh);   /* F10 trainer page / active-cheat line */
         if (!s_tr_open) want |= menu_tick(hwnd, bbw, bbh);
+        want |= skip_tick();
         if (want && gfx_init(dev, rtfmt)) {
             s_last_draw_ms = GetTickCount64();
             s_vbi = (s_vbi + 1) % UIOV_FRAMES;
             s_v = s_vbmap[s_vbi]; s_nv = 0;
+            skip_build();
             if (s_tr_open) build_trainer();
             else if (s_menu_open) build_menu();
             else { if (s_hint_on) build_hint(); if (s_wm_on) build_watermark(); else tr_hud_build(); }   /* v238 */

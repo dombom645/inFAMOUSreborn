@@ -556,7 +556,8 @@ pub fn export_files(m: &Manifest, root: &Path, skip_extra: &[String]) -> Result<
     let files: Vec<String> = files
         .into_iter()
         .filter(|f| {
-            if m.is_generated(f) {
+            // ".git" is a file in a linked worktree.
+            if f == ".git" || m.is_generated(f) {
                 return false;
             }
             util::any_match(&m.export_keep, f) || !util::any_match(&m.export_exclude, f)

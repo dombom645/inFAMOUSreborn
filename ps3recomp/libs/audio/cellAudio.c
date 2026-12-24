@@ -13,6 +13,8 @@
  */
 
 #include "../../runtime/memory/vm.h"   /* vm_commit */
+/* local: 1 = normal; the overlay turns it down while a skipped comic fades out (rsx_ui_overlay.c skip_tick) */
+volatile float g_audio_fade = 1.0f;
 #include "cellAudio.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
 #include <stdio.h>
@@ -490,6 +492,12 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
         /* v219 AUDIO_MUTE=1 (unattended bench): same copy + timing, device told the buffer is silent. */
         static int s_mute = -1; if (s_mute < 0) { const char* e = getenv("AUDIO_MUTE"); s_mute = (e && *e == '1') ? 1 : 0; }
         memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
+        { static float was = 1.0f; const float to = g_audio_fade;   /* even steps over the buffer: no clicks */
+          if (was != 1.0f || to != 1.0f) {
+              float* o = (float*)buf;
+              for (UINT32 i = 0; i < num_samples; i++) { const float g = was + (to - was) * (float)(i + 1) / (float)num_samples; o[2 * i] *= g; o[2 * i + 1] *= g; }
+              was = to;
+          } }
         hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, s_mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
         if (FAILED(hr)) wasapi_note_hr(hr);
     } else if (FAILED(hr)) {
@@ -641,6 +649,7 @@ static int audio_block_empty(const float* src, u32 nfloats)
  * 128 ms): after that the producer is taken as stopped and the port advances as before. Self-protection: 3 such
  * give-ups within 5 s (a producer that waits for +0 clears would stop dead) -> sentinel off for the session. */
 static int s_sent = -1;
+static int s_sent_off_n; static unsigned long long s_sent_off_t;   /* v249 */
 static int s_stall_run[CELL_AUDIO_PORT_MAX];
 static unsigned long long s_n_stall, s_n_stall_giveup;
 static int audio_sent_on(void)
@@ -706,9 +715,20 @@ static int audio_ports_ready(void)
     return have;
 }
 
+/* v249 clip stats (printed with AUDIO_RATE as [audio-clip]): samples the final clamp cut, blocks with any cut,
+ * peak of the stereo mix before the clamp, and the peak of the game's own port data (all channels, before the
+ * 7.1 -> stereo downmix) -- tells "the game's mix is hot" from "our downmix gain pushes it over". */
+static unsigned long long s_n_clip, s_n_clip_blk;
+volatile unsigned long long g_audio_wav_blk;   /* v249: blocks written to AUDIO_WAV so far (256 stereo frames each) */
+static float s_clip_peak, s_port_peak[CELL_AUDIO_PORT_MAX];
 /* Mix one block from all active ports into s_mix_buffer (stereo float) */
 static void audio_mix_one_block(void)
 {
+    if (s_sent == 0 && s_sent_off_n == 1 && (unsigned long long)time(NULL) - s_sent_off_t >= 20) {   /* v249 */
+        s_sent = 1; s_sent_off_n = 1; s_sent_off_t = ~0ull >> 1;
+        for (int q = 0; q < CELL_AUDIO_PORT_MAX; q++) s_stall_run[q] = 0;
+        fprintf(stderr, "[audio] v249 sentinel back ON (stall on late blocks again)\n");
+    }
     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
 
     mutex_lock(&s_audio_mutex);
@@ -746,6 +766,18 @@ static void audio_mix_one_block(void)
         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
         float* src = port->buffer + block_offset;
         const int blk_empty = audio_block_empty(src, CELL_AUDIO_BLOCK_SAMPLES * nch);   /* v145 PLC */
+        { float pk = s_port_peak[p];   /* v249 */
+          for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * nch; i++) { const float v = fabsf(ld_be_f32(&src[i])); if (v > pk && v < 1e6f) pk = v; }
+          s_port_peak[p] = pk; }
+        /* local: AUDIO_WAV8=<file> = the game's own port data, all channels, little-endian floats (ports 0 and 1 into <file>0 / 1) */
+        if (nch == 8 && p < 2) {
+            static const char* w8 = (const char*)-1; static FILE* wf[2];
+            if (w8 == (const char*)-1) w8 = getenv("AUDIO_WAV8");
+            if (w8 && *w8) {
+                if (!wf[p]) { char nm[600]; snprintf(nm, sizeof nm, "%s%d", w8, p); wf[p] = fopen(nm, "wb"); }
+                if (wf[p]) { static float t8[CELL_AUDIO_BLOCK_SAMPLES * 8]; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 8; i++) t8[i] = ld_be_f32(&src[i]); fwrite(t8, sizeof t8, 1, wf[p]); }
+            }
+        }
         const int hole = s_port_recent[p] > 0 && audio_block_missing(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
         int stall = 0;
         if (hole && audio_sent_on()) {
@@ -757,6 +789,10 @@ static void audio_mix_one_block(void)
                 s_stall_run[p] = 0; s_port_recent[p] = 0; s_n_stall_giveup++;
                 fprintf(stderr, "[audio] v145 port %d: producer silent for %d blocks -> advancing\n", p, audio_stall_max());
                 if (++s_gu_n >= 3) {
+                    /* v249: the first switch-off is only for 20 s (play_aud: 3 give-ups while the game was loading turned
+                     * the stall protection off for the whole session, so every late block in the fights lost audio);
+                     * a second one within the session (a producer that really waits for +0 clears) is for good. */
+                    s_sent_off_n++; s_sent_off_t = now; s_gu_n = 0;
                     s_sent = 0;
                     for (int q = 0; q < CELL_AUDIO_PORT_MAX; q++) {
                         AudioPortSlot* pq = &s_ports[q];
@@ -765,7 +801,8 @@ static void audio_mix_one_block(void)
                         const u32 nw = (u32)pq->param.nBlock * CELL_AUDIO_BLOCK_SAMPLES * (u32)pq->param.nChannel;
                         for (u32 i = 0; i < nw; i++) if (w[i] == 0x80u) w[i] = 0;
                     }
-                    fprintf(stderr, "[audio] v145 sentinel OFF (3 producer give-ups in 5 s)\n");
+                    fprintf(stderr, "[audio] v145 sentinel OFF (3 producer give-ups in 5 s)%s\n",
+                            s_sent_off_n == 1 ? "; v249: back on in 20 s" : "; v249: second time, off for the session");
                 }
             }
         } else if (!hole) s_stall_run[p] = 0;
@@ -966,10 +1003,13 @@ static void audio_mix_one_block(void)
     mutex_unlock(&s_audio_mutex);
 
     /* Clip to [-1.0, 1.0] */
-    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
-    }
+    { unsigned nc = 0;
+      for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+        const float a = fabsf(s_mix_buffer[i]); if (a > s_clip_peak) s_clip_peak = a;
+        if (s_mix_buffer[i] > 1.0f) { s_mix_buffer[i] = 1.0f; nc++; }
+        if (s_mix_buffer[i] < -1.0f) { s_mix_buffer[i] = -1.0f; nc++; }
+      }
+      s_n_clip += nc; if (nc) s_n_clip_blk++; }
 }
 
 /* ---------------------------------------------------------------------------
@@ -1198,6 +1238,49 @@ static void audio_feed_device(int primed)
     }
 }
 
+/* local: SPU_JOBRING: listen for the "chirp" (one short pure 2.3-7.5 kHz tone, same test as _bench/chirp2.py) and save the sound jobs behind it */
+static __declspec(noinline) void chirp_watch(const float* st)
+{
+    extern int ps3_jobring_on(void); extern void ps3_jobring_dump(int);
+    static int on = -1, n, runs, hold; static float h[512], w[512], cs[512], sn[512], old[4]; static unsigned long long blk;
+    if (on < 0) { on = ps3_jobring_on(); for (int i = 0; i < 512; i++) { w[i] = 0.5f - 0.5f * cosf(6.2831853f * i / 511.f); cs[i] = cosf(6.2831853f * i / 512.f); sn[i] = sinf(6.2831853f * i / 512.f); } }
+    if (!on) return;
+    memmove(h, h + 256, 256 * sizeof(float)); for (int i = 0; i < 256; i++) h[256 + i] = 0.5f * (st[2 * i] + st[2 * i + 1]);
+    blk++; float q[55], tot = 1e-14f, pk = 0; int k = 0;
+    for (int b = 0; b < 55; b++) { float a = 0, c = 0; for (int i = 0; i < 512; i++) { const float v = h[i] * w[i]; const int t = (i * (b + 25)) & 511; a += v * cs[t]; c += v * sn[t]; }
+        const float p = (a * a + c * c) * (16.f / (512.f * 512.f)); q[b] = p; tot += p; if (p > pk) { pk = p; k = b; } }
+    float near_ = 0; for (int b = k - 2; b <= k + 2; b++) if (b >= 0 && b < 55) near_ += q[b];
+    float s2[55]; memcpy(s2, q, sizeof s2); for (int i = 1; i < 55; i++) { const float v = s2[i]; int j = i; while (j && s2[j - 1] > v) { s2[j] = s2[j - 1]; j--; } s2[j] = v; }
+    const float lev = sqrtf(pk); const int hit = lev > 0.022f && pk > 144.f * s2[27] && near_ > 0.8f * tot && old[0] < lev * 0.4f;
+    old[0] = old[1]; old[1] = old[2]; old[2] = old[3]; old[3] = lev; if (hold) hold--;
+    runs = hit ? runs + 1 : 0;
+    if (hit && !hold && n < 12 && blk > 187 * 15) { hold = 190; fprintf(stderr, "[CHIRP] %d at %.3f s: %.0f Hz level %.3f\n", n, (double)blk * 256 / 48000.0, (k + 25) * 93.75, lev); ps3_jobring_dump(n++); }
+}
+/* local: SND_TRACE: listen for the crackle (short spikes right at block starts, several within a third of a second; same
+ * test as _bench/spikes.py) and save the sound jobs behind it. SND_TRACE_MIN: how many spikes (default 4). At most 4 files. */
+static __declspec(noinline) void crackle_watch(const float* st)
+{
+    extern int ps3_sndtrace_on(void); extern void ps3_sndtrace_dump(int);
+    static int on = -1, need = 4, n; static unsigned long long at; static float d[512], tail[4]; static unsigned long long blk, hits[8], hold; static unsigned hn;
+    if (on < 0) { on = ps3_sndtrace_on(); const char* e = getenv("SND_TRACE_MIN"); if (e && atoi(e) > 0 && atoi(e) <= 8) need = atoi(e); e = getenv("SND_TRACE_AT"); if (e) at = (unsigned long long)(atof(e) * 187.5); }
+    if (!on) return;
+    if (at && blk == at) { fprintf(stderr, "[CRACKLE] SND_TRACE_AT: %d\n", n); ps3_sndtrace_dump(n++); }
+    blk++; memmove(d, d + 256, 256 * sizeof(float));   /* d: bend (second difference, larger channel) of the last block and this one */
+    for (int i = 0; i < 256; i++) { float m = 0; for (int c = 0; c < 2; c++) { const float a = i > 1 ? st[2 * (i - 2) + c] : tail[2 * i + c], b = i > 0 ? st[2 * (i - 1) + c] : tail[2 + c], v = fabsf(st[2 * i + c] - 2 * b + a); if (v > m) m = v; } d[256 + i] = m; }
+    memcpy(tail, st + 2 * 254, sizeof tail);
+    const float h = fmaxf(d[256], fmaxf(d[257], d[258])); if (h < .02f || blk < 187 * 15) return;
+    float t[3] = { 0, 0, 0 }, u[3] = { 0, 0, 0 };      /* third largest of 80 = 97th percentile */
+    for (int i = 0; i < 80; i++) { float a = d[176 + i], b = d[268 + i]; for (int k = 0; k < 3; k++) { if (a > t[k]) { const float x = t[k]; t[k] = a; a = x; } if (b > u[k]) { const float x = u[k]; u[k] = b; b = x; } } }
+    if (h <= 5 * fmaxf(t[2], u[2]) + .01f) return;
+    hits[hn++ & 7] = blk;
+    if (hn >= (unsigned)need && blk - hits[(hn - (unsigned)need) & 7] < 64 && blk >= hold && n < 4) { hold = blk + 187 * 20; fprintf(stderr, "[CRACKLE] %d at %.2f s of the recording\n", n, (double)blk * 256 / 48000.0); ps3_sndtrace_dump(n++); }
+}
+static unsigned s_batch[8];   /* the game's sound driver asks for the tag of the current block once per pass: how far it moved since the last pass */
+static __declspec(noinline) void audio_batch_note(u64 blk, u64 nblk)
+{
+    static u64 was; const u64 d = (blk + nblk - was) % nblk; was = blk;
+    s_batch[d > 6 ? 6 : d]++;
+}
 static void audio_mix_loop_paced(void)
 {
     const uint64_t blk_ns = (uint64_t)CELL_AUDIO_BLOCK_SAMPLES * 1000000000ull / CELL_AUDIO_SAMPLE_RATE;
@@ -1246,6 +1329,12 @@ static void audio_mix_loop_paced(void)
     fprintf(stderr, "[audio] v148 stretch %s: max %.2fx, starts below %ld blocks, full at %ld; ahead %ld blocks; +%d frames lookahead\n",
             audio_stretch_on() ? "ON" : "off", audio_stretch_max(), st_lo, st_mn, ahead_blocks, ST_HS + ST_OV);
     unsigned long long n_eager = 0;
+    /* AUDIO_EVEN (default 1; 0 = off): even steps for the eager mode. The game's sound engine plans as many blocks in
+     * one go as the read index moved since its last pass. Eating every finished block at once moved it 2..8 blocks at a
+     * time, so key-ons (read once per pass) came up to 5 blocks after pitch and volume (read live by the mixer): a voice
+     * taken over from a silent sound played that old sound at the new volume for 10-25 ms = the "chirp". */
+    int even = 1; uint64_t last_cons = 0;
+    { const char* e = getenv("AUDIO_EVEN"); if (e) even = atoi(e); }
     while (s_mix_thread_running) {
         uint64_t now = audio_now_ns();
         int eager = 0;
@@ -1253,7 +1342,9 @@ static void audio_mix_loop_paced(void)
             extern volatile int g_abx;
             int dq = primed ? audio_backend_queued() : -1;
             long queued = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (dq > 0 ? dq : 0);
-            if (primed && ahead_blocks && (g_abx & 0x20) && dq >= 0 && queued < ahead_blocks * CELL_AUDIO_BLOCK_SAMPLES && audio_ports_ready()) {
+            const uint64_t gap = !even || queued < ahead_blocks * CELL_AUDIO_BLOCK_SAMPLES / 4 ? 0
+                               : queued < ahead_blocks * CELL_AUDIO_BLOCK_SAMPLES / 2 ? 2000000ull : 3600000ull;
+            if (primed && ahead_blocks && (g_abx & 0x20) && dq >= 0 && queued < ahead_blocks * CELL_AUDIO_BLOCK_SAMPLES && now - last_cons >= gap && audio_ports_ready()) {
                 eager = 1; n_eager++;
             } else {
                 if (primed) audio_feed_device(1);
@@ -1288,7 +1379,7 @@ static void audio_mix_loop_paced(void)
           static int s_run = 0;
           if (s_n_late_gaps != g0) { if (++s_run == 3) { extern void ps3_freeze_dump_now(const char*); ps3_freeze_dump_now("audio holes"); } }
           else s_run = 0; }
-        n_blocks++;
+        n_blocks++; last_cons = now;
         { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i += 4) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
           if (!nz) n_silent++; }
         { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
@@ -1299,7 +1390,16 @@ static void audio_mix_loop_paced(void)
                 fprintf(stderr, "[audio-peak] block#%u peak=%.4f\n", _n, pk); } }
         { static FILE* _wf = (FILE*)-1;
           if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); _wf = e ? fopen(e, "wb") : NULL; }
-          if (_wf) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); }
+          chirp_watch(s_mix_buffer); crackle_watch(s_mix_buffer);
+          if (_wf) { fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf);
+                     extern volatile unsigned long long g_audio_wav_blk; g_audio_wav_blk++; } }   /* v249: F7 marks log it */
+#ifdef _WIN32
+        /* local: AUDIO_WAV recordings: F2 in the game window writes the position down */
+          if (g_audio_wav_blk) { static int was; const int dn = (GetAsyncKeyState(0x71) & 0x8000) != 0;
+            if (dn && !was) { HWND fg = GetForegroundWindow(); DWORD pid = 0; if (fg) GetWindowThreadProcessId(fg, &pid);
+              if (pid == GetCurrentProcessId()) fprintf(stderr, "[audio-mark] F2 at %.2f s of the recording\n", (double)g_audio_wav_blk * CELL_AUDIO_BLOCK_SAMPLES / 48000.0); }
+            was = dn; }
+#endif
 
         /* Into the FIFO. If the device runs slower than our clock the FIFO grows;
          * past 12 blocks (64 ms) drop the oldest block (rare: clock drift). */
@@ -1324,6 +1424,12 @@ static void audio_mix_loop_paced(void)
                       n_blocks / sec, n_blocks ? 100.0 * n_silent / n_blocks : 0.0,
                       s_n_pads, s_n_drops, n_skips, s_fifo_w - s_fifo_r, audio_backend_queued(),
                       s_n_late_waits, s_late_wait_us / 1000, s_n_late_gaps, s_n_plc_conceal, s_n_plc_fadein, s_n_stall, s_n_stall_giveup, s_sent, n_eager, g_abx);
+              fprintf(stderr, "[audio-clip] v249 clipped samples %llu in %llu blocks (%.1f%% of blocks), mix peak %.2f before the clamp, port peaks %.2f %.2f%c",
+                      s_n_clip, s_n_clip_blk, n_blocks ? 100.0 * s_n_clip_blk / n_blocks : 0.0, s_clip_peak, s_port_peak[0], s_port_peak[1], 10);
+              fprintf(stderr, "[audio-batch] blocks the game planned per pass: 0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6+:%u (even %d)%c",
+                      s_batch[0], s_batch[1], s_batch[2], s_batch[3], s_batch[4], s_batch[5], s_batch[6], even, 10);
+              memset(s_batch, 0, sizeof s_batch);
+              s_n_clip = s_n_clip_blk = 0; s_clip_peak = 0; for (int q = 0; q < CELL_AUDIO_PORT_MAX; q++) s_port_peak[q] = 0;
               if (audio_stretch_on())
                   fprintf(stderr, "[audio-stretch] %llu steps, %llu stretched, +%.0f ms added, avg r %.3f, max r %.2f\n",
                           s_st_steps, s_st_sx_steps, s_st_added * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
@@ -1718,6 +1824,7 @@ s32 cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
         mutex_unlock(&s_audio_mutex);
         return CELL_AUDIO_ERROR_PARAM;
     }
+    audio_batch_note(blockNo, nblk);
     u64 t = port->read_index + blockNo - (port->read_index % nblk);
     if (blockNo < port->read_index % nblk) t += nblk;
     mutex_unlock(&s_audio_mutex);

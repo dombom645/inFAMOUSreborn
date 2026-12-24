@@ -60,7 +60,7 @@ static uint64_t ls_now_ns(void)
 }
 #endif
 
-volatile int g_yz_lockstep_on = -1;
+__attribute__((section(".hotro"))) volatile int g_yz_lockstep_on = -1;
 
 #define YZ_LOCKSTEP_MAX_SPUS         32
 #define YZ_LOCKSTEP_DEFAULT_QUANTUM  65536ull

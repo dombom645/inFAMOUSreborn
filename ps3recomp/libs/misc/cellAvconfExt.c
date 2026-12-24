@@ -19,6 +19,7 @@ extern u8* vm_base;
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -30,8 +31,17 @@ static float s_gamma = 1.0f;
  * API implementations
  * -----------------------------------------------------------------------*/
 
+/* local: AUDIO_SPEAKERS=2 reports a stereo output (a console set to stereo), so the game makes its own stereo mix; unset = 7.1 as before */
+static int audio_out_stereo(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("AUDIO_SPEAKERS"); v = (e && atoi(e) == 2) ? 1 : 0; fprintf(stderr, "[audio] speakers reported to the game: %s\n", v ? "stereo" : "7.1"); }
+    return v;
+}
+
 s32 cellAudioOutGetSoundAvailability(u32 audioOut, u32 type, u32 fs, u32 option)
 {
+    if (audio_out_stereo()) return type == CELL_AUDIO_OUT_CODING_TYPE_LPCM ? CELL_AUDIO_OUT_CHNUM_2 : 0;
     (void)audioOut;
     (void)option;
 
@@ -57,6 +67,7 @@ s32 cellAudioOutGetSoundAvailability(u32 audioOut, u32 type, u32 fs, u32 option)
 
 s32 cellAudioOutGetSoundAvailability2(u32 audioOut, u32 type, u32 fs, u32 ch, u32 option)
 {
+    if (audio_out_stereo() && ch != CELL_AUDIO_OUT_CHNUM_2) return 0;
     (void)audioOut;
     (void)option;
 
@@ -100,6 +111,7 @@ s32 cellAudioOutGetDeviceInfo(u32 audioOut, u32 deviceIndex,
     info->availableModes[2].type    = CELL_AUDIO_OUT_CODING_TYPE_LPCM;
     info->availableModes[2].channel = CELL_AUDIO_OUT_CHNUM_8;
     info->availableModes[2].fs      = CELL_AUDIO_OUT_FS_48KHZ;
+    if (audio_out_stereo()) { info->availableModeCount = 1; memset(&info->availableModes[1], 0, 2 * sizeof info->availableModes[0]); }
 
     return CELL_OK;
 }
@@ -190,7 +202,9 @@ s32 cellVideoOutSetGamma(u32 videoOut, float gamma)
  * the title queries availability separately. NID 0x4692AB35. */
 s32 cellAudioOutConfigure(u32 audioOut, void* config, void* option, u32 waitForEvent)
 {
-    (void)config; (void)option; (void)waitForEvent;
+    (void)option; (void)waitForEvent;
+    { const uint32_t ea = (uint32_t)(uintptr_t)config;   /* channel, encoder, reserved[10], downMixer */
+      if (ea) fprintf(stderr, "[audio] the game sets: %u channels, encoder %u, down-mixer %u\n", vm_read8(ea), vm_read8(ea + 1), vm_read32(ea + 12)); }
     printf("[cellAvconfExt] AudioOutConfigure(audioOut=%u) -> ok\n", audioOut);
     return 0;
 }

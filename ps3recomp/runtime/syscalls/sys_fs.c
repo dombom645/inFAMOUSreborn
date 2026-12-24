@@ -473,6 +473,8 @@ int64_t sys_fs_read(ppu_context* ctx)
      * video. ppu_fs.cpp fs_prefault is the same fix for cellFs. */
     if (size) vm_commit(buf_addr, (uint32_t)size);
     size_t nread = fread(buf, 1, (size_t)size, f->fp);
+    { extern uint32_t* volatile g_texsf_pg; void texsf_note(uint32_t, uint32_t);   /* local TEX_SF */
+      if (g_texsf_pg && nread) texsf_note((uint32_t)buf_addr, (uint32_t)nread); }
 
     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
      *

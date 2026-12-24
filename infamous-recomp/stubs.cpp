@@ -639,3 +639,119 @@ extern "C" int infamous_anim_lod_skip(ppu_context* ctx)
 /* v243K (from PR #25): the game language for the in-game Settings menu's Language row: PS3_LANG (inert unless it
  * names a language the US release lacks; see the header) */
 #include "infamous_lang.h"
+
+/* v247 static-name lookup (hand patch at the top of recompiled/ppu_recomp_003.cpp func_00195E68).
+ * func_00195E68(name) returns the index of a UTF-16 name in the engine's 647-entry built-in name table (joint names,
+ * shader slots, "film_grain", briefing quotes, ...) by a LINEAR scan that calls a case-insensitive compare
+ * (func_003860C8) for every entry, and -1 after all 647 compares -- the common case for asset names that are not
+ * built in. It runs while objects stream in (func_000A1708: a file name with its extension cut off), so the frames
+ * that bring in new things pay for hundreds of full scans. This answers from a hash of the folded names instead.
+ *
+ * Exact: equality is func_003860C8's (16-bit units, only A-Z folded to a-z, same length), the FIRST equal index wins
+ * as in the scan, a null entry matches only a null key; the table pointer is re-read on every call and the 647 entry
+ * pointers re-checked every 1024 calls, any change rebuilds (and a changed pointer falls back to the scan). A key
+ * longer than the longest name cannot match, so the key is read no further than the scan would read it.
+ * SNAME_HASH=0: the original scan. SNAME_STATS=1: calls per second and the top callers every 5 s. */
+#include <mutex>
+#include <atomic>
+#include <vector>
+namespace {
+struct SnIdx {
+    uint32_t tb = 0; uint64_t sig = 0; int n = 0; int maxlen = 0; int null_idx = -1;
+    std::vector<uint32_t> off;        /* folded names, concatenated */
+    std::vector<uint16_t> chars;
+    std::vector<uint16_t> len;
+    int32_t slot[4096];
+};
+static SnIdx* volatile s_sn = nullptr;
+static std::mutex s_sn_mu;
+static const uint32_t SN_TOC = 0x0078BFC0u, SN_N = 0x286u;   /* the scan compares indices 0..0x285; 0x286 = "names_max" */
+static inline uint32_t sn_be32(uint32_t a) { const uint8_t* p = vm_base + a; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static inline uint16_t sn_fold(uint32_t a) { const uint8_t* p = vm_base + a; uint16_t c = (uint16_t)(p[0] << 8 | p[1]); return (uint16_t)(c - 0x41u <= 0x19u ? c + 0x20 : c); }
+static inline uint32_t sn_tb() { const uint32_t r30 = sn_be32(SN_TOC - 0x79E0u); return sn_be32(r30 - 0x777Cu); }
+static uint64_t sn_sig(uint32_t tb) { uint64_t h = 1469598103934665603ull; for (uint32_t i = 0; i < SN_N; i++) { h ^= sn_be32(tb + 4 * i); h *= 1099511628211ull; } return h; }
+static inline uint32_t sn_hash(const uint16_t* s, int n) { uint32_t h = 2166136261u; for (int i = 0; i < n; i++) { h ^= s[i]; h *= 16777619u; } return h; }
+static SnIdx* sn_build(uint32_t tb)
+{
+    SnIdx* x = new SnIdx(); x->tb = tb; x->sig = sn_sig(tb); x->n = (int)SN_N;
+    for (int k = 0; k < 4096; k++) x->slot[k] = -1;
+    for (uint32_t i = 0; i < SN_N; i++) {
+        const uint32_t p = sn_be32(tb + 4 * i);
+        x->off.push_back((uint32_t)x->chars.size());
+        int l = 0;
+        if (p) for (; l < 4096; l++) { const uint16_t c = sn_fold(p + 2u * (uint32_t)l); if (!c) break; x->chars.push_back(c); }
+        x->len.push_back((uint16_t)l);
+        if (!p) { if (x->null_idx < 0) x->null_idx = (int)i; continue; }
+        if (l > x->maxlen) x->maxlen = l;
+        uint32_t h = sn_hash(x->chars.data() + x->off[i], l) & 4095u;
+        for (;; h = (h + 1) & 4095u) {
+            const int32_t j = x->slot[h];
+            if (j < 0) { x->slot[h] = (int32_t)i; break; }
+            if (x->len[j] == l && !std::memcmp(x->chars.data() + x->off[j], x->chars.data() + x->off[i], 2u * (unsigned)l)) break;   /* duplicate: first index wins */
+        }
+    }
+    std::fprintf(stderr, "[SNAME] v247 static-name hash: %d names at 0x%08X, longest %d chars\n", x->n, tb, x->maxlen);
+    return x;
+}
+static unsigned long long s_sn_calls = 0, s_sn_miss = 0;
+static uint32_t s_sn_clr[16]; static unsigned s_sn_cn[16];
+}
+void func_00195E68_v247scan(ppu_context* ctx);   /* recompiled/ppu_recomp_003.cpp: the original scan */
+extern "C" int infamous_sname_lookup(ppu_context* ctx)
+{
+    static int on = -1, stats = -1, verify = -1;
+    if (on < 0) { const char* e = std::getenv("SNAME_HASH"); on = (e && *e == '0') ? 0 : 1;
+                  const char* s = std::getenv("SNAME_STATS"); stats = (s && *s == '1') ? 1 : 0;
+                  const char* v = std::getenv("SNAME_VERIFY"); verify = (v && *v == '1') ? 1 : 0; }
+    if (!on || !vm_base) return 0;
+    const uint32_t tb = sn_tb();
+    SnIdx* x = s_sn;
+    static std::atomic<unsigned> s_chk{0};
+    if (!x || x->tb != tb || ((s_chk.fetch_add(1, std::memory_order_relaxed) & 1023u) == 0 && sn_sig(tb) != x->sig)) {
+        std::lock_guard<std::mutex> g(s_sn_mu);
+        x = s_sn;
+        if (!x || x->tb != tb || sn_sig(tb) != x->sig) { x = sn_build(tb); s_sn = x; }   /* old index leaked on purpose: readers may hold it */
+    }
+    const uint32_t key = (uint32_t)ctx->gpr[3];
+    int32_t r = -1;
+    if (!key) r = x->null_idx;
+    else {
+        uint16_t buf[4097]; int l = 0;
+        for (; l <= x->maxlen; l++) { const uint16_t c = sn_fold(key + 2u * (uint32_t)l); if (!c) break; buf[l] = c; }
+        if (l <= x->maxlen) {
+            for (uint32_t h = sn_hash(buf, l) & 4095u;; h = (h + 1) & 4095u) {
+                const int32_t j = x->slot[h];
+                if (j < 0) break;
+                if (x->len[j] == l && !std::memcmp(x->chars.data() + x->off[j], buf, 2u * (unsigned)l)) { r = j; break; }
+            }
+        }
+    }
+    if (stats) {
+        static unsigned long long t0 = 0; const unsigned long long now = GetTickCount64();
+        static std::mutex mu; std::lock_guard<std::mutex> g(mu);
+        s_sn_calls++; if (r < 0) s_sn_miss++;
+        const uint32_t lr = (uint32_t)ctx->lr; int k = 0;
+        for (; k < 16; k++) if (s_sn_clr[k] == lr || !s_sn_cn[k]) break;
+        if (k < 16) { s_sn_clr[k] = lr; s_sn_cn[k]++; }
+        if (!t0) t0 = now;
+        else if (now - t0 >= 5000) {
+            std::fprintf(stderr, "[SNAME] %.0f lookups/s (%.0f%% miss); callers:", s_sn_calls * 1000.0 / (double)(now - t0),
+                         s_sn_calls ? 100.0 * s_sn_miss / s_sn_calls : 0.0);
+            for (int q = 0; q < 16 && s_sn_cn[q]; q++) std::fprintf(stderr, " %08X:%u", s_sn_clr[q], s_sn_cn[q]);
+            std::fprintf(stderr, "\n");
+            s_sn_calls = s_sn_miss = 0; std::memset(s_sn_cn, 0, sizeof s_sn_cn); std::memset(s_sn_clr, 0, sizeof s_sn_clr); t0 = now;
+        }
+    }
+    if (verify) {   /* run the original scan too and compare (r3 = its answer afterwards) */
+        static std::atomic<unsigned long long> s_vn{0}, s_vbad{0};
+        func_00195E68_v247scan(ctx);
+        const int32_t o = (int32_t)ctx->gpr[3];
+        const unsigned long long n = ++s_vn;
+        if (o != r) { const unsigned long long b = ++s_vbad;
+            if (b <= 20) std::fprintf(stderr, "[SNAME] v247 VERIFY MISMATCH key 0x%08X: scan %d, hash %d\n", key, o, r); }
+        if ((n & (n - 1)) == 0 && n >= 1024) std::fprintf(stderr, "[SNAME] v247 verify: %llu lookups, %llu mismatches\n", n, (unsigned long long)s_vbad);
+        return 1;
+    }
+    ctx->gpr[3] = (uint64_t)(int64_t)r;
+    return 1;
+}

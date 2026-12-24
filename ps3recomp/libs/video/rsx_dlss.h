@@ -33,6 +33,10 @@
  *      FSR=1 AMD FSR instead: FSR 4 on Radeon RX 7000 / 9000, FSR 3.1 on other GPUs (AMD's loader picks).
  *      FSR_MODE=native|quality|balanced|performance|ultra (1x, 1.5x, 1.7x, 2x, 3x). FSR_SHARPNESS=<0..1> FSR's own
  *      sharpening (default 0, off). FSR_VERSION=<text> use the FSR provider whose name contains it (e.g. 3.1).
+ *      FSR1=ultra|quality|balanced|performance AMD FSR 1.0 instead: renders at 1/1.3, 1/1.5, 1/1.7 or 1/2 of the
+ *      output size (never below 720p), then enlarges and sharpens the finished frame. Uses no earlier frame, so
+ *      nothing can smear; it is not anti-aliasing. Built in (third_party/ffx_fsr1), no SDK. FSR1_SHARPNESS=<0..2>
+ *      stops, 0 = sharpest (default 0.2).
  *      FSR_FG=1 AMD FSR frame generation (with DLSS or FSR upscaling on): the swap chain is wrapped in AMD's proxy,
  *      which presents a generated frame between every two real ones; off on menus, loading screens and videos.
  *      FSR_DLL_DIR=<dir> where amd_fidelityfx_loader_dx12.dll is (default: next to the exe, then
@@ -87,7 +91,14 @@ int   rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, ui
                               uint32_t rt_w, uint32_t rt_h, uint32_t vp_w, uint32_t vp_h,
                               uint32_t guest_w, uint32_t guest_h);
 void  rsx_dlss_jitter_ndc(float* dx, float* dy);
-void  rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies);   /* camera tracking + probe */
+void  rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies);   /* camera tracking + probe; any recording thread */
+void  rsx_dlss_note_scene_draw(const uint32_t* cuse, const float* consts, uint32_t vs_hash, uint32_t fp_addr, uint32_t vcount,
+                               float zs, float zo);   /* a qualifying draw when the probe is off: camera tracking only */
+/* every draw (any recording thread): which record is the last of the scene, which one puts the scene on the display
+ * buffer. composite_like: opaque full-screen triangle/quad on the display buffer without depth test. */
+void  rsx_dlss_note_overlay(uint32_t rec_index);   /* a full-screen overlay among the display-buffer draws */
+void  rsx_dlss_note_index(uint32_t rec_index, int qualifies, uint32_t zeta_off, int composite_like);
+void  rsx_dlss_note_many(uint32_t n, uint32_t last_index, uint32_t zeta_off);   /* n scene draws at once */
 
 /* render_frame: the batch just handed to the render thread; present = it ends with a Present. */
 void  rsx_dlss_handoff(int present);
@@ -96,11 +107,20 @@ uint32_t rsx_dlss_exec_zeta(void);   /* main depth surface (guest offset) of the
 /* Replay: index of the batch's last main-scene draw (0xFFFFFFFF = none). Right after it the scene depth is complete;
  * the game clears it later in the frame (its HUD draws with depth), so the backend hands it over there. */
 uint32_t rsx_dlss_exec_last_scene_draw(void);
+int   rsx_dlss_exec_cam(float* m16);   /* the frame's camera (camera-relative world -> clip, by rows); 0 = unknown */
 void  rsx_dlss_capture_depth(struct ID3D12GraphicsCommandList* cl, struct ID3D12Resource* zeta, uint32_t* zeta_state);
 /* Replay: index of the full-screen draw that composites the finished scene onto the display buffer (0xFFFFFFFF =
  * none). Right after it the backend hands over the display buffer: DLSS works on that HUD-less image and the HUD
  * is laid back over the result unchanged. */
 uint32_t rsx_dlss_exec_composite_draw(void);
+/* Replay: full-screen draws laid over the scene AFTER the composite, together with the HUD (inFamous: the dark screen
+ * corners of areas without power; full-screen dimming). They change nearly every pixel, so the HUD merge would take the
+ * whole picture from the unsmoothed frame. The backend hands over the display buffer right before (after = 0) and right
+ * after (1) each run of them; where no HUD was drawn yet, DLSS then works on the scene with the overlay. Returns the
+ * number of record indices (ascending). group = 0..RSX_DLSS_OVL_MAX-1. */
+#define RSX_DLSS_OVL_MAX 2
+int  rsx_dlss_exec_overlays(const uint32_t** idx);
+void rsx_dlss_capture_overlay(struct ID3D12GraphicsCommandList* cl, struct ID3D12Resource* display, uint32_t* state, int group, int after);
 void  rsx_dlss_capture_color(struct ID3D12GraphicsCommandList* cl, struct ID3D12Resource* display, uint32_t* state);
 /* Upscaling, at present time: the finished display buffer (render size, in COPY_SOURCE) in place of the copy to the
  * backbuffer. */

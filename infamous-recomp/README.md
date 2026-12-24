@@ -12,8 +12,9 @@ The inFamous-specific half of the port, built on top of `../ps3recomp`.
 | `tools` | Asset tools run by the installer: dialog font, keyboard/mouse prompt glyphs |
 | `config.toml` | Recompiler configuration |
 
-`recompiled/`, `spu/` and `spu-images/` are generated from your own game by the
-installer (see `../installer`) and are never part of this repository.
+`recompiled/`, `spu-images/` and most of `spu/` are generated from your own game by the
+installer (see `../installer`) and are not part of this repository. The files of `spu/` that are here
+belong to the port, such as the hand-written `spu/jobmod_*/native.h`.
 
 ## Rebuild
 

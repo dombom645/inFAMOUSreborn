@@ -23,7 +23,11 @@
 /* v33: set by the D3D12 backend when async vertex conversion is on; called before any
  * RSX-side write the guest can observe (labels, semaphores, reference, 2D transfers). */
 void (*g_rsx_vtx_sync)(void) = 0;
+/* v250: set by the D3D12 backend under WORKER_PREWAKE=1; cellGcmSys.c calls it when a walk finds new commands. */
+void (*g_rsx_prewake)(void) = 0;
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
+/* local: live diagnostic switches (MEMCMD "rsxoff <mask>"): 1 base vertex index fix, 2 tiny BC textures, 4 vertex cache, 8 draw replay memo */
+volatile int g_rsx_live_off = 0;
 
 /* ---------------------------------------------------------------------------
  * Global backend
@@ -99,6 +103,7 @@ void rsx_state_init(rsx_state* state)
     /* Default shader control: 32-bit colour exports (r0..) -- matches every
      * title that never programs the register. */
     state->shader_control = CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS;
+    state->aa_control = 0xFFFF0000u;   /* = g_rsx_aa_control's reset value */
 
     /* Mark everything dirty */
     state->surface_dirty = 1;
@@ -455,6 +460,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     /* NV4097_SET_FREQUENCY_DIVIDER_OPERATION: per-attribute modulo/divide mask
      * for the frequency divisor (instancing). Captured for read_vp_vertex. */
     if (method == 0x00001FC0) { state->frequency_divider_op = data; return 0; }
+    if (method == 0x0000173C) { state->vertex_base_index = (g_rsx_live_off & 1) ? 0u : data & 0xFFFFFu; return 0; }   /* local: MEMCMD rsxoff 1 = ignored, as before the fix */   /* SET_VERTEX_DATA_BASE_INDEX */
 
     { static u32 s_sem_off = 0;
       if (method == 0x1D6C) { s_sem_off = data; return 0; }
@@ -542,6 +548,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     if (method == 0x1D7C) {
         extern u32 g_rsx_aa_control;
         g_rsx_aa_control = data;
+        state->aa_control = data;
         { static u32 seen[32]; static int ns = 0; int k = 0;
           for (int i = 0; i < ns; i++) if (seen[i] == data) { k = 1; break; }
           if (!k && ns < 32) { seen[ns++] = data;
@@ -781,7 +788,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         if (w + 4 <= sizeof(state->vp_ucode)) {
             /* data is host-endian already; store as little-endian bytes. */
             { u32 old; memcpy(&old, &state->vp_ucode[w], 4);
-              if (old != data || w + 4 > state->vp_ucode_bytes) g_rsx_vp_gen++; }   /* v64 */
+              if (old != data || w + 4 > state->vp_ucode_bytes) state->vp_gen = ++g_rsx_vp_gen; }   /* v64; step 3: per state */
             state->vp_ucode[w+0] = (u8)(data);
             state->vp_ucode[w+1] = (u8)(data >> 8);
             state->vp_ucode[w+2] = (u8)(data >> 16);
@@ -1113,6 +1120,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
     /* GCM_FLIP_HEAD (0xE920/0xE924): immediate display flip from the FIFO.
      * The draw engine handles the actual present; suppress the unknown log. */
     if (method == 0xE920 || method == 0xE924) return 0;
+    if (method == 0x0100) { extern int rsx_sd_word(rsx_state*, u32); if (rsx_sd_word(state, data)) return 0; }   /* shadow lists (ps3_statdraw.h) */
 
     /* v36: every DISTINCT unparsed method once, in release builds too (first 96): what the
      * title programs that the backend silently ignores (depth bounds hid here for a week). */
@@ -1175,3 +1183,72 @@ int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size)
 
 /* v39: last NV4097_SET_ANTI_ALIASING_CONTROL value (see the 0x1D7C handler). */
 u32 g_rsx_aa_control = 0xFFFF0000u;
+
+/* ---- shadow lists on the word-by-word path, and as normal draws (ps3emu/ps3_statdraw.h) ---- */
+#include "ps3emu/ps3_statdraw.h"
+static __attribute__((noinline)) void sd_row4(const unsigned char* view, const float* m, int pull, u32* out) { SdView v; __m128 o[4]; sd_view(&v, view); sd_mvp(&v, m, pull, o); memcpy(out, o, 64); }
+/* n draws as the draw job would have written them; the registers they use get their values back, as the job counts on them.
+ * p: view (20 words), numbers */
+void rsx_sd_expand(rsx_state* st, const unsigned char* p, u32 n)
+{
+    extern void rsx_sd_count_old(u32 n);
+    u32 keep[16], k;
+    const u32 load = st->transform_constant_load, voff = st->vertex_attribs[0].offset, ix = st->index_array_offset, ixd = st->index_array_dma;
+    memcpy(keep, st->vertex_constants[256], 64);
+    for (k = 0; k < n; k++) {
+        const unsigned char* const q = p + 80 + 4 * k; const u32 w = (u32)q[0] << 24 | (u32)q[1] << 16 | (u32)q[2] << 8 | q[3], i = w & ~SD_PULL;
+        if (i - 1u >= SD_ENTS - 1u) continue;
+        const SdEnt* const e = &g_sd_ent[i]; u32 m[16];
+        const unsigned c = sd_fp_job(); sd_row4(p, e->m, (w & SD_PULL) != 0, m); sd_fp_back(c);
+        rsx_process_method(st, 0x1EFC, 256); for (u32 j = 0; j < 16; j++) rsx_process_method(st, 0x1F00 + 4 * j, m[j]);
+        rsx_process_method(st, 0x1680, e->voff); rsx_process_method(st, 0x181C, e->ix); rsx_process_method(st, 0x1820, e->ixdma);
+        rsx_process_method(st, 0x1808, 5);
+        for (u32 f = 0; f < e->n; f += 256) rsx_process_method(st, 0x1824, ((e->n - f < 256 ? e->n - f : 256) - 1) << 24 | f);
+        rsx_process_method(st, 0x1808, 0);
+    }
+    rsx_process_method(st, 0x1EFC, 256); for (u32 j = 0; j < 16; j++) rsx_process_method(st, 0x1F00 + 4 * j, keep[j]);
+    rsx_process_method(st, 0x1EFC, load); rsx_process_method(st, 0x1680, voff); rsx_process_method(st, 0x181C, ix); rsx_process_method(st, 0x1820, ixd);
+    rsx_sd_count_old(n);
+}
+/* the numbered draws of the normal picture written out the same way. p: head (47 words), n items */
+void rsx_pd_expand(rsx_state* st, const unsigned char* p, u32 n)
+{
+    extern void rsx_pd_count_old(u32 n);
+    const unsigned char* const q = p + PDH_Q; u32 keep[24][4], at[24], off[6], nr = 0; PdHead H; pd_head(&H, p);
+    const u32 load = st->transform_constant_load, ix = st->index_array_offset, ixd = st->index_array_dma;
+    for (u32 i = 0; i < PDR_N; i++) { const u32 r = (u32)p[PDH_REG + 2 * i] << 8 | p[PDH_REG + 2 * i + 1]; if (r != 0xFFFFu && r + k_pd_rows[i] <= 512u) for (u32 x = 0; x < k_pd_rows[i]; x++) { at[nr] = r + x; memcpy(keep[nr++], st->vertex_constants[r + x], 16); } }
+    for (u32 k = 0; k < q[0] && k < 6; k++) off[k] = st->vertex_attribs[q[1 + k] & 15].offset;
+    for (u32 k = 0; k < n && g_pd_rows; k++) {
+        const unsigned char* const it = H.items + 4 * H.item * k; const u32 i = (u32)(it[0] & 127) << 24 | (u32)it[1] << 16 | (u32)it[2] << 8 | it[3];
+        if (i - 1u >= PD_ENTS - 1u) continue;
+        const PdEnt* const e = &g_pd_ent[i]; uint16_t reg[PDR_N], rows[PDR_N]; float o[24][4]; u32 w; const float* v = o[0];
+        const unsigned c = sd_fp_job(); const u32 nb = g_pd_rows(&H, e, it, reg, rows, o); sd_fp_back(c);
+        for (u32 b = 0; b < nb; b++) for (u32 x = 0; x < rows[b]; x++, v += 4) { rsx_process_method(st, 0x1EFC, reg[b] + x); for (u32 j = 0; j < 4; j++) { memcpy(&w, v + j, 4); rsx_process_method(st, 0x1F00 + 4 * j, w); } }
+        for (u32 s = 0; s < q[0] && s < 6; s++) if (q[7 + s] < 3) rsx_process_method(st, 0x1680 + 4 * (q[1 + s] & 15u), e->voff[q[7 + s]] + q[13 + s]);
+        rsx_process_method(st, 0x181C, e->ix); rsx_process_method(st, 0x1820, e->ixdma);
+        rsx_process_method(st, 0x1808, 5);
+        for (u32 f = 0; f < e->n; f += 256) rsx_process_method(st, 0x1824, ((e->n - f < 256 ? e->n - f : 256) - 1) << 24 | f);
+        rsx_process_method(st, 0x1808, 0);
+    }
+    for (u32 k = 0; k < nr; k++) { rsx_process_method(st, 0x1EFC, at[k]); for (u32 j = 0; j < 4; j++) rsx_process_method(st, 0x1F00 + 4 * j, keep[k][j]); }
+    rsx_process_method(st, 0x1EFC, load); for (u32 k = 0; k < q[0] && k < 6; k++) rsx_process_method(st, 0x1680 + 4 * (q[1 + k] & 15u), off[k]);
+    rsx_process_method(st, 0x181C, ix); rsx_process_method(st, 0x1820, ixd);
+    rsx_pd_count_old(n);
+}
+/* one word sent to method 0x100: 1 = part of a list or a hint */
+int rsx_sd_word(rsx_state* st, u32 d)
+{
+    static __thread unsigned char b[4 * (SD_HEAD_WORDS + SD_LIST_MAX)]; static __thread u32 at, want, list;
+    if (!want) {
+        list = 0;
+        if (d == SD_HINT) want = SD_HINT_WORDS; else if (d == PD_HINT) want = PD_HINT_WORDS;
+        else if ((d & 0xFFFF0000u) == PD_LIST && (d & 0xFFFFu) - 1u < PD_LIST_MAX) { want = PD_HEAD_MIN; list = 1; }
+        else if ((d & 0xFFFF0000u) == SD_LIST && (d & 0xFFFFu) - 1u < SD_LIST_MAX) want = SD_HEAD_WORDS + (d & 0xFFFFu);
+        else return 0;
+        at = 0;
+    }
+    b[4 * at] = (unsigned char)(d >> 24); b[4 * at + 1] = (unsigned char)(d >> 16); b[4 * at + 2] = (unsigned char)(d >> 8); b[4 * at + 3] = (unsigned char)d;
+    if (++at == want && list == 1) { PdHead h; pd_head(&h, b + 4); want = h.words + h.item * (b[2] << 8 | b[3]); list = 2; }   /* the head says how long it is */
+    if (at == want) { const u32 n = want; want = 0; if (b[0] == 0x5D && b[1] == 0x0D) rsx_pd_expand(st, b + 4, b[2] << 8 | b[3]); else if (n > SD_HEAD_WORDS) rsx_sd_expand(st, b + 4, n - SD_HEAD_WORDS); }
+    return 1;
+}

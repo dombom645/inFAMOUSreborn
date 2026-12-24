@@ -17,6 +17,8 @@
 #include "rsx_commands.h"                    /* rsx_state, rsx_process_command_buffer */
 #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
 #include "../../include/ps3emu/hz_stats.h"   /* v225A guest frame cadence for [SPIKE] */
+#include "../../include/ps3emu/ps3_ftrace.h"   /* PS3_FTRACE */
+#include "../../include/ps3emu/ps3_lab.h"   /* LIVE_AB */
 
 /* Guest EA of the GCM context (begin/end/current/callback) the title writes its
  * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
@@ -346,6 +348,7 @@ static void populate_offset_table(u32 ea, u32 io, u32 size)
         s_io_address_table[ea_page + i] = (u16)(io_page + i);
         s_ea_address_table[io_page + i] = (u16)(ea_page + i);
     }
+    { extern volatile u32 g_gcm_map_gen; g_gcm_map_gen++; }
 }
 
 /* Clear offset table entries for an IO mapping */
@@ -359,6 +362,7 @@ static void clear_offset_table(u32 ea, u32 io, u32 size)
         s_io_address_table[ea_page + i] = 0xFFFF;
         s_ea_address_table[io_page + i] = 0xFFFF;
     }
+    { extern volatile u32 g_gcm_map_gen; g_gcm_map_gen++; }
 }
 
 /* Find an IO mapping by EA */
@@ -698,7 +702,7 @@ void cellGcm_request_tick(void)
  * may both pump, and newer causes must not overtake already claimed callbacks.
  * A nonblocking guard also prevents nested callbacks from reentering. Leave
  * pending notifications untouched when another pump is active. */
-void ppu_gcm_pump(void)
+__attribute__((noinline)) void ppu_gcm_pump(void)   /* not into other modules: ThinLTO makes a second strong copy next to the weak declaration */
 {
     /* v157: plain early-out before the CAS. ppu_gcm_pump runs on EVERY ps3_hle_call of every guest thread
      * (~1% of the main thread: 3 locked atomics on cache lines shared by all guest threads). Nothing pending
@@ -849,6 +853,7 @@ static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
 static u32 gcm_ea2io(u32 ea);   /* defined with the wrap callback below */
 static u32 s_fifo_getoff  = 0;
 static u32 s_last_ring_off = 0;   /* last offset the walker actually consumed */
+static u32 s_ref_last = 0;        /* the last fence put in line for the title */
 static u32 s_fifo_calloff = 0;
 
 /* ---------------------------------------------------------------------------
@@ -1001,7 +1006,9 @@ static void nv3089_blit(void)
                   memcpy(dbase + (u64)nv309e_swz(x, y, l2w, l2h) * 4,
                          srow + (u32)(su >> 20) * 4, 4);
               }
-          } }
+          }
+          { extern uint32_t* volatile g_texsf_pg; void texsf_note(uint32_t, uint32_t);   /* local TEX_SF */
+            if (g_texsf_pg) texsf_note(dst2, out_w * out_h * 4u); } }
         { static int _n = 0; static int cap = -1;
           if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
           if (cap && _n < cap) { _n++;
@@ -1073,6 +1080,8 @@ static void nv3089_blit(void)
             else               vm_write8(d, vm_read8(s));
         }
     }
+    { extern uint32_t* volatile g_texsf_pg; void texsf_note(uint32_t, uint32_t);   /* local TEX_SF */
+      if (g_texsf_pg && out_h) texsf_note(dst + out_y * dst_pitch, out_h * dst_pitch + (out_x + out_w) * bpp); }
     { static int _n = 0; static int cap = -1;
       if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
       if (cap && _n < cap) { _n++;
@@ -1302,9 +1311,21 @@ void gcm_forget_spu_blocks(void)
 }
 
 /* v220 VC_WSRC diagnostic (rsx_d3d12_backend.c): sees EVERY SPU DMA PUT, including RSX-local and non-IO memory. */
-void (*g_vc_put_note)(u32 ea, u32 size) = 0;
+__attribute__((section(".hotro"))) void (*g_vc_put_note)(u32 ea, u32 size) = 0;
+__attribute__((section(".hotro"))) static int* s_drp_spuwk = NULL;   /* local: per 4 KB page, spurs_cur_put_tag() of the last SPU PUT (wid<<16 | job image) */
+int spurs_cur_put_tag(void);
+__attribute__((section(".hotro"))) static unsigned short* s_drp_spupg = NULL;   /* local: DRAW_REPEAT origin survey -- flip count (+1) of the last SPU PUT per 4 KB page */
+extern uint32_t* volatile g_texsf_pg; void texsf_note(uint32_t, uint32_t);   /* local TEX_SF (spu_coherency.c) */
 void gcm_note_spu_put(u32 ea, u32 size)
 {
+    if (__builtin_expect(g_texsf_pg != NULL, 0)) texsf_note(ea, size);   /* local TEX_SF: a PUT onto texture pages */
+    { extern volatile int g_jobov_phase; void jobov_put_x(uint32_t, uint32_t);   /* local JOBOV (cellSpurs.c) */
+      if (__builtin_expect(g_jobov_phase == 1, 0)) jobov_put_x(ea, size); }
+    if (__builtin_expect(s_drp_spupg != NULL, 0) && size) {
+        const unsigned short st = (unsigned short)(cellGcm_flip_request_count() + 1u);
+        const int tag = spurs_cur_put_tag();
+        for (u32 pg = ea >> 12, pe = (u32)(((unsigned long long)ea + size - 1u) >> 12); pg <= pe && pg < (1u << 20); pg++) { s_drp_spupg[pg] = st; if (s_drp_spuwk) s_drp_spuwk[pg] = tag; }
+    }
     if (g_vc_put_note) g_vc_put_note(ea, size);
     if (!size || size > 0x40000u) return;
     u32 room = 0;
@@ -1387,6 +1408,20 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
             fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s) from"
                     " 0x%08X..0x%08X\n", rescued, from, land); }
     }
+    /* local, inFamous: the ring began again between the two (its four segments of 0x1000 are one block of 0x4000): the skipped
+     * part is the rest of the ring and then its start. Older rounds still stand there too, so only a fence that follows
+     * the last one counts. Without this the marker of a frame was lost and the title waited for it for good. */
+    else if (from > land && (from ^ land) < 0x4000u) {
+        const u32 lo = land & ~0x3FFFu; unsigned rescued = 0;
+        for (int part = 0; part < 2; part++) for (u32 io = part ? lo : from, end = part ? land : lo + 0x4000u; io + 8 <= end; io += 4) {
+            const u32 ea = gcm_io2ea(io), dea = gcm_io2ea(io + 4); if (!ea || !dea) continue;
+            if (vm_read32(ea) != 0x00040050u) continue;
+            const u32 v = vm_read32(dea);
+            if (v - s_ref_last - 1u < 8u) { gcm_ref_push_at(v, io); rescued++; }
+        }
+        { static int m = 0; if ((m < 8 && m++ < 8))
+            fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s) round the ring's end, 0x%08X..0x%08X (last 0x%X)\n", rescued, from, land, s_ref_last); }
+    }
     *getoff = land;
 }
 
@@ -1421,7 +1456,7 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
         static int _o = 0;
         if ((_o < 4 && _o++ < 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
     }
-    s_ref_q[t % GCM_REF_QLEN] = v;
+    s_ref_q[t % GCM_REF_QLEN] = v; s_ref_last = v;
     s_ref_qtail = t + 1;
 }
 
@@ -1472,6 +1507,7 @@ static void gcm_ref_publish_one(void)
  * itself performs guest reads) and never blocks a spinning game thread. */
 static SRWLOCK s_gcm_fifo_lock = SRWLOCK_INIT;
 static void gcm_rsx_process_fifo_unlocked(void);
+static void cp_drain_end(void);
 
 /* Kick event: a game thread whose fence wait finds the queue DRY signals the
  * present thread to run the FIFO walker NOW instead of on its next 16 ms
@@ -1524,7 +1560,9 @@ void cellGcm_fifo_kick_wait(unsigned ms)
     HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
     if (ev) {
         InterlockedExchange(&s_gcm_kick_pending, 0);
+        const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         WaitForSingleObject(ev, ms);
+        if (ft0) ps3_ft_span_min(PS3_FT_KICKWAIT, 0, ms, 0, ft0, ps3_ft_now());
     }
     else    Sleep(ms);
 }
@@ -1551,7 +1589,7 @@ volatile int g_v243c_fifo_gpuwait = 0;
  * last put store at wait start, [4] QPC the FIFO walker spun in NV406E ACQUIRE (SPU label waits), [5] the part of [4]
  * while the main thread was in a fence wait, [6] ACQUIRE spins, [7] QPC of the main thread's last fence poll,
  * [8] QPC from a put store until the walker drained it (get == put), [9] the walker's time inside the FIFO walk in
- * that window, [10] such windows */
+ * that window, [10] such windows, [11] the walker's own CPU cycles (QueryThreadCycleTime) inside the walk in those windows */
 volatile long long g_v243c_st[16];
 int v243c_rfbound_on(void)
 {
@@ -1650,7 +1688,1104 @@ void cellGcm_rsx_process_fifo(void)
 {
     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
     gcm_rsx_process_fifo_unlocked();
+    cp_drain_end();   /* stage 1 step 4: workers done before the guest sees the drain end */
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+}
+
+/* local: DRAW_REPEAT=1 (default off; measurement only, changes nothing it observes). How many of a frame's draws are
+ * exact repeats of a draw in the previous frame, judged by the raw GCM command words. Each "draw segment" is every
+ * method packet (header + argument words) from just after the previous SET_BEGIN_END(0) up to and including this
+ * one. Per 300 frames prints [DREP]:
+ *   any      = this segment's hash occurs anywhere in the previous frame
+ *   in-seq   = it equals the segment that FOLLOWED the previous matched segment in the previous frame (the command
+ *              history since the last re-sync point is identical, so the decoder state at the draw is too)
+ *   same-pos = it equals the previous frame's segment at the same index
+ * plus the share of command words inside matched (in-seq) segments. Equal commands do not prove equal guest memory
+ * (vertex / index / texture / FP ucode bytes): the vertex-cache and FP-memo hit rates cover that part. */
+#define DRP_MAXSEG 65536u
+#define DRP_HT (1u << 17)
+static int s_drp_on = -1;
+static unsigned long long* s_drp_seg[2]; static unsigned s_drp_nseg[2]; static int s_drp_cur = 0;
+static unsigned long long* s_drp_htk; static unsigned* s_drp_htv; static unsigned* s_drp_htg; static unsigned s_drp_gen = 1;
+static unsigned long long s_drp_h = 0x9E3779B97F4A7C15ull; static unsigned s_drp_words = 0;
+static unsigned s_drp_flip = 0xFFFFFFFFu; static int s_drp_prevj = -1;
+static unsigned long long s_drp_st[8];   /* frames, segs, any, inseq, samepos, words, inseq words, overflow */
+static unsigned long long s_drp_or[6];   /* SPU-written: segs, words, any-repeat segs | other: segs, words, any-repeat segs */
+static unsigned s_drp_mb[4096];         /* command words per 1 MB EA region */
+static unsigned long long s_drp_br[4];   /* JUMPs, CALLs, words walked inside CALLed chunks, CALLs whose target is an SPU-written page */
+static int s_drp_incall;
+/* local: chunk live-in state (DRAW_REPEAT=1). A "chunk" = one CALLed SPU-written command block. Per GPU register (method/4)
+ * and per VP constant slot: which chunk wrote it last this frame (0 = outside any chunk) and the frame stamp. At the FIRST
+ * draw (0x1808 begin) of each chunk, every register / slot written this frame but not yet by this chunk is "live-in":
+ * the chunk would need it from a snapshot if it were translated on its own thread. Split: set outside chunks (main/JUMP
+ * stream) vs left by an earlier chunk (a serial dependency between chunks). */
+static unsigned short s_li_w[16384]; static unsigned s_li_g[16384];
+static unsigned short s_li_cw[1024]; static unsigned s_li_cg[1024];
+static unsigned s_li_frame = 1, s_li_cur = 0, s_li_nchunk = 0, s_li_drawn = 0, s_li_load = 0, s_li_wi = 0;
+static unsigned long long s_li_st[10];   /* chunks, chunks w/ draw, live-in regs main, regs chunk, consts main, consts chunk, regs-changed-vs-prev-chunk main, chunk draws, max regs */
+static unsigned s_li_rm[16384], s_li_rc[16384];   /* per register: chunks inheriting it from main / from an earlier chunk */
+static unsigned s_li_prevval_seen;
+static unsigned long long s_sy_st[12]; static unsigned s_sy_since = 0, s_sy_dsince = 0;   /* guest-visible sync points outside chunks and the chunks/draws between them */
+static int sy_kind(u32 m, u32 sc)   /* 1 = a point the guest can observe (release / reference / report), 2 = acquire (wait) */
+{
+    if (m == 0x0050u || m == 0x006Cu || (sc == 0 && (m == 0x1D70u || m == 0x1D74u || m == 0x1800u))) return 1;
+    if (m == 0x0068u) return 2;
+    return 0;
+}
+static unsigned s_pu_cnt[16384], s_pu_chk[16384], s_pu_seen[16384], s_pu_sub[8], s_pu_subchk[8], s_pu_subseen[8];   /* in-chunk methods: words, chunks containing */
+static int li_skip(u32 r)   /* triggers / data ports that are not state */
+{
+    const u32 m = r << 2;
+    return m == 0x1808u || m == 0x1814u || m == 0x1824u || m == 0x0100u || m == 0x0110u || m == 0x1D94u || m == 0x1EFCu ||
+           (m >= 0x1F00u && m < 0x1F80u) || m == 0x0064u || m == 0x0068u || m == 0x006Cu || m == 0x1D6Cu || m == 0x1D70u;
+}
+static void li_scan(void)
+{
+    unsigned rm = 0, rc = 0, cm = 0, cc = 0;
+    for (u32 r = 0; r < 16384u; r++) {
+        if (s_li_g[r] != s_li_frame || s_li_w[r] == s_li_cur || li_skip(r)) continue;
+        if (s_li_w[r] == 0) { rm++; s_li_rm[r]++; } else { rc++; s_li_rc[r]++; }
+    }
+    for (u32 k = 0; k < 1024u; k++) {
+        if (s_li_cg[k] != s_li_frame || s_li_cw[k] == s_li_cur) continue;
+        if (s_li_cw[k] == 0) cm++; else cc++;
+    }
+    s_li_st[2] += rm; s_li_st[3] += rc; s_li_st[4] += cm; s_li_st[5] += cc;
+    if (rm + rc > s_li_st[8]) s_li_st[8] = rm + rc;
+}
+static int s_drp_tk[32]; static unsigned long long s_drp_tw[32]; static int s_drp_tn;   /* command words by writer tag */
+static unsigned s_drp_spu_words = 0; static int s_drp_last_spu = 0;    /* words of the open segment that came from SPU-written pages */
+static int drp_init(void)
+{
+    if (s_drp_on >= 0) return s_drp_on;
+    const char* e = getenv("DRAW_REPEAT"); s_drp_on = (e && *e == '1') ? 1 : 0;
+    if (s_drp_on) {
+        s_drp_seg[0] = (unsigned long long*)calloc(DRP_MAXSEG, 8); s_drp_seg[1] = (unsigned long long*)calloc(DRP_MAXSEG, 8);
+        s_drp_htk = (unsigned long long*)calloc(DRP_HT, 8); s_drp_htv = (unsigned*)calloc(DRP_HT, 4); s_drp_htg = (unsigned*)calloc(DRP_HT, 4);
+        if (!s_drp_seg[0] || !s_drp_seg[1] || !s_drp_htk || !s_drp_htv || !s_drp_htg) s_drp_on = 0;
+        s_drp_spupg = (unsigned short*)calloc(1u << 20, sizeof(unsigned short));
+        s_drp_spuwk = (int*)calloc(1u << 20, sizeof(int));
+        fprintf(stderr, "[DREP] draw-repeat measurement %s (DRAW_REPEAT=1)%c", s_drp_on ? "ON" : "off (alloc failed)", 10);
+    }
+    return s_drp_on;
+}
+static int drp_find(unsigned long long h)   /* index of h in the previous frame (first occurrence) or -1 */
+{
+    unsigned i = (unsigned)((h * 0x9E3779B97F4A7C15ull) >> 47) & (DRP_HT - 1);
+    for (unsigned n = 0; n < DRP_HT; n++, i = (i + 1) & (DRP_HT - 1)) {
+        if (s_drp_htg[i] != s_drp_gen) return -1;
+        if (s_drp_htk[i] == h) return (int)s_drp_htv[i];
+    }
+    return -1;
+}
+static void drp_frame(void)   /* the current frame's segments become "previous" */
+{
+    s_drp_cur ^= 1; s_drp_gen++;
+    const unsigned np = s_drp_nseg[s_drp_cur ^ 1]; const unsigned long long* sg = s_drp_seg[s_drp_cur ^ 1];
+    for (unsigned k = 0; k < np; k++) {
+        unsigned i = (unsigned)((sg[k] * 0x9E3779B97F4A7C15ull) >> 47) & (DRP_HT - 1);
+        for (;;) { if (s_drp_htg[i] != s_drp_gen) { s_drp_htg[i] = s_drp_gen; s_drp_htk[i] = sg[k]; s_drp_htv[i] = k; break; }
+                   if (s_drp_htk[i] == sg[k]) break; i = (i + 1) & (DRP_HT - 1); }
+    }
+    s_drp_nseg[s_drp_cur] = 0; s_drp_prevj = -1; s_li_frame++; s_li_nchunk = 0;
+    if (++s_drp_st[0] % 300u == 0) {
+        const double fr = 300.0, sgs = (double)(s_drp_st[1] ? s_drp_st[1] : 1), wd = (double)(s_drp_st[5] ? s_drp_st[5] : 1);
+        fprintf(stderr, "[DREP] 300 frames: %.0f draw segments/frame | repeat of a previous-frame draw: any %.1f%%, in-seq %.1f%%, same-pos %.1f%% | "
+                        "command words/frame %.0f, %.1f%% inside in-seq repeats | overflow %llu%c",
+                s_drp_st[1] / fr, 100.0 * s_drp_st[2] / sgs, 100.0 * s_drp_st[3] / sgs, 100.0 * s_drp_st[4] / sgs,
+                s_drp_st[5] / fr, 100.0 * s_drp_st[6] / wd, s_drp_st[7], 10);
+        fprintf(stderr, "[DREP-ORIGIN] per frame: SPU-written %.0f segs (%.0f words, %.1f%% repeat) | PPU/other %.0f segs (%.0f words, %.1f%% repeat)%c",
+                s_drp_or[0] / fr, s_drp_or[1] / fr, s_drp_or[0] ? 100.0 * s_drp_or[2] / s_drp_or[0] : 0.0,
+                s_drp_or[3] / fr, s_drp_or[4] / fr, s_drp_or[3] ? 100.0 * s_drp_or[5] / s_drp_or[3] : 0.0, 10);
+        { unsigned top[6] = {0}; for (int t = 0; t < 6; t++) { unsigned best = 0; for (unsigned r = 0; r < 4096; r++) { int used = 0; for (int q = 0; q < t; q++) used |= top[q] == r; if (!used && s_drp_mb[r] > s_drp_mb[best]) best = r; } top[t] = best; }
+          fprintf(stderr, "[DREP-REGION] command words/frame by 1 MB EA region:");
+          for (int t = 0; t < 6; t++) if (s_drp_mb[top[t]]) fprintf(stderr, " 0x%08X %.0f%s", top[t] << 20, s_drp_mb[top[t]] / fr, s_drp_spupg && s_drp_spupg[(top[t] << 8)] ? "" : "");
+          fprintf(stderr, "%c", 10); memset(s_drp_mb, 0, sizeof s_drp_mb); }
+        fprintf(stderr, "[DREP-WRITER] SPU-written command words/frame by writer (w<wid>/img<job image>):");
+        for (int q = 0; q < s_drp_tn; q++) fprintf(stderr, " w%d/img%d %.0f", s_drp_tk[q] < 0 ? -1 : s_drp_tk[q] >> 16, s_drp_tk[q] < 0 ? -1 : s_drp_tk[q] & 0xFFFF, s_drp_tw[q] / fr);
+        fprintf(stderr, "%c", 10); s_drp_tn = 0;
+        fprintf(stderr, "[DREP-LINK] per frame: %.0f JUMPs, %.0f CALLs (%.0f into SPU-written pages), %.0f command words inside CALLed chunks%c",
+                s_drp_br[0] / fr, s_drp_br[1] / fr, s_drp_br[3] / fr, s_drp_br[2] / fr, 10); memset(s_drp_br, 0, sizeof s_drp_br);
+        { const double ch = (double)(s_li_st[1] ? s_li_st[1] : 1);
+          fprintf(stderr, "[DREP-LIVEIN] per frame: %.0f chunks (%.0f with draws, %.0f draws in chunks) | live-in at a chunk's first draw, avg: "
+                          "%.1f registers set outside chunks + %.1f left by an earlier chunk (max %llu) | VP constant slots %.1f from outside + %.1f from an earlier chunk%c",
+                  s_li_st[0] / fr, s_li_st[1] / fr, s_li_st[7] / fr, s_li_st[2] / ch, s_li_st[3] / ch, s_li_st[8], s_li_st[4] / ch, s_li_st[5] / ch, 10);
+          for (int pass = 0; pass < 2; pass++) {
+              unsigned* t = pass ? s_li_rc : s_li_rm;
+              fprintf(stderr, "[DREP-LIVEIN-%s] registers most often inherited (method: %% of chunks with draws):", pass ? "CHUNK" : "OUTSIDE");
+              for (int n = 0; n < 40; n++) { u32 best = 0; for (u32 r = 1; r < 16384u; r++) if (t[r] > t[best]) best = r;
+                                             if (!t[best]) break; fprintf(stderr, " %04X:%.0f", best << 2, 100.0 * t[best] / ch); t[best] = 0; }
+              fprintf(stderr, "%c", 10); }
+          { const double nch = (double)(s_li_st[0] ? s_li_st[0] : 1);
+            fprintf(stderr, "[DREP-INCHUNK] subchannels != 0 inside chunks:");
+            for (int q = 1; q < 8; q++) if (s_pu_sub[q]) fprintf(stderr, " sc%d %.0f words/frame in %.1f%% of chunks", q, s_pu_sub[q] / fr, 100.0 * s_pu_subchk[q] / nch);
+            fprintf(stderr, " | methods (method: %% of chunks containing it / words per frame):");
+            for (int n = 0; n < 120; n++) { u32 best = 0; for (u32 r = 1; r < 16384u; r++) if (s_pu_chk[r] > s_pu_chk[best]) best = r;
+                                            if (!s_pu_chk[best]) break; fprintf(stderr, " %04X:%.1f/%.0f", best << 2, 100.0 * s_pu_chk[best] / nch, s_pu_cnt[best] / fr); s_pu_chk[best] = 0; }
+            fprintf(stderr, "%c", 10);
+            fprintf(stderr, "[DREP-SYNC] per frame: %.1f guest-visible sync points outside chunks (%.1f acquires), %.1f inside chunks | between two of them avg %.1f chunks / %.0f draws, max %llu chunks | "
+                            "windows of >=4 chunks %.1f/frame holding %.1f%% of draws, >=16 chunks %.1f/frame holding %.1f%% of draws%c",
+                    s_sy_st[0] / fr, s_sy_st[9] / fr, s_sy_st[8] / fr, s_sy_st[0] ? (double)s_sy_st[1] / s_sy_st[0] : 0.0, s_sy_st[0] ? (double)s_sy_st[2] / s_sy_st[0] : 0.0, s_sy_st[3],
+                    s_sy_st[4] / fr, s_sy_st[2] ? 100.0 * s_sy_st[5] / s_sy_st[2] : 0.0, s_sy_st[6] / fr, s_sy_st[2] ? 100.0 * s_sy_st[7] / s_sy_st[2] : 0.0, 10);
+            memset(s_sy_st, 0, sizeof s_sy_st);
+            memset(s_pu_cnt, 0, sizeof s_pu_cnt); memset(s_pu_chk, 0, sizeof s_pu_chk); memset(s_pu_sub, 0, sizeof s_pu_sub); memset(s_pu_subchk, 0, sizeof s_pu_subchk); }
+          memset(s_li_rm, 0, sizeof s_li_rm); memset(s_li_rc, 0, sizeof s_li_rc); memset(s_li_st, 0, sizeof s_li_st); }
+        for (int k = 1; k < 8; k++) s_drp_st[k] = 0;
+        memset(s_drp_or, 0, sizeof s_drp_or);
+    }
+}
+static void __attribute__((noinline)) drp_packet(u32 w, u32 type, u32 method, u32 count, u32 getoff)
+{
+    { const unsigned fl = cellGcm_flip_request_count();
+      if (fl != s_drp_flip) { if (s_drp_flip != 0xFFFFFFFFu) drp_frame(); s_drp_flip = fl; } }
+    unsigned long long h = s_drp_h;
+    h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+    int end = 0;
+    for (u32 i = 0; i < count; i++) {
+        const u32 ea = gcm_io2ea(getoff + 4u + 4u * i);
+        const u32 d = ea ? vm_read32(ea) : 0xDEADBEEFu;
+        h = (h ^ d) * 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+        const u32 m = type == 0 ? method + 4u * i : method;
+        if (m == 0x1808u && d == 0u) end = 1;
+        if (m == 0x1EFCu) { s_li_load = d; s_li_wi = 0; }
+        else if (m >= 0x1F00u && m < 0x1F80u) { const u32 sl = (s_li_load + (s_li_wi >> 2)) & 1023u; s_li_wi++; s_li_cw[sl] = (unsigned short)s_li_cur; s_li_cg[sl] = s_li_frame; }
+        if (m == 0x1808u && d != 0u && s_li_cur) { s_li_st[7]++; if (!s_li_drawn) { s_li_drawn = 1; s_li_st[1]++; li_scan(); } }
+        { const u32 r = (m >> 2) & 16383u; s_li_w[r] = (unsigned short)s_li_cur; s_li_g[r] = s_li_frame;
+          { const int sk = sy_kind(m, (w >> 13) & 7u);
+            if (sk && !s_li_cur) { if (sk == 2) s_sy_st[9]++; else {
+                s_sy_st[0]++; s_sy_st[1] += s_sy_since; s_sy_st[2] += s_sy_dsince; if (s_sy_since > s_sy_st[3]) s_sy_st[3] = s_sy_since;
+                if (s_sy_since >= 4u) { s_sy_st[4]++; s_sy_st[5] += s_sy_dsince; } if (s_sy_since >= 16u) { s_sy_st[6]++; s_sy_st[7] += s_sy_dsince; }
+                s_sy_since = 0; s_sy_dsince = 0; } }
+            else if (sk && s_li_cur) s_sy_st[8]++; }
+          if (m == 0x1808u && d != 0u) s_sy_dsince++;
+          if (s_li_cur) { const unsigned ck = s_li_frame * 65536u + s_li_cur; const u32 sc = (w >> 13) & 7u;
+                          if (sc) { s_pu_sub[sc]++; if (s_pu_subseen[sc] != ck) { s_pu_subseen[sc] = ck; s_pu_subchk[sc]++; } }
+                          else { s_pu_cnt[r]++; if (s_pu_seen[r] != ck) { s_pu_seen[r] = ck; s_pu_chk[r]++; } } } }
+    }
+    s_drp_h = h; s_drp_words += 1u + count; if (s_drp_incall) s_drp_br[2] += 1u + count;
+    { const u32 hea = gcm_io2ea(getoff);
+      if (hea) { s_drp_mb[(hea >> 20) & 4095u] += 1u + count;
+                 if (s_drp_spupg) { const unsigned short st = s_drp_spupg[hea >> 12];
+                                    if (st && (unsigned short)((unsigned short)(cellGcm_flip_request_count() + 1u) - st) <= 3u) {
+                                        s_drp_spu_words += 1u + count;
+                                        const int tg = s_drp_spuwk ? s_drp_spuwk[hea >> 12] : -2; int q = 0;
+                                        while (q < s_drp_tn && s_drp_tk[q] != tg) q++;
+                                        if (q == s_drp_tn && q < 32) { s_drp_tk[q] = tg; s_drp_tw[q] = 0; s_drp_tn++; }
+                                        if (q < 32) s_drp_tw[q] += 1u + count; } } } }
+    if (!end) return;
+    { const int spu = s_drp_spu_words * 2u > s_drp_words;   /* the segment's words mostly from SPU-written pages */
+      s_drp_or[spu ? 0 : 3]++; s_drp_or[spu ? 1 : 4] += s_drp_words; s_drp_spu_words = 0;
+      s_drp_last_spu = spu; }
+    const unsigned long long seg = h ? h : 1;
+    s_drp_st[1]++; s_drp_st[5] += s_drp_words;
+    const int c = s_drp_cur; const unsigned k = s_drp_nseg[c];
+    const int j = drp_find(seg);
+    if (j >= 0) { s_drp_st[2]++; s_drp_or[s_drp_last_spu ? 2 : 5]++; }
+    const unsigned np = s_drp_nseg[c ^ 1];
+    int inseq = 0;
+    if (s_drp_prevj >= 0 && (unsigned)s_drp_prevj + 1u < np && s_drp_seg[c ^ 1][s_drp_prevj + 1] == seg) { inseq = 1; s_drp_prevj++; }
+    else if (k == 0 && np && s_drp_seg[c ^ 1][0] == seg) { inseq = 1; s_drp_prevj = 0; }
+    else s_drp_prevj = j;   /* re-sync point (or -1) */
+    if (inseq) { s_drp_st[3]++; s_drp_st[6] += s_drp_words; }
+    if (k < np && s_drp_seg[c ^ 1][k] == seg) s_drp_st[4]++;
+    if (k < DRP_MAXSEG) { s_drp_seg[c][k] = seg; s_drp_nseg[c] = k + 1; } else s_drp_st[7]++;
+    s_drp_h = 0x9E3779B97F4A7C15ull; s_drp_words = 0;
+}
+
+#include <stddef.h>
+/* ===========================================================================
+ * Stage 1 step 3: chunk mode (CHUNK_PAR=1; docs/STAGE1_CHUNK_PARALLEL.md). Default off.
+ *
+ * A CALLed chunk (SPU-built, ~98% of the draws) is translated by a chunk CONTEXT -- its own rsx_state and its own
+ * backend context -- instead of the walker's. Contexts are brought to the chunk's entry state from a write log, so
+ * step 4 can run them on other threads. Here every context still runs on the walker thread (CP_VWORKERS of them,
+ * round-robin, default 4), which proves the state hand-off before any thread exists.
+ *
+ *  - Tracker: every replayable register write the walker sees -- outside packets as they are walked, chunk words in
+ *    the record pass -- updates a register image (s_cp_val: methods by method >> 2, vertex constants by lane).
+ *    Triggers (begin/end, draws, clears), sync methods and VP microcode words are not replayable and are not
+ *    recorded (chunks may not contain the sync / VP ones: cp_scan sends such a chunk down the serial path).
+ *  - Log: at every chunk boundary the registers written since the previous boundary are appended once each (last
+ *    value), plus a VP microcode snapshot when the walker's VP changed. A ring; each context keeps its position.
+ *  - A context syncs by replaying the log from its position (last occurrence of each register only, in log
+ *    order), then decodes the chunk. The walker's own state catches up by replaying the chunk's log segment.
+ *  - CP_VERIFY=1: the walker ALSO decodes each chunk serially on its own state through a stub backend and
+ *    compares, at the chunk's entry and at every draw, the state the context sees with the serial state.
+ * =========================================================================*/
+extern void* rsx_cp_ctx_new(void);
+extern void  rsx_cp_ctx_bind(void* c);
+extern void  rsx_cp_chunk_edge(void);
+extern void  rsx_cp_merge_stats(void);
+extern void  rsx_draw_index_run(rsx_state* state, u32 first, u32 count);
+static int gcm_dcoal_active(void);
+extern unsigned long long g_gcm_dcoal_runs, g_gcm_dcoal_words;
+
+#define CP_NREG   0x800u                    /* methods 0x0000..0x1FFC: index = method >> 2 */
+#define CP_NIDX   (CP_NREG + RSX_MAX_VERTEX_CONSTANTS * 4u)   /* + one index per vertex-constant lane */
+#define CP_VPENT  0xFFFFFFFFu               /* log entry: VP microcode snapshot (val = pool offset) */
+#define CP_LOGN   (1u << 20)                /* log ring entries (power of 2) */
+#define CP_POOLB  (16u << 20)               /* VP snapshot pool ring, bytes */
+#define CP_MAXW   15
+typedef struct { u32 idx, val; } CpEnt;
+typedef struct { u32* stamp; u32* pos; u32 gen; } CpScr;   /* cp_sync's dedup scratch (one per thread) */
+typedef struct { rsx_state* st; void* bc; u32 pos, ppos; CpScr scr; } CpCtx;
+static int s_cp_on = -1, s_cp_nw = 4, s_cp_verify = 0;
+static u32 s_cp_val[CP_NIDX], s_cp_stamp[CP_NIDX], s_cp_seg = 1;
+static u32 s_cp_list[CP_NIDX], s_cp_nlist;
+static CpEnt* s_cp_log; static u32 s_cp_lend;
+static u8* s_cp_pool; static u32 s_cp_pend;
+static u32 s_cp_vpgen_logged = 0;
+static u32 s_cp_dstamp[CP_NIDX + 1], s_cp_dpos[CP_NIDX + 1];
+static CpScr s_cp_wscr = { s_cp_dstamp, s_cp_dpos, 0 };
+static CpCtx s_cp_w[CP_MAXW];
+static u32 s_cp_nchunk;
+enum { CPF_UNMAPPED, CPF_FLIP, CPF_CALL, CPF_PARK, CPF_METHOD, CPF_SUBCH, CPF_IMM, CPF_OPEN, CPF_LONG, CPF_N };
+static const char* const s_cp_fb_name[CPF_N] = { "unmapped", "flip", "nested CALL", "JUMP park/loop", "sync/VP method", "subchannel", "immediate vertex", "open begin", "too long" };
+static unsigned long long s_cpst_jumps;
+static unsigned long long s_cpst_fb[CPF_N], s_cpst_chunks, s_cpst_words, s_cpst_dwords, s_cpst_sync_ent, s_cpst_wrep_ent, s_cpst_resync, s_cpst_frames;
+static long long s_cpst_t_scan, s_cpst_t_rec, s_cpst_t_sync, s_cpst_t_dec, s_cpst_t_wrep, s_cpst_t_ver;
+static unsigned long long s_cpv_chunks, s_cpv_draws, s_cpv_bad_entry, s_cpv_bad_draw, s_cpv_bad_count, s_cpv_logged;
+
+static int cp_threads_start(int n);
+static int s_cp_nthr = 0, s_cp_defer = 1;
+static int cp_init(void)
+{
+    if (s_cp_on >= 0) return s_cp_on;
+    const char* e = getenv("CHUNK_PAR");
+    s_cp_on = (e && *e == '1') ? 1 : 0;
+    if (s_cp_on && getenv("DRAW_REPEAT")) s_cp_on = 0;   /* the [DREP] probes follow CALLs themselves */
+    if (!s_cp_on) return 0;
+    { const char* n = getenv("CP_VWORKERS"); s_cp_nw = n ? atoi(n) : 4;
+      if (s_cp_nw < 1) s_cp_nw = 1; if (s_cp_nw > CP_MAXW) s_cp_nw = CP_MAXW; }
+    { const char* v = getenv("CP_VERIFY"); s_cp_verify = (v && *v == '1') ? 1 : 0; }
+    int nthr;   /* step 4: CP_WORKERS threads (0 = step 3: contexts on the walker); default a quarter of the logical CPUs, 1..4 */
+    { const char* t = getenv("CP_WORKERS");
+      SYSTEM_INFO si; GetSystemInfo(&si);
+      const int def = (int)si.dwNumberOfProcessors / 4;
+      nthr = t ? atoi(t) : (def < 1 ? 1 : def > 4 ? 4 : def);
+      if (nthr < 0) nthr = 0; if (nthr > CP_MAXW) nthr = CP_MAXW;
+      if (s_cp_verify) nthr = 0;                     /* the serial compare swaps the backend: one thread only */
+      if (nthr) s_cp_nw = nthr; }
+    s_cp_log = (CpEnt*)malloc(CP_LOGN * sizeof(CpEnt));
+    s_cp_pool = (u8*)malloc(CP_POOLB);
+    int ok = s_cp_log && s_cp_pool;
+    for (int i = 0; ok && i < s_cp_nw; i++) {
+        s_cp_w[i].st = (rsx_state*)malloc(sizeof(rsx_state));
+        s_cp_w[i].bc = rsx_cp_ctx_new();
+        if (!s_cp_w[i].st || !s_cp_w[i].bc) { ok = 0; break; }
+        rsx_state_init(s_cp_w[i].st);
+        s_cp_w[i].pos = 0; s_cp_w[i].ppos = 0;
+        s_cp_w[i].scr.stamp = (u32*)calloc(CP_NIDX + 1, sizeof(u32)); s_cp_w[i].scr.pos = (u32*)calloc(CP_NIDX + 1, sizeof(u32));
+        if (!s_cp_w[i].scr.stamp || !s_cp_w[i].scr.pos) { ok = 0; break; }
+    }
+    if (!ok) { s_cp_on = 0; fprintf(stderr, "[CHUNK_PAR] step 3 chunk mode: allocation failed -- off%c", 10); return 0; }
+    { const char* d = getenv("CP_DEFER"); s_cp_defer = (d && *d == '0') ? 0 : 1; }
+    if (nthr && cp_threads_start(nthr))
+        fprintf(stderr, "[CHUNK_PAR] step 4 chunk mode ON: %d worker threads (CP_WORKERS; 0 = step 3 on the walker)%c", s_cp_nthr, 10);
+    else
+        fprintf(stderr, "[CHUNK_PAR] step 3 chunk mode ON: %d chunk contexts (CP_VWORKERS), all on the walker thread%s%c",
+                s_cp_nw, s_cp_verify ? "; CP_VERIFY=1: every chunk also decoded serially and compared" : "", 10);
+    return 1;
+}
+
+/* ---- tracker ---- */
+static inline void cp_rec(u32 idx, u32 v)
+{
+    if (s_cp_stamp[idx] != s_cp_seg) { s_cp_stamp[idx] = s_cp_seg; s_cp_list[s_cp_nlist++] = idx; }
+    s_cp_val[idx] = v;
+}
+/* not replayable: triggers, sync, reports, VP microcode words (cursor-based; the VP goes by snapshot) */
+static inline int cp_norec(u32 m)
+{
+    return m == 0x1808u || m == 0x1814u || m == 0x1824u || m == 0x1D94u || (m >= 0x1D6Cu && m <= 0x1D74u) ||
+           m == 0x0050u || m == 0x1800u || (m >= 0x0B80u && m < 0x0C00u) || (m >= 0x0064u && m <= 0x006Cu);
+}
+static inline void cp_rec_word(u32 m, u32 d)
+{
+    if (m >= 0x2000u) return;
+    if (m >= 0x1F00u && m != 0x1FC0u && m != 0x1FF4u) { /* SET_TRANSFORM_CONSTANT[0..63]: what rsx_process_method does not
+                                                         * take first (0x1FC0 frequency divider, 0x1FF4 output mask) */
+        const u32 reg = (m - 0x1F00u) >> 2, slot = s_cp_val[0x1EFCu >> 2] + (reg >> 2);
+        if (slot < RSX_MAX_VERTEX_CONSTANTS) cp_rec(CP_NREG + slot * 4u + (reg & 3u), d);
+        return;
+    }
+    if (!cp_norec(m)) cp_rec(m >> 2, d);
+}
+/* an outside packet (subchannel 0/1), before the walker processes it */
+static void cp_rec_packet(u32 getoff, u32 w)
+{
+    const u32 type = w >> 29, count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu;
+    for (u32 i = 0; i < count; i++) {
+        const u32 ea = gcm_io2ea(getoff + 4u + 4u * i);
+        if (!ea) break;
+        cp_rec_word(type == 0 ? method + 4u * i : method, vm_read32(ea));
+    }
+}
+static inline void cp_push(u32 idx, u32 val)
+{
+    CpEnt* const e = &s_cp_log[s_cp_lend & (CP_LOGN - 1u)];
+    e->idx = idx; e->val = val; s_cp_lend++;
+}
+/* boundary: append the open segment (and the VP if the walker's changed) */
+static void cp_close(const rsx_state* wst)
+{
+    if (wst->vp_gen != s_cp_vpgen_logged) {
+        const u32 nb = wst->vp_ucode_bytes, need = 16u + ((nb + 15u) & ~15u);
+        if ((s_cp_pend % CP_POOLB) + need > CP_POOLB) s_cp_pend += CP_POOLB - (s_cp_pend % CP_POOLB);
+        u8* const p = s_cp_pool + (s_cp_pend % CP_POOLB);
+        const u32 hdr[4] = { nb, wst->vp_gen, wst->transform_program_load, wst->vp_ucode_write };
+        memcpy(p, hdr, 16); memcpy(p + 16, wst->vp_ucode, nb);
+        cp_push(CP_VPENT, s_cp_pend % CP_POOLB);
+        s_cp_pend += need;
+        s_cp_vpgen_logged = wst->vp_gen;
+    }
+    for (u32 k = 0; k < s_cp_nlist; k++) { const u32 i = s_cp_list[k]; cp_push(i, s_cp_val[i]); }
+    s_cp_nlist = 0; s_cp_seg++;
+}
+static inline void cp_apply(rsx_state* st, const CpEnt* e)
+{
+    if (e->idx < CP_NREG) { rsx_process_method(st, e->idx << 2, e->val); return; }
+    if (e->idx < CP_NIDX) {
+        const u32 l = e->idx - CP_NREG, slot = l >> 2;
+        memcpy(&st->vertex_constants[slot][l & 3u], &e->val, 4);
+        if (!st->vertex_constants_dirty) { st->vertex_constants_lo = slot; st->vertex_constants_hi = slot; st->vertex_constants_dirty = 1; }
+        else { if (slot < st->vertex_constants_lo) st->vertex_constants_lo = slot;
+               if (slot > st->vertex_constants_hi) st->vertex_constants_hi = slot; }
+        return;
+    }
+    if (e->idx == CP_VPENT) {
+        const u8* const p = s_cp_pool + e->val; u32 hdr[4]; memcpy(hdr, p, 16);
+        memcpy(st->vp_ucode, p + 16, hdr[0]);
+        st->vp_ucode_bytes = hdr[0]; st->vp_gen = hdr[1]; st->transform_program_load = hdr[2]; st->vp_ucode_write = hdr[3];
+        st->vp_dirty = 1; st->shader_dirty = 1;
+    }
+}
+/* replay log [from, to) into st: the last occurrence of each register, in log order (= the serial result) */
+static u32 cp_sync(rsx_state* st, u32 from, u32 to, CpScr* sc)
+{
+    if (to - from < 64u) { for (u32 k = from; k != to; k++) cp_apply(st, &s_cp_log[k & (CP_LOGN - 1u)]); return to - from; }
+    u32* const s_cp_dstamp = sc->stamp; u32* const s_cp_dpos = sc->pos;
+    const u32 g = ++sc->gen; u32 n = 0;
+    for (u32 k = to; k != from; ) {
+        k--;
+        const CpEnt* const e = &s_cp_log[k & (CP_LOGN - 1u)];
+        const u32 i = e->idx == CP_VPENT ? CP_NIDX : e->idx;
+        if (s_cp_dstamp[i] == g) continue;
+        s_cp_dstamp[i] = g; s_cp_dpos[n++] = k;
+    }
+    for (u32 j = n; j-- > 0; ) cp_apply(st, &s_cp_log[s_cp_dpos[j] & (CP_LOGN - 1u)]);
+    return n;
+}
+static void cp_all_dirty(rsx_state* st)
+{
+    st->surface_dirty = st->viewport_dirty = st->blend_dirty = st->depth_dirty = st->stencil_dirty = 1;
+    st->texture_dirty = st->vertex_dirty = st->color_mask_dirty = st->alpha_dirty = st->shader_dirty = 1;
+    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) st->textures[i].dirty = 1;
+}
+
+/* ---- chunk scan: validate (headers + BEGIN_END data only); -1 = chunk mode can take it, else a CPF_ reason ---- */
+static inline int cp_range_hits(u32 a, u32 b, u32 lo, u32 hi) { return a <= hi && b >= lo; }
+static int cp_scan(u32 tgt, u32 put, u32* nwords, u32* ndraw)
+{
+    u32 io = tgt, nw = 0, nd = 0, nj = 0; int inb = 0;
+    for (;;) {
+        const u32 ea = gcm_io2ea(io);
+        if (!ea) return CPF_UNMAPPED;
+        if (io == put) return CPF_PARK;                                 /* reached the write head: the walker would wait here */
+        const u32 w = vm_read32(ea);
+        if (w == 0x00020000u) break;                                    /* RET */
+        if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE || (w & 0xFFFF0000u) == 0xFEAD0000u) return CPF_FLIP;
+        const u32 type = w >> 29;
+        if (type == 1) {                                                /* JUMP inside the chunk: follow it, as the walker does */
+            const u32 jt = w & 0x1FFFFFFCu;
+            if (jt == io || ++nj > 4096u) return CPF_PARK;              /* a park (the title patches it later) or a loop */
+            if (!gcm_io2ea(jt)) return CPF_UNMAPPED;
+            io = jt; nw++;
+            continue;
+        }
+        if ((w & 3u) == 2u) return CPF_CALL;                            /* the walker's CALL test */
+        if (type == 0 || type == 2) {
+            const u32 count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu, subch = (w >> 13) & 7u;
+            if (subch != 0) return CPF_SUBCH;
+            if (count) {
+                if (!gcm_io2ea(io + 4u) || !gcm_io2ea(io + 4u * count)) return CPF_UNMAPPED;
+                const u32 a = method, b = type == 0 ? method + 4u * (count - 1u) : method;
+                if (cp_range_hits(a, b, 0x0050u, 0x0050u) || cp_range_hits(a, b, 0x0064u, 0x006Cu) ||
+                    cp_range_hits(a, b, 0x0180u, 0x023Cu) || cp_range_hits(a, b, 0x0280u, 0x028Cu) ||
+                    cp_range_hits(a, b, 0x0B80u, 0x0BFCu) || cp_range_hits(a, b, 0x1800u, 0x1800u) ||
+                    cp_range_hits(a, b, 0x1D6Cu, 0x1D74u) || cp_range_hits(a, b, 0x1D94u, 0x1D94u) ||
+                    cp_range_hits(a, b, 0x1E9Cu, 0x1E9Cu) || b >= 0x2000u) return CPF_METHOD;
+                if (type == 2 && a == 0x0100u && count > 9u) return CPF_METHOD;    /* a list of ps3_statdraw.h: word by word, rsx_sd_word */
+                const int imm = cp_range_hits(a, b, 0x1880u, 0x1C3Cu);
+                if (imm && inb) return CPF_IMM;
+                if (cp_range_hits(a, b, 0x1808u, 0x1808u)) {
+                    for (u32 i = 0; i < count; i++) {
+                        const u32 m = type == 0 ? method + 4u * i : method;
+                        if (m == 0x1808u) { const u32 dea = gcm_io2ea(io + 4u + 4u * i); if (!dea) return CPF_UNMAPPED; inb = vm_read32(dea) != 0; }
+                        else if (inb && m >= 0x1880u && m <= 0x1C3Cu) return CPF_IMM;
+                    }
+                }
+                if (cp_range_hits(a, b, 0x1814u, 0x1814u) || cp_range_hits(a, b, 0x1824u, 0x1824u))
+                    nd += type == 2 ? count : 1u;
+                if (cp_range_hits(a, b, 0x1818u, 0x1818u)) nd++;            /* inline array: one record at END */
+            }
+            nw += 1u + count;
+            if (nw > (1u << 21)) return CPF_LONG;
+            io += 4u + 4u * count;
+            continue;
+        }
+        nw++; io += 4u;                                                 /* unknown word: the walker skips it */
+        if (nw > (1u << 21)) return CPF_LONG;
+    }
+    if (inb) return CPF_OPEN;
+    *nwords = nw; *ndraw = nd; s_cpst_jumps += nj;
+    return -1;
+}
+
+/* ---- record pass: the chunk's writes into the tracker (validated chunk) ---- */
+static void cp_record(u32 tgt)
+{
+    extern uint8_t* vm_base;
+    u32 io = tgt;
+    for (;;) {
+        const u32 w = vm_read32(gcm_io2ea(io));
+        if (w == 0x00020000u) break;
+        const u32 type = w >> 29;
+        if (type == 1) { io = w & 0x1FFFFFFCu; continue; }             /* JUMP (validated by cp_scan) */
+        if (type != 0 && type != 2) { io += 4u; continue; }
+        const u32 count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu;
+        const u32 io0 = io + 4u, io1 = io + 4u * count, ea0 = count ? gcm_io2ea(io0) : 0;
+        if (ea0 && (io0 >> 20) == (io1 >> 20)) {
+            const u8* const p = vm_base + ea0;
+            if (type == 0 && method >= 0x1EFCu && method + 4u * (count - 1u) < 0x1F80u) {
+                u32 i0 = 0;
+                if (method == 0x1EFCu) { cp_rec(0x1EFCu >> 2, gcm_read_be32_direct(p)); i0 = 1; }
+                const u32 ld = s_cp_val[0x1EFCu >> 2], r0 = (method + 4u * i0 - 0x1F00u) >> 2;
+                for (u32 i = i0; i < count; i++) {
+                    const u32 reg = r0 + (i - i0), slot = ld + (reg >> 2);
+                    if (slot < RSX_MAX_VERTEX_CONSTANTS) cp_rec(CP_NREG + slot * 4u + (reg & 3u), gcm_read_be32_direct(p + 4u * i));
+                }
+            } else
+                for (u32 i = 0; i < count; i++) cp_rec_word(type == 0 ? method + 4u * i : method, gcm_read_be32_direct(p + 4u * i));
+        } else
+            for (u32 i = 0; i < count; i++) cp_rec_word(type == 0 ? method + 4u * i : method, vm_read32(gcm_io2ea(io0 + 4u * i)));
+        io += 4u + 4u * count;
+    }
+}
+
+/* ---- chunk decode: what the walker's loop does for these words (validated chunk) ---- */
+static void cp_decode(rsx_state* st, u32 tgt, int on_walker)
+{
+    extern uint8_t* vm_base;
+    u32 io = tgt;
+    for (;;) {
+        const u32 w = vm_read32(gcm_io2ea(io));
+        if (w == 0x00020000u) break;
+        const u32 type = w >> 29;
+        if (type == 1) { io = w & 0x1FFFFFFCu; continue; }             /* JUMP (validated by cp_scan) */
+        if (type != 0 && type != 2) { io += 4u; continue; }
+        const u32 count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu;
+        const u32 io0 = io + 4u, io1 = io + 4u * count, ea0 = count ? gcm_io2ea(io0) : 0;
+        const int one = ea0 && (io0 >> 20) == (io1 >> 20);
+        const u8* const p = one ? vm_base + ea0 : NULL;
+#define CPARG(_i) (one ? gcm_read_be32_direct(p + 4u * (_i)) : vm_read32(gcm_io2ea(io0 + 4u * (_i))))
+        if (one && type == 0 && method >= 0x1EFCu && method + 4u * (count - 1u) < 0x1F80u) {   /* v65 / v221C TC fast path */
+            u32 i0 = 0, ld = st->transform_constant_load;
+            if (method == 0x1EFCu) { ld = gcm_read_be32_direct(p); i0 = 1; }
+            st->transform_constant_load = ld;
+            if (ld < RSX_MAX_VERTEX_CONSTANTS) {
+                const u32 r0 = (method + 4u * i0 - 0x1F00u) >> 2, base = ld * 4u + r0;
+                u32 n = count - i0;
+                if (base >= RSX_MAX_VERTEX_CONSTANTS * 4u) n = 0;
+                else if (base + n > RSX_MAX_VERTEX_CONSTANTS * 4u) n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
+                if (n) {
+                    u32* const dst = (u32*)&st->vertex_constants[0][0] + base;
+                    const u8* const sp = p + 4u * i0;
+                    u32 k = 0;
+#ifdef GCM_TC_VEC_X86
+                    const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                                        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                    for (; k + 8u <= n; k += 8u)
+                        _mm256_storeu_si256((__m256i*)(dst + k), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw));
+#endif
+                    for (; k < n; k++) dst[k] = gcm_read_be32_direct(sp + 4u * k);
+                    const u32 s0 = base >> 2, s1 = (base + n - 1u) >> 2;
+                    if (!st->vertex_constants_dirty) { st->vertex_constants_lo = s0; st->vertex_constants_hi = s1; st->vertex_constants_dirty = 1; }
+                    else { if (s0 < st->vertex_constants_lo) st->vertex_constants_lo = s0;
+                           if (s1 > st->vertex_constants_hi) st->vertex_constants_hi = s1; }
+                }
+            } else
+                for (u32 i = i0; i < count; i++) rsx_process_method(st, method + 4u * i, gcm_read_be32_direct(p + 4u * i));
+            io += 4u + 4u * count;
+            continue;
+        }
+        if (type == 0 && method == NV4097_SET_INDEX_ARRAY_ADDRESS && count == 2u) {   /* v231 paired index setup */
+            st->index_array_offset = CPARG(0); st->index_array_dma = CPARG(1);
+            io += 12u;
+            continue;
+        }
+        const int dco = (type == 2 && method == 0x1824u && count > 1 && gcm_dcoal_active() &&
+                         st->primitive_type == RSX_PRIMITIVE_TRIANGLES);
+        for (u32 i = 0; i < count; i++) {
+            const u32 m = type == 0 ? method + 4u * i : method;
+            const u32 d = CPARG(i);
+            if (dco && i + 1 < count && ((d >> 24) & 0xFFu) == 0xFFu) {    /* v221C DCOAL */
+                const u32 f0 = d & 0xFFFFFFu; u32 tot = 256u, lastc = 256u, j = i;
+                while (j + 1 < count && lastc == 256u) {
+                    const u32 d2 = CPARG(j + 1);
+                    if ((d2 & 0xFFFFFFu) != f0 + tot) break;
+                    lastc = ((d2 >> 24) & 0xFFu) + 1u; tot += lastc; j++;
+                }
+                if (j > i) {
+                    rsx_draw_index_run(st, f0, tot);
+                    if (on_walker) { g_gcm_dcoal_runs++; g_gcm_dcoal_words += j - i + 1u; }
+                    i = j;
+                    continue;
+                }
+            }
+            rsx_process_method(st, m, d);
+        }
+#undef CPARG
+        io += 4u + 4u * count;
+    }
+}
+
+#include "gcm_walkfast.h"
+
+/* ---- CP_VERIFY: the state a draw sees, without what legitimately differs (dirty flags, epochs, cursors) ---- */
+#define CPV_CAP 2048u
+static u8* s_cpv_ref; static u32 s_cpv_nref, s_cpv_iw, s_cpv_bad_chunk;
+static rsx_state* s_cpv_st; static rsx_backend* s_cpv_real; static rsx_backend s_cpv_stub, s_cpv_wrap;
+#define CPV_R1E offsetof(rsx_state, imm_count)
+#define CPV_R2B offsetof(rsx_state, begin_epoch)
+#define CPV_R2E offsetof(rsx_state, vp_ucode)
+#define CPV_R3B offsetof(rsx_state, vp_ucode_write)
+#define CPV_SZ  (CPV_R1E + (CPV_R2E - CPV_R2B) + (sizeof(rsx_state) - CPV_R3B) + 12u)
+static void cpv_norm(const rsx_state* st, u8* out, u32 prim, u32 first, u32 count)
+{
+    static rsx_state t;
+    memcpy(&t, st, CPV_R1E);
+    memcpy((u8*)&t + CPV_R2B, (const u8*)st + CPV_R2B, CPV_R2E - CPV_R2B);
+    memcpy((u8*)&t + CPV_R3B, (const u8*)st + CPV_R3B, sizeof(rsx_state) - CPV_R3B);
+    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) t.textures[i].dirty = 0;
+    for (u32 i = 0; i < RSX_MAX_VERTEX_TEXTURES; i++) t.vertex_textures[i].dirty = 0;
+    t.color_mask_dirty = t.alpha_dirty = t.shader_dirty = t.vp_dirty = 0;
+    t.vertex_constants_lo = t.vertex_constants_hi = 0; t.vertex_constants_dirty = 0;
+    t.surface_dirty = t.viewport_dirty = t.blend_dirty = t.depth_dirty = t.stencil_dirty = t.texture_dirty = t.vertex_dirty = 0;
+    t.begin_epoch = 0; t.vp_ucode_write = 0;
+    u8* o = out;
+    memcpy(o, &t, CPV_R1E); o += CPV_R1E;
+    memcpy(o, (u8*)&t + CPV_R2B, CPV_R2E - CPV_R2B); o += CPV_R2E - CPV_R2B;
+    memcpy(o, (u8*)&t + CPV_R3B, sizeof(rsx_state) - CPV_R3B); o += sizeof(rsx_state) - CPV_R3B;
+    memcpy(o, &prim, 4); memcpy(o + 4, &first, 4); memcpy(o + 8, &count, 4);
+}
+/* normalized-buffer offset -> rsx_state field name (for the mismatch log) */
+static const char* cpv_field(u32 off)
+{
+    static const struct { size_t o; const char* n; } f[] = {
+#define F(x) { offsetof(rsx_state, x), #x }
+        F(surface_format), F(surface_color_offset), F(surface_color_pitch), F(surface_zeta_offset), F(surface_clip_x),
+        F(color_target), F(viewport_x), F(clip_min), F(scissor_x), F(color_clear_value), F(blend_enable), F(blend_color),
+        F(depth_test_enable), F(stencil_test_enable), F(stencil_wmask), F(stencil2_enable), F(bstencil_wmask),
+        F(cull_face_enable), F(color_mask), F(color_mask_mrt), F(blend_enable_mrt), F(mrt_seen), F(alpha_test_enable),
+        F(textures), F(vertex_textures), F(vertex_attribs), F(vertex_data4f), F(frequency_divider_op), F(vertex_base_index), F(primitive_type),
+        F(in_begin_end), F(index_array_offset), F(index_array_dma), F(viewport_offset), F(viewport_scale),
+        F(shader_program), F(shader_control), F(fog_mode), F(fog_param), F(fragment_program_addr),
+        F(vertex_attrib_output_mask), F(transform_program_load), F(transform_program_start), F(transform_constant_load),
+        F(vertex_constants), F(vp_ucode_bytes), F(depth_bounds_enable), F(vp_gen), F(aa_control),
+#undef F
+    };
+    size_t so;   /* back to rsx_state coordinates */
+    if (off < CPV_R1E) so = off;
+    else if (off < CPV_R1E + (CPV_R2E - CPV_R2B)) so = off - CPV_R1E + CPV_R2B;
+    else if (off < CPV_SZ - 12u) so = off - CPV_R1E - (CPV_R2E - CPV_R2B) + CPV_R3B;
+    else return "draw arguments";
+    const char* n = "?";
+    for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) if (f[i].o <= so) n = f[i].n;
+    return n;
+}
+static void cpv_report(const char* what, const u8* a, const u8* b)
+{
+    if (s_cpv_logged >= 24) return;
+    s_cpv_logged++;
+    char buf[512]; int n = snprintf(buf, sizeof buf, "[CHUNK_PAR] VERIFY mismatch, %s (chunk %u, draw %u):", what, s_cp_nchunk, s_cpv_iw);
+    int shown = 0;
+    for (u32 o = 0; o + 4u <= CPV_SZ && shown < 6 && n < (int)sizeof buf - 80; o += 4u)
+        if (memcmp(a + o, b + o, 4)) {
+            u32 x, y; memcpy(&x, a + o, 4); memcpy(&y, b + o, 4);
+            n += snprintf(buf + n, sizeof buf - n, " %s+%u serial=%08X ctx=%08X;", cpv_field(o), o, x, y);
+            shown++;
+        }
+    fprintf(stderr, "%s%c", buf, 10);
+}
+static void cpv_ref_draw(u32 prim, u32 first, u32 count)
+{
+    if (s_cpv_nref < CPV_CAP) cpv_norm(s_cpv_st, s_cpv_ref + (size_t)s_cpv_nref * CPV_SZ, prim, first, count);
+    s_cpv_nref++;
+}
+static void cpv_ref_arrays(void* ud, u32 prim, u32 first, u32 count) { (void)ud; cpv_ref_draw(prim, first, count); }
+static void cpv_ref_indexed(void* ud, u32 prim, u32 first, u32 count) { (void)ud; cpv_ref_draw(prim, first, count); }
+static void cpv_chk_draw(u32 prim, u32 first, u32 count)
+{
+    static u8 buf[CPV_SZ];
+    if (s_cpv_iw < s_cpv_nref && s_cpv_iw < CPV_CAP) {
+        cpv_norm(s_cpv_st, buf, prim, first, count);
+        const u8* const r = s_cpv_ref + (size_t)s_cpv_iw * CPV_SZ;
+        if (memcmp(r, buf, CPV_SZ)) { s_cpv_bad_draw++; if (!s_cpv_bad_chunk) cpv_report("draw state", r, buf); s_cpv_bad_chunk = 1; }
+    }
+    s_cpv_iw++; s_cpv_draws++;
+}
+static void cpv_w_arrays(void* ud, u32 prim, u32 first, u32 count) { cpv_chk_draw(prim, first, count); s_cpv_real->draw_arrays(ud, prim, first, count); }
+static void cpv_w_indexed(void* ud, u32 prim, u32 first, u32 count) { cpv_chk_draw(prim, first, count); s_cpv_real->draw_indexed(ud, prim, first, count); }
+
+static long long cp_qpc(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
+
+/* ---- step 4: chunk worker threads (CP_WORKERS > 0) ----
+ * Each worker thread owns one chunk context. The walker hands it jobs in stream order through a single-producer
+ * queue; a job is "replay the log from where you were to `lend`, decode the chunk at `tgt` into record slots
+ * [base, base + bound), then you are at `skip`" (the chunk's own log segment, which the decode produced).
+ * The walker waits for every worker (cp_wait_all) before anything reads the records or the guest may reuse what
+ * a chunk reads: render/present/clear/frame split (the backend calls it), sync methods, the flip, the drain's end. */
+extern u32  rsx_cp_reserve(u32 bound, u32* idx);
+extern void rsx_cp_range_begin(u32 base, u32 bound);
+extern void rsx_cp_range_end(u32 idx);
+extern void rsx_cp_records_sync(void);
+extern void rsx_cp_set_wait(void (*fn)(void));
+extern void rsx_cp_range_stats(unsigned long long* gap, unsigned long long* full);
+extern void rsx_cp_mt_on(void);
+#define CP_QN 1024u
+typedef struct { u32 tgt, base, bound, ridx, from, lend, skip, fast; u32 cost; } CpJob;
+typedef struct {
+    CpCtx* W; HANDLE th, ev;
+    u32 pos, ppos;                                   /* walker side: log / pool position after the last submitted job */
+    CpJob q[CP_QN];
+    char pad0[64]; volatile LONG sub;                /* walker writes */
+    char pad1[64]; volatile LONG done; volatile LONG sleeping;   /* worker writes */
+    long long t_dec, t_sync, t_idle; unsigned long long sync_ent, jobs;   /* worker's own; read at a barrier */
+    volatile u32 cost_done; char pad3[64]; u32 cost_sub;                  /* words handed over (walker) / finished (worker) */
+    char pad2[64];
+} CpThr;
+static CpThr* s_cp_thr[CP_MAXW];
+static u32 s_cp_rr, s_cp_bar_lend, s_cp_bar_pend;
+static unsigned long long s_cpst_waits, s_cpst_wait_sync, s_cpst_noroom, s_cpst_tresync;
+static long long s_cpst_t_wait;
+static long long cp_qpc(void);
+/* WALK_LIVE (rsx_walklive.h): the chunk by hand, then by the old code into the second half of its records, compared */
+static __attribute__((noinline, cold)) void wf_live(CpCtx* W, const CpJob* j)
+{
+    extern void rsx_wlv_first(u32, u32); extern void rsx_wlv_second(u32, u32); extern void rsx_wlv_compare(u32, u32, const void*);
+    static __thread rsx_state* s2; if (!s2) s2 = (rsx_state*)malloc(sizeof *s2);
+    memcpy(s2, W->st, sizeof *s2);
+    rsx_wlv_first(j->base, j->bound / 2u); wf_decode(W->st, j->tgt);
+    rsx_wlv_second(j->base, j->bound / 2u); cp_decode(s2, j->tgt, 0);
+    rsx_wlv_compare(j->base, j->bound / 2u, W->st);
+}
+static DWORD WINAPI cp_worker(LPVOID p)
+{
+    CpThr* const T = (CpThr*)p; CpCtx* const W = T->W;
+    { extern void ps3_thread_prefer_pcores(const char* who, int prio);
+      ps3_thread_prefer_pcores("chunk worker", THREAD_PRIORITY_ABOVE_NORMAL); }
+    { extern void ps3_prof_register_cp_thread(void); ps3_prof_register_cp_thread(); }
+    rsx_cp_ctx_bind(W->bc);
+    for (;;) {
+        LONG d = T->done;
+        if (d == T->sub) {
+            const long long i0 = cp_qpc(); int it = 0;
+            while (d == T->sub && ++it < 4000) YieldProcessor();
+            if (d == T->sub) {
+                InterlockedExchange(&T->sleeping, 1);
+                if (d == T->sub) WaitForSingleObject(T->ev, 1);
+                InterlockedExchange(&T->sleeping, 0);
+            }
+            T->t_idle += cp_qpc() - i0;
+            continue;
+        }
+        _ReadWriteBarrier();                         /* x86: the job and the log entries up to its lend are visible */
+        const CpJob j = T->q[(u32)d & (CP_QN - 1u)];
+        const long long t0 = cp_qpc();
+        T->sync_ent += cp_sync(W->st, j.from, j.lend, &W->scr);
+        const long long t1 = cp_qpc();
+        rsx_cp_chunk_edge();
+        if (__builtin_expect(j.fast == 2, 0)) wf_live(W, &j);
+        else { rsx_cp_range_begin(j.base, j.bound); if (j.fast) wf_decode(W->st, j.tgt); else cp_decode(W->st, j.tgt, 0); }
+        rsx_cp_range_end(j.ridx);
+        const long long t2 = cp_qpc();
+        T->t_sync += t1 - t0; T->t_dec += t2 - t1; T->jobs++; T->cost_done += j.cost;
+        _ReadWriteBarrier();
+        T->done = d + 1;                             /* x86: everything above is visible before this */
+    }
+    return 0;
+}
+/* walker (or the backend, on the walker's behalf): every worker idle */
+static void cp_wait_all(void)
+{
+    if (!s_cp_nthr) return;
+    int any = 0;
+    for (int i = 0; i < s_cp_nthr; i++) if (s_cp_thr[i]->done != s_cp_thr[i]->sub) { any = 1; break; }
+    if (any) {
+        const long long t0 = cp_qpc();
+        const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+        for (int i = 0; i < s_cp_nthr; i++) {
+            CpThr* const T = s_cp_thr[i]; int it = 0;
+            while (T->done != T->sub) { if (++it < 2000) YieldProcessor(); else SwitchToThread(); }
+        }
+        _ReadWriteBarrier();
+        s_cpst_t_wait += cp_qpc() - t0; s_cpst_waits++;
+        if (ft0) ps3_ft_span_min(PS3_FT_CP_WAIT, 0, 0, 0, ft0, ps3_ft_now());   /* PS3_FTRACE kind 34 */
+    }
+    s_cp_bar_lend = s_cp_lend; s_cp_bar_pend = s_cp_pend;
+}
+static int cp_threads_start(int n)
+{
+    for (int i = 0; i < n && i < s_cp_nw; i++) {
+        CpThr* T = (CpThr*)_aligned_malloc(sizeof(CpThr), 64);
+        if (!T) break;
+        memset(T, 0, sizeof *T);
+        T->W = &s_cp_w[i];
+        T->ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        s_cp_thr[i] = T;
+        s_cp_nthr = i + 1;
+    }
+    if (!s_cp_nthr) return 0;
+    rsx_cp_mt_on();                                  /* lazy set-ups done, multi-thread draw paths on */
+    rsx_cp_set_wait(cp_wait_all);
+    for (int i = 0; i < s_cp_nthr; i++) s_cp_thr[i]->th = CreateThread(NULL, 1u << 20, cp_worker, s_cp_thr[i], 0, NULL);
+    return s_cp_nthr;
+}
+/* ---- step 5: deferred releases ----
+ * A release (reference 0x50, NV406E semaphore 0x6C, back-end label 0x1D70/0x1D74, report 0x1800) tells the guest
+ * "the GPU is past this point": it may then reuse what the chunks before it read. Instead of waiting for the workers
+ * there, the walker queues the release with the job counts submitted so far, and writes it once every worker has
+ * passed them (polled at each outside packet and each chunk; all of them at the drain's end, the flip and before
+ * an acquire that would block). Releases keep their FIFO order. Offsets (0x64, 0x1D6C) apply at once (walker
+ * state), captured into each queued release. */
+enum { CPD_REF, CPD_SEM, CPD_BE70, CPD_BE74, CPD_REP };
+typedef struct { u32 kind, a, v, getoff; LONG tick[CP_MAXW]; } CpDef;
+#define CP_DEFN 1024u
+static CpDef s_cpd[CP_DEFN];
+static u32 s_cpd_h, s_cpd_t, s_cp_beoff;
+static unsigned long long s_cpst_def[5], s_cpst_acqw, s_cpst_othw, s_cpst_defmax;
+extern void (*g_rsx_vtx_sync)(void);
+static void cp_def_exec(const CpDef* e)
+{
+    extern void vm_write32(uint32_t a, uint32_t v);
+    extern u32 g_rsx_last_reference;
+    if (e->kind != CPD_REP && g_rsx_vtx_sync) g_rsx_vtx_sync();
+    switch (e->kind) {
+    case CPD_REF: g_rsx_last_reference = e->v; gcm_ref_push_at(e->v, e->getoff); break;
+    case CPD_SEM: vm_write32(e->a, e->v); break;
+    case CPD_BE70: { const u32 d = e->v;   /* the hardware's byte 0<->2 swap, as rsx_commands.c does */
+        vm_write32(VM_HLE_INJECT_BASE + (e->a & 0x00FFFFFFu), (d & 0xff00ff00u) | ((d >> 16) & 0xffu) | ((d & 0xffu) << 16)); break; }
+    case CPD_BE74: vm_write32(VM_HLE_INJECT_BASE + (e->a & 0x00FFFFFFu), e->v); break;
+    case CPD_REP: { const u32 idx = (e->v & 0xFFFFFFu) / 16u;
+        if (idx < CELL_GCM_MAX_REPORT_COUNT) { s_report_data[idx].timestamp = get_timestamp_ns(); s_report_data[idx].value = (e->v >> 24) == 1u ? 0xFFFFu : 0u; }
+        break; }
+    }
+}
+/* walker: write the queued releases every worker has passed */
+static void cp_def_poll(void)
+{
+    while (s_cpd_h != s_cpd_t) {
+        const CpDef* const e = &s_cpd[s_cpd_h & (CP_DEFN - 1u)];
+        for (int i = 0; i < s_cp_nthr; i++) if ((LONG)(s_cp_thr[i]->done - e->tick[i]) < 0) return;
+        _ReadWriteBarrier();
+        cp_def_exec(e); s_cpd_h++;
+    }
+}
+static int cp_busy(void)
+{
+    for (int i = 0; i < s_cp_nthr; i++) if (s_cp_thr[i]->done != s_cp_thr[i]->sub) return 1;
+    return 0;
+}
+/* walker: every worker idle and every queued release written */
+static void cp_wait_flush(void) { cp_wait_all(); cp_def_poll(); }
+/* the drain is about to return (the guest may now reuse anything the chunks read) */
+static void cp_drain_end(void)
+{
+    if (s_cp_on > 0 && s_cp_nthr) { rsx_cp_records_sync(); cp_def_poll(); }
+}
+/* an outside packet while chunk mode has workers. 1 = it was a release (or offset) packet, queued: the walker skips it. */
+static rsx_state s_walk_state;   /* the walker's own state */
+#include "gcm_walkrec.h"
+static int cp_outside_sync(rsx_state* wst, u32 w)
+{
+    const u32 method = w & 0x1FFCu, subch = (w >> 13) & 7u, count = (w >> 18) & 0x7FFu;
+    if (s_cpd_h != s_cpd_t) cp_def_poll();
+    if (!count) return 0;
+    const u32 inc = (w >> 29) == 0, b = inc ? method + 4u * (count - 1u) : method;
+    const int sync = subch != 0 || cp_range_hits(method, b, 0x0050u, 0x006Cu) || cp_range_hits(method, b, 0x0104u, 0x0108u) ||
+                     cp_range_hits(method, b, 0x1D6Cu, 0x1D74u) || cp_range_hits(method, b, 0x1800u, 0x1800u);
+    if (!sync) return 0;
+    if (cp_range_hits(method, b, 0x1D6Cu, 0x1D6Cu)) {   /* keep the label offset for queued back-end releases */
+        const u32 i = inc ? (0x1D6Cu - method) / 4u : count - 1u;
+        const u32 ea = gcm_io2ea(s_fifo_getoff + 4u + 4u * i); if (ea) s_cp_beoff = vm_read32(ea);
+    }
+    /* a release-only packet (offsets allowed): queue it */
+    if (s_cp_defer && subch == 0 && count <= 16u) {
+        int ok = 1;
+        for (u32 i = 0; i < count && ok; i++) {
+            const u32 m = inc ? method + 4u * i : method;
+            ok = m == 0x0050u || m == 0x0064u || m == 0x006Cu || m == 0x1D6Cu || m == 0x1D70u || m == 0x1D74u || m == 0x1800u;
+        }
+        if (ok) {
+            if (s_wr_on) wr_release(wst);   /* WALKREC */
+            u32 dv[16];
+            for (u32 i = 0; i < count; i++) { const u32 ea = gcm_io2ea(s_fifo_getoff + 4u + 4u * i); if (!ea) return 0; dv[i] = vm_read32(ea); }
+            const int busy = cp_busy() || s_cpd_h != s_cpd_t;
+            if ((u32)(s_cpd_t - s_cpd_h) >= CP_DEFN - 16u) cp_wait_flush();
+            for (u32 i = 0; i < count; i++) {
+                const u32 m = inc ? method + 4u * i : method, v = dv[i];
+                if (m == 0x0064u) { s_sema_offset = v; continue; }
+                if (m == 0x1D6Cu) { s_cp_beoff = v; rsx_process_method(wst, m, v); continue; }
+                CpDef e; e.v = v; e.getoff = s_fifo_getoff; e.a = 0;
+                if (m == 0x0050u) e.kind = CPD_REF;
+                else if (m == 0x006Cu) { e.kind = CPD_SEM; e.a = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu); }
+                else if (m == 0x1D70u) { e.kind = CPD_BE70; e.a = s_cp_beoff; }
+                else if (m == 0x1D74u) { e.kind = CPD_BE74; e.a = s_cp_beoff; }
+                else e.kind = CPD_REP;
+                if (!busy) { cp_def_exec(&e); continue; }
+                for (int k = 0; k < s_cp_nthr; k++) e.tick[k] = s_cp_thr[k]->sub;
+                s_cpd[s_cpd_t++ & (CP_DEFN - 1u)] = e; s_cpst_def[e.kind]++;
+            }
+            if (s_cpd_t - s_cpd_h > s_cpst_defmax) s_cpst_defmax = s_cpd_t - s_cpd_h;
+            return 1;
+        }
+    }
+    /* an acquire: only a wait that would block needs the queued releases out first (the guest may be waiting on them) */
+    if (subch == 0 && cp_range_hits(method, b, 0x0064u, 0x0068u) && !cp_range_hits(method, b, 0x0050u, 0x0050u) &&
+        !cp_range_hits(method, b, 0x006Cu, 0x006Cu) && count <= 16u) {
+        u32 off = s_sema_offset; int need = 0;
+        for (u32 i = 0; i < count; i++) {
+            const u32 m = inc ? method + 4u * i : method, ea = gcm_io2ea(s_fifo_getoff + 4u + 4u * i);
+            if (!ea) { need = 1; break; }
+            const u32 v = vm_read32(ea);
+            if (m == 0x0064u) off = v;
+            else if (m == 0x0068u && vm_read32(GCM_LABEL_GUEST_BASE + (off & 0xFFFFu)) != v) { need = 1; break; }
+        }
+        if (!need) return 0;
+        s_cpst_acqw++;
+        cp_wait_flush();
+        return 0;
+    }
+    s_cpst_othw++; s_cpst_wait_sync++;
+    cp_wait_flush();
+    return 0;
+}
+/* step 4: hand the (validated) chunk to a worker thread */
+#include "gcm_walkfuzz.h"
+static CpThr* wf_pick(void)
+{
+    /* the helper with the least left to do (the old code took turns, so one long queue held up the frame's end) */
+    static int turns = -1; if (turns < 0) { const char* e = getenv("CP_PICK"); turns = e && *e == '0'; }
+    if (turns) return s_cp_thr[s_cp_rr++ % (u32)s_cp_nthr];   /* CP_PICK=0: in turns (repeatable, for WALK_CHECK) */
+    CpThr* b = NULL; u32 bl = 0;
+    for (int k = 0; k < s_cp_nthr; k++) {
+        CpThr* const T = s_cp_thr[(s_cp_rr + (u32)k) % (u32)s_cp_nthr]; const u32 l = T->cost_sub - T->cost_done;
+        if (!b || l < bl) { b = T; bl = l; }
+        if (!l) break;
+    }
+    s_cp_rr++;
+    return b;
+}
+static void cp_hand_over(rsx_state* wst, CpThr* T, u32 tgt, u32 base, u32 bound, u32 ridx, u32 a, int fast, u32 nw, u32 nd)
+{
+    CpJob j; j.tgt = tgt; j.base = base; j.bound = bound; j.ridx = ridx; j.from = T->pos; j.lend = a; j.skip = s_cp_lend; j.fast = (u32)fast; j.cost = nw + nd * 32u;
+    T->pos = s_cp_lend; T->ppos = s_cp_pend; T->cost_sub += j.cost;
+    const LONG sub = T->sub;
+    if ((u32)(sub - T->done) >= CP_QN - 1u) { int it = 0; while ((u32)(sub - T->done) >= CP_QN - 1u) { if (++it < 2000) YieldProcessor(); else SwitchToThread(); } }
+    T->q[(u32)sub & (CP_QN - 1u)] = j;
+    _ReadWriteBarrier();
+    T->sub = sub + 1;                                /* x86: the job and the log are visible before this */
+    if (T->sleeping) SetEvent(T->ev);
+    s_cpst_wrep_ent += cp_sync(wst, a, s_cp_lend, &s_cp_wscr);   /* the walker's state catches up */
+    rsx_cp_chunk_edge();
+    if (s_cpd_h != s_cpd_t) cp_def_poll();
+    if (s_cp_lend - s_cp_bar_lend > CP_LOGN / 4u || s_cp_pend - s_cp_bar_pend > CP_POOLB / 4u) cp_wait_all();   /* log lap guard */
+}
+static void cp_too_far(const rsx_state* wst, CpThr* T)
+{
+    if (s_cp_lend - T->pos <= CP_LOGN / 2u && s_cp_pend - T->ppos <= CP_POOLB / 2u) return;
+    int it = 0; while (T->done != T->sub) { if (++it < 2000) YieldProcessor(); else SwitchToThread(); }
+    _ReadWriteBarrier();
+    memcpy(T->W->st, wst, sizeof(rsx_state)); cp_all_dirty(T->W->st);
+    T->pos = s_cp_lend; T->ppos = s_cp_pend; s_cpst_tresync++;
+}
+/* the whole chunk path by hand (gcm_walkfast.h): one pass, then to the least busy helper. -1 = no room: decode it here */
+static int wf_chunk(rsx_state* wst, u32 tgt, u32 put)
+{
+    const long long t0 = cp_qpc(); u32 nw = 0, nd = 0, ridx = 0;
+    if (wst->in_begin_end) { s_cpst_fb[CPF_OPEN]++; return 0; }
+    cp_close(wst);                                   /* outside segment */
+    wf_fuzz(wst, tgt, put);
+    const int why = wf_take(tgt, put, &nw, &nd);
+    if (why >= 0) { s_cpst_fb[why]++; return 0; }
+    extern int rsx_walk_live(void); const int every = rsx_walk_live(), live = __builtin_expect(every > 0, 0) && s_cp_nchunk % (u32)every == 0;
+    const u32 bound = (nd + 2u) << live, base = rsx_cp_reserve(bound, &ridx);
+    if (base == 0xFFFFFFFFu) { wf_undo(); s_cpst_noroom++; return 0; }
+    const long long t1 = cp_qpc(); s_cpst_t_scan += t1 - t0;
+    CpThr* const T = wf_pick();
+    cp_too_far(wst, T);
+    const u32 a = s_cp_lend;
+    wf_consts(); cp_close(wst);                      /* chunk segment: the helper's decode produces it itself */
+    const long long t2 = cp_qpc(); s_cpst_t_rec += t2 - t1;
+    cp_hand_over(wst, T, tgt, base, bound, ridx, a, 1 + live, nw, nd);
+    s_cpst_t_wrep += cp_qpc() - t2;
+    s_cp_nchunk++; s_cpst_chunks++; s_cpst_words += nw; s_cpst_dwords += nd;
+    return 1;
+}
+static int wf_chunk_mix(rsx_state* wst, u32 tgt, u32 put)
+{
+    if (__builtin_expect(wf_mix_on() <= 0, 1)) return wf_chunk(wst, tgt, put);
+    wf_mix(tgt, put); const int r = wf_chunk(wst, tgt, put); wf_mix_back(); return r;
+}
+static int cp_chunk_mt(rsx_state* wst, u32 tgt, u32 nw, u32 nd, long long t0)
+{
+    u32 ridx = 0;
+    const u32 bound = nd + 2u;
+    const u32 base = rsx_cp_reserve(bound, &ridx);
+    if (base == 0xFFFFFFFFu) {                       /* record buffer nearly full: the walker decodes it (and splits) */
+        s_cpst_noroom++;
+        return 0;
+    }
+    cp_close(wst);                                   /* outside segment */
+    const u32 ti = s_cp_rr++ % (u32)s_cp_nthr;
+    CpThr* const T = s_cp_thr[ti];
+    if (s_cp_lend - T->pos > CP_LOGN / 2u || s_cp_pend - T->ppos > CP_POOLB / 2u) {
+        /* too far behind to replay safely: give it the walker's state (= this chunk's entry state) once it is idle */
+        int it = 0; while (T->done != T->sub) { if (++it < 2000) YieldProcessor(); else SwitchToThread(); }
+        _ReadWriteBarrier();
+        memcpy(T->W->st, wst, sizeof(rsx_state)); cp_all_dirty(T->W->st);
+        T->pos = s_cp_lend; T->ppos = s_cp_pend; s_cpst_tresync++;
+    }
+    const long long t1 = cp_qpc(); s_cpst_t_scan += t1 - t0;
+    cp_record(tgt);
+    const long long t2 = cp_qpc(); s_cpst_t_rec += t2 - t1;
+    const u32 a = s_cp_lend;
+    cp_close(wst);                                   /* chunk segment: the worker's decode produces it itself */
+    cp_hand_over(wst, T, tgt, base, bound, ridx, a, 0, nw, nd);
+    s_cpst_t_wrep += cp_qpc() - t2;
+    s_cp_nchunk++; s_cpst_chunks++; s_cpst_words += nw; s_cpst_dwords += nd;
+    return 1;
+}
+
+/* CALL into tgt: translate the chunk in a chunk context. 0 = not taken (the walker follows the CALL as before). */
+static int cp_chunk(rsx_state* wst, u32 tgt, u32 put)
+{
+    if (s_cp_nthr && rsx_walk_fast()) return wf_chunk_mix(wst, tgt, put);
+    long long t0 = cp_qpc();
+    u32 nw = 0, nd = 0;
+    const int why = wst->in_begin_end ? CPF_OPEN : cp_scan(tgt, put, &nw, &nd);   /* a chunk inside an open BEGIN: serial */
+    if (why >= 0) { s_cpst_fb[why]++; return 0; }   /* serial: its records land after every reserved range */
+    if (s_cp_nthr) return cp_chunk_mt(wst, tgt, nw, nd, t0);
+    cp_close(wst);                                      /* outside segment */
+    CpCtx* const W = &s_cp_w[s_cp_nchunk % (u32)s_cp_nw];
+    long long t1 = cp_qpc(); s_cpst_t_scan += t1 - t0;
+    /* context to the chunk's entry state */
+    if (s_cp_lend - W->pos > CP_LOGN - 4u * CP_NIDX || s_cp_pend - W->ppos > CP_POOLB - (64u << 10)) {
+        memcpy(W->st, wst, sizeof(rsx_state)); cp_all_dirty(W->st);   /* too far behind the log: take the walker's (= entry) state */
+        s_cpst_resync++;
+    } else
+        s_cpst_sync_ent += cp_sync(W->st, W->pos, s_cp_lend, &s_cp_wscr);
+    W->pos = s_cp_lend; W->ppos = s_cp_pend;
+    long long t2 = cp_qpc(); s_cpst_t_sync += t2 - t1;
+    cp_record(tgt);                                     /* the chunk's writes: next segment */
+    long long t3 = cp_qpc(); s_cpst_t_rec += t3 - t2;
+    long long tv = 0;
+    if (s_cp_verify && rsx_get_backend()) {
+        long long v0 = t3;
+        static u8* entry_a; static u8* entry_b;
+        if (!s_cpv_ref) { s_cpv_ref = (u8*)malloc((size_t)CPV_CAP * CPV_SZ); entry_a = (u8*)malloc(CPV_SZ); entry_b = (u8*)malloc(CPV_SZ); }
+        s_cpv_chunks++; s_cpv_bad_chunk = 0; s_cpv_iw = 0;
+        cpv_norm(wst, entry_a, 0, 0, 0); cpv_norm(W->st, entry_b, 0, 0, 0);
+        { const size_t o = offsetof(rsx_state, primitive_type);   /* set by every chunk's own BEGIN before a draw */
+          memset(entry_a + o, 0, 4); memset(entry_b + o, 0, 4); }
+        const int vpbad = wst->vp_ucode_bytes != W->st->vp_ucode_bytes || memcmp(wst->vp_ucode, W->st->vp_ucode, wst->vp_ucode_bytes);
+        if (memcmp(entry_a, entry_b, CPV_SZ) || vpbad) {
+            s_cpv_bad_entry++;
+            if (vpbad && s_cpv_logged < 24) { s_cpv_logged++; fprintf(stderr, "[CHUNK_PAR] VERIFY mismatch, entry VP microcode (chunk %u)%c", s_cp_nchunk, 10); }
+            else cpv_report("chunk entry state", entry_a, entry_b);
+            memcpy(W->st, wst, sizeof(rsx_state)); cp_all_dirty(W->st);   /* repair, so later chunks are judged on their own */
+        }
+        /* serial reference: the walker's state through the chunk, draws hashed instead of translated */
+        s_cpv_real = rsx_get_backend();
+        memset(&s_cpv_stub, 0, sizeof s_cpv_stub);
+        s_cpv_stub.draw_arrays = cpv_ref_arrays; s_cpv_stub.draw_indexed = cpv_ref_indexed;
+        s_cpv_nref = 0; s_cpv_st = wst;
+        rsx_set_backend(&s_cpv_stub);
+        cp_decode(wst, tgt, 1);
+        s_cpv_wrap = *s_cpv_real; s_cpv_wrap.draw_arrays = cpv_w_arrays; s_cpv_wrap.draw_indexed = cpv_w_indexed;
+        rsx_set_backend(&s_cpv_wrap);
+        s_cpv_st = W->st;
+        cp_all_dirty(wst);                              /* the walker's backend context never saw this chunk */
+        tv = cp_qpc() - v0; s_cpst_t_ver += tv;
+    }
+    long long t4 = cp_qpc();
+    rsx_cp_ctx_bind(W->bc);
+    rsx_cp_chunk_edge();
+    cp_decode(W->st, tgt, 1);
+    rsx_cp_ctx_bind(NULL);
+    long long t5 = cp_qpc(); s_cpst_t_dec += t5 - t4;
+    if (s_cp_verify && s_cpv_real) {
+        rsx_set_backend(s_cpv_real); s_cpv_real = NULL;
+        if (s_cpv_iw != s_cpv_nref) { s_cpv_bad_count++;
+            if (s_cpv_logged < 24) { s_cpv_logged++; fprintf(stderr, "[CHUNK_PAR] VERIFY mismatch, draw count (chunk %u): serial %u, context %u%c", s_cp_nchunk, s_cpv_nref, s_cpv_iw, 10); } }
+    }
+    const u32 a = s_cp_lend;
+    cp_close(wst);                                      /* chunk segment */
+    W->pos = s_cp_lend;                                 /* the context has it already */
+    if (!s_cp_verify) s_cpst_wrep_ent += cp_sync(wst, a, s_cp_lend, &s_cp_wscr);   /* the walker's state catches up */
+    rsx_cp_chunk_edge();                                /* the walker's next draw does not continue the chunk's last */
+    s_cpst_t_wrep += cp_qpc() - t5;
+    s_cp_nchunk++; s_cpst_chunks++; s_cpst_words += nw; s_cpst_dwords += nd;
+    return 1;
+}
+/* per flip: counters into the walker's backend context; report every 600 frames. inFamous flips with the v62
+ * note word (FEAE, inside a small CALLed flip buffer); the FEAD driver word counts only when no note is ever seen. */
+static void cp_flip(int note)
+{
+    static int seen_note = 0;
+    if (note) seen_note = 1; else if (seen_note) return;
+    cp_wait_all(); cp_def_poll();                    /* step 4: the workers' counters are read below */
+    rsx_cp_merge_stats();
+    if (++s_cpst_frames < 600) return;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    const double fr = (double)s_cpst_frames, ms = 1000.0 / (double)f.QuadPart / fr;
+    unsigned long long fb = 0; for (int i = 0; i < CPF_N; i++) fb += s_cpst_fb[i];
+    char fbs[256]; int n = 0; fbs[0] = 0;
+    for (int i = 0; i < CPF_N; i++) if (s_cpst_fb[i]) n += snprintf(fbs + n, sizeof fbs - n, " %s %.1f", s_cp_fb_name[i], s_cpst_fb[i] / fr);
+    fprintf(stderr, "[CHUNK_PAR] last %.0f frames: %.1f chunks/frame in %d contexts (%.0f words, %.0f draw words, %.1f JUMPs), %.1f/frame serial (%s) | "
+                    "walker: scan %.2f ms, record %.2f ms, catch-up %.2f ms (%.0f entries/chunk) | contexts: sync %.2f ms (%.0f entries/chunk, %llu resyncs), decode %.2f ms /frame%c",
+            fr, s_cpst_chunks / fr, s_cp_nw, s_cpst_words / fr, s_cpst_dwords / fr, s_cpst_jumps / fr, fb / fr, n ? fbs + 1 : "none",
+            s_cpst_t_scan * ms, s_cpst_t_rec * ms, s_cpst_t_wrep * ms, s_cpst_chunks ? (double)s_cpst_wrep_ent / s_cpst_chunks : 0.0,
+            s_cpst_t_sync * ms, s_cpst_chunks ? (double)s_cpst_sync_ent / s_cpst_chunks : 0.0, s_cpst_resync, s_cpst_t_dec * ms, 10);
+    if (s_cp_nthr) {
+        unsigned long long gap = 0, full = 0; rsx_cp_range_stats(&gap, &full);
+        char tb[512]; int m = 0; tb[0] = 0;
+        long long dec = 0, syn = 0, idl = 0; unsigned long long ent = 0, jobs = 0;
+        for (int i = 0; i < s_cp_nthr; i++) {
+            CpThr* const T = s_cp_thr[i];
+            m += snprintf(tb + m, sizeof tb - m, " %.1f", T->t_dec * ms);
+            dec += T->t_dec; syn += T->t_sync; idl += T->t_idle; ent += T->sync_ent; jobs += T->jobs;
+            T->t_dec = T->t_sync = T->t_idle = 0; T->sync_ent = T->jobs = 0;
+        }
+        fprintf(stderr, "[CHUNK_PAR] workers last %.0f frames: decode %.2f ms/frame total (per worker:%s), sync %.2f ms (%.0f entries/job), idle %.2f ms | "
+                        "walker waits %.1f/frame (%.1f at sync methods) = %.2f ms/frame, no-room %llu, resyncs %llu | record slots unused %.0f/frame, full ranges %llu%c",
+                fr, dec * ms, tb, syn * ms, jobs ? (double)ent / jobs : 0.0, idl * ms,
+                s_cpst_waits / fr, s_cpst_wait_sync / fr, s_cpst_t_wait * ms, s_cpst_noroom, s_cpst_tresync, gap / fr, full, 10);
+        fprintf(stderr, "[CHUNK_PAR] releases queued last %.0f frames: ref %.1f, sem %.1f, label %.1f, report %.1f /frame (max queued %llu) | waits: acquire %.1f, other %.1f /frame%c",
+                fr, s_cpst_def[0] / fr, s_cpst_def[1] / fr, (s_cpst_def[2] + s_cpst_def[3]) / fr, s_cpst_def[4] / fr, s_cpst_defmax,
+                s_cpst_acqw / fr, s_cpst_othw / fr, 10);
+        memset(s_cpst_def, 0, sizeof s_cpst_def); s_cpst_acqw = s_cpst_othw = s_cpst_defmax = 0;
+        { extern void rsx_wf_report(void); rsx_wf_report(); }
+        s_cpst_waits = s_cpst_wait_sync = s_cpst_noroom = s_cpst_tresync = 0; s_cpst_t_wait = 0;
+    }
+    if (s_cp_verify)
+        fprintf(stderr, "[CHUNK_PAR] VERIFY last %.0f frames: %llu chunks, %llu draws compared | mismatches: entry state %llu, draw state %llu, draw count %llu | verify cost %.2f ms/frame%c",
+                fr, s_cpv_chunks, s_cpv_draws, s_cpv_bad_entry, s_cpv_bad_draw, s_cpv_bad_count, s_cpst_t_ver * ms, 10);
+    memset(s_cpst_fb, 0, sizeof s_cpst_fb);
+    s_cpst_chunks = s_cpst_jumps = s_cpst_words = s_cpst_dwords = s_cpst_sync_ent = s_cpst_wrep_ent = s_cpst_resync = s_cpst_frames = 0;
+    s_cpst_t_scan = s_cpst_t_rec = s_cpst_t_sync = s_cpst_t_dec = s_cpst_t_wrep = s_cpst_t_ver = 0;
+    s_cpv_chunks = s_cpv_draws = s_cpv_bad_entry = s_cpv_bad_draw = s_cpv_bad_count = 0;
 }
 
 static void gcm_rsx_process_fifo_unlocked(void)
@@ -1667,7 +2802,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
               _n = 0; _t0 = now;
           }
       } }
-    static rsx_state s_state;
+#define s_state s_walk_state   /* file scope: gcm_walkrec.h */
     static int  s_inited = 0;
     extern u32 g_rsx_last_reference;
 
@@ -1679,6 +2814,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * by s_gcm_ctx_out_ea, which stays 0 on that path. */
     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+    if (__builtin_expect(s_cp_on < 0, 0)) cp_init();   /* stage 1 step 3: CHUNK_PAR (before any word is walked) */
+    const unsigned long long walk_slow_t0 = __rdtsc();   /* local: WALK_SLOW (below) */
 
     /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
      * offset in the control register), decoding method headers and following
@@ -1718,14 +2855,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
     }
 
     u32 start_off = s_fifo_getoff;
+    /* v250 WORKER_PREWAKE=1: new commands behind put -> wake the back end's sleeping workers NOW, so their wake-up
+     * latency overlaps this walk's decode instead of landing on the first join (rsx_vtx_sync) that waits for them. */
+    { extern void (*g_rsx_prewake)(void); if (put != s_fifo_getoff && g_rsx_prewake) g_rsx_prewake(); }
     /* v243C RFBOUND: walker latency per guest put (the guest publishes a whole frame with one put) */
-    static u32 s_v243c_put = 0xFFFFFFFFu; static int s_v243c_open = 0; static long long s_v243c_t0q = 0, s_v243c_busy = 0;
-    LARGE_INTEGER v243c_q0 = {0};
+    static u32 s_v243c_put = 0xFFFFFFFFu; static int s_v243c_open = 0; static long long s_v243c_t0q = 0, s_v243c_busy = 0, s_v243c_cyc = 0;
+    LARGE_INTEGER v243c_q0 = {0}; ULONG64 v243c_c0 = 0;   /* local: walker CPU cycles inside the walk */
     const int v243c_rb = v243c_rfbound_on();
     if (__builtin_expect(v243c_rb, 0)) {
-        QueryPerformanceCounter(&v243c_q0);
+        QueryPerformanceCounter(&v243c_q0); QueryThreadCycleTime(GetCurrentThread(), &v243c_c0);
         if (put != s_v243c_put && put != s_fifo_getoff) {
-            if (!s_v243c_open) { s_v243c_open = 1; s_v243c_t0q = g_v243c_last_put_qpc ? g_v243c_last_put_qpc : v243c_q0.QuadPart; s_v243c_busy = 0; }
+            if (!s_v243c_open) { s_v243c_open = 1; s_v243c_t0q = g_v243c_last_put_qpc ? g_v243c_last_put_qpc : v243c_q0.QuadPart; s_v243c_busy = 0; s_v243c_cyc = 0; }
             s_v243c_put = put;
         }
     }
@@ -1821,6 +2961,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
         if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE) {   /* v62: flip position marker (no-op for the RSX) */
             u32 id = w & 7u;
             if (s_display_buffer_set[id]) g_gcm_fifo_flip_off = s_display_buffers[id].offset;
+            if (s_cp_on > 0) cp_flip(1);   /* stage 1 step 3 */
             { static int once = 0; if (!once) { once = 1;
                 fprintf(stderr, "[GCM] v62 ordered flips: first FIFO flip marker reached (buffer %u)%c", id, 10); } }
             s_fifo_getoff += 4;
@@ -1835,6 +2976,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * frame split across 4 presents, layout flashing/zooming). */
             extern s32 cellGcmSetFlipCommand(u32 bufferId);
             s_fifo_getoff += 4;
+            if (s_cp_on > 0) cp_flip(0);   /* stage 1 step 3 */
             /* Count the flip WORDS the title actually writes into the FIFO,
              * separately from the presents that result. When a title stops
              * appearing on screen the first question is which side stopped:
@@ -1894,17 +3036,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                               gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put); }
                   break;
               }
-              s_fifo_getoff = tgt; }
+              s_fifo_getoff = tgt; if (__builtin_expect(s_drp_on != 0, 0)) s_drp_br[0]++; }
             continue;
         }
         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
             { u32 tgt = w & 0x1FFFFFFCu;
               if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
+              if (s_cp_on > 0 && cp_chunk(&s_state, tgt, put)) { s_fifo_getoff += 4; continue; }   /* stage 1 step 3 */
               s_fifo_calloff = s_fifo_getoff + 4;
-              s_fifo_getoff  = tgt; }
+              s_fifo_getoff  = tgt;
+              if (__builtin_expect(s_drp_on != 0, 0)) { s_drp_br[1]++; s_drp_incall = 1; s_li_cur = ++s_li_nchunk & 0xFFFFu; if (!s_li_cur) s_li_cur = 1; s_li_drawn = 0; s_li_st[0]++; s_sy_since++; { const u32 e2 = gcm_io2ea(tgt); if (e2 && s_drp_spupg && s_drp_spupg[e2 >> 12]) s_drp_br[3]++; } } }
             continue;
         }
         if (w == 0x00020000u) {                /* RET */
+            s_drp_incall = 0; s_li_cur = 0;
             s_fifo_getoff = s_fifo_calloff;
             s_fifo_calloff = 0;
             continue;
@@ -1913,6 +3058,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
             u32 count  = (w >> 18) & 0x7FF;
             u32 method = w & 0x1FFCu;
             u32 subch  = (w >> 13) & 7;
+            if (s_cp_on > 0) {                       /* stage 1 step 3/4 */
+                const int eat = s_cp_nthr ? cp_outside_sync(&s_state, w) : 0;   /* sync point: workers first, or a queued release */
+                if (subch <= 1) cp_rec_packet(s_fifo_getoff, w);   /* chunk mode's register image */
+                if (eat) { s_fifo_getoff += 4u + 4u * count; continue; }
+            }
+            if (__builtin_expect(s_drp_on != 0, 0) && drp_init()) drp_packet(w, type, method, count, s_fifo_getoff);   /* local: DRAW_REPEAT */
             /* v65 FAST PATH: vertex-program constant uploads (SET_TRANSFORM_CONSTANT_LOAD +
              * SET_TRANSFORM_CONSTANT[0..31], 0x1F00-0x1F7C; 0x1F80+ are other methods, e.g. 0x1FC0/0x1FF0) are ~57% of every method in the city (~200k per
              * frame). The generic path below spends ~a dozen debug-switch checks per word and
@@ -2270,7 +3421,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                           const u32 w = s_state.vp_ucode_write;
                                           if (w + 4 <= sizeof(s_state.vp_ucode)) {
                                               { u32 old; memcpy(&old, &s_state.vp_ucode[w], 4);
-                                                if (old != d || w + 4 > s_state.vp_ucode_bytes) g_rsx_vp_gen++; }
+                                                if (old != d || w + 4 > s_state.vp_ucode_bytes) s_state.vp_gen = ++g_rsx_vp_gen; }
                                               s_state.vp_ucode[w+0] = (u8)(d);
                                               s_state.vp_ucode[w+1] = (u8)(d >> 8);
                                               s_state.vp_ucode[w+2] = (u8)(d >> 16);
@@ -2634,6 +3785,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
         }
     }
 
+    /* local: WALK_SLOW=<pct> -- the critical-path test for the FIFO walker: every walk takes <pct>% longer (a spin after
+     * the walk, before `get` and the reference are published). If slowing the walker costs no fps, speeding it up gains none. */
+    { static int pct = -1;
+      if (pct < 0) { const char* e = getenv("WALK_SLOW"); pct = (e && *e) ? atoi(e) : 0; if (pct < 0) pct = 0;
+                     if (pct) fprintf(stderr, "[WALK-SLOW] FIFO walker slowed by %d%%%c", pct, 10); }
+      const int p = pct + g_lab_walk;   /* LIVE_AB */
+      if (p) { const unsigned long long t1 = __rdtsc(), end = t1 + (t1 - walk_slow_t0) * (unsigned)p / 100u;
+                 while (__rdtsc() < end) _mm_pause(); ps3_lab_add(PS3_LAB_WALK, end - t1); } }
     g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
     /* GCM_GET_EQ_PUT=1: publish `get` as having reached `put` rather than where
      * the walker actually is. A probe, not a fix -- it removes the back-pressure
@@ -2651,8 +3810,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
     if (__builtin_expect(v243c_rb, 0)) {   /* v243C RFBOUND */
         LARGE_INTEGER q1; QueryPerformanceCounter(&q1);
         s_v243c_busy += q1.QuadPart - v243c_q0.QuadPart;
+        { ULONG64 c1 = 0; QueryThreadCycleTime(GetCurrentThread(), &c1); s_v243c_cyc += (long long)(c1 - v243c_c0); }
         if (s_v243c_open && s_fifo_getoff == put) {
-            g_v243c_st[8] += q1.QuadPart - s_v243c_t0q; g_v243c_st[9] += s_v243c_busy; g_v243c_st[10]++; s_v243c_open = 0;
+            g_v243c_st[8] += q1.QuadPart - s_v243c_t0q; g_v243c_st[9] += s_v243c_busy; g_v243c_st[10]++; g_v243c_st[11] += s_v243c_cyc; s_v243c_open = 0;
         }
     }
 }
@@ -2818,6 +3978,8 @@ static void gcm_flip_note_into_fifo(u32 bufferId)
 }
 static s32 gcm_flip_request(u32 bufferId, int in_fifo)
 {
+    if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now(); ps3_ft_span(PS3_FT_FLIP_REQ, (uint32_t)in_fifo, bufferId, 0, t, t);
+                       ps3_ft_lane_flush(t); }   /* PS3_FTRACE */
     hz_guest_flip();   /* v225A */
     if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
         g_gcm_last_flip_off = s_display_buffers[bufferId].offset;
@@ -2941,8 +4103,10 @@ s32 cellGcmSetFlipCommand(u32 bufferId)
  * at ctx->current instead; the drain stops at it and fires the flip there,
  * exactly as it does for the 0xFEAD words a statically-linked libgcm emits.
  * Returns 0 when there is no room or ctx is not a mapped command buffer. */
+void (*volatile g_flip_hook)(void);   /* local: called once per frame of the game (main_native.cpp SHOCK_AB) */
 static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
 {
+    if (g_flip_hook) g_flip_hook();
     if (!ctx || bufferId >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM ||
         !s_display_buffer_set[bufferId]) return 0;
     const u32 end = vm_read32(ctx + 4), cur = vm_read32(ctx + 8);
@@ -4124,3 +5288,45 @@ void cellGcm_syscall_set_fifo(u32 put, u32 get)
     s_fifo_getoff  = get;
     s_fifo_calloff = 0;
 }
+
+#ifdef _WIN32
+/* PIPEDBG=1 (2026-12-16, diagnostic): the PIPE hang -- main stuck in func_001167C4's usleep loop (lr 0x116824) waiting
+ * for the GPU reference. After 3 s (and again at 8 s) dump the guest stack, the wait, the GCM control words and the
+ * FIFO around GET and PUT. */
+extern unsigned long long ps3_qpc_us(void);
+static void pd_dump_io(const char* what, u32 io, u32 nbytes)
+{
+    const u32 page = io >> 20;
+    if (page >= 65536 || s_ea_address_table[page] == 0xFFFF) { fprintf(stderr, "[PIPEDBG] %s io 0x%X: unmapped\n", what, io); return; }
+    const u32 ea = ((u32)s_ea_address_table[page] << 20) | (io & 0xFFFFF);
+    fprintf(stderr, "[PIPEDBG] %s io 0x%X (ea 0x%08X):", what, io, ea);
+    for (u32 i = 0; i < nbytes; i += 4) { if (!(i & 31)) fprintf(stderr, "\n[PIPEDBG]   %05X:", io + i); fprintf(stderr, " %08X", vm_read32(ea + i)); }
+    fprintf(stderr, "\n");
+}
+void ps3_pipedbg_usleep(ppu_context* ctx)
+{
+    static unsigned long long s_start; static int s_dumps; static u32 s_ref = 0xFFFFFFFFu;
+    const unsigned long long now = ps3_qpc_us();
+    const u32 th = (u32)ctx->gpr[31], obj = vm_read32((u32)ctx->gpr[28]);
+    const u32 ref_now = vm_read32(th + 0x7C);   /* the reference main waits for: changes once per kick */
+    if (ref_now != s_ref) { s_ref = ref_now; s_start = now; s_dumps = 0; return; }   /* main still kicking */
+    const unsigned long long held = now - s_start;
+    if (!((s_dumps == 0 && held > 2000000ull) || (s_dumps == 1 && held > 8000000ull))) return;
+    s_dumps++;
+    fprintf(stderr, "[PIPEDBG] main waits on one reference for %.1f s at 0x116824: this 0x%08X waits for ref %u, ref = %u | PUT 0x%X GET 0x%X | this+0x6C %u +0x70 %u +0x868 %u\n",
+            held / 1e6, th, vm_read32(th + 0x7C), vm_read32(obj + 8), vm_read32(obj), vm_read32(obj + 4), vm_read32(th + 0x6C), vm_read32(th + 0x70), vm_read32(th + 0x868));
+    { u32 sp = (u32)ctx->gpr[1]; fprintf(stderr, "[PIPEDBG] stack:");
+      for (int i = 0; i < 10; i++) { if (!sp || sp >= 0xF0000000u || (sp & 7)) break; sp = (u32)vm_read64(sp); if (!sp || sp >= 0xF0000000u || (sp & 7)) break; fprintf(stderr, " %08X", (u32)vm_read64(sp + 16)); }
+      fprintf(stderr, "\n"); }
+    fprintf(stderr, "[PIPEDBG] walker: getoff 0x%X, last ring off 0x%X, call off 0x%X\n", s_fifo_getoff, s_last_ring_off, s_fifo_calloff);
+    pd_dump_io("walker getoff", (s_fifo_getoff & ~0x7Fu) - 0x80u, 0x200);
+    if (s_fifo_calloff) pd_dump_io("walker call return", (s_fifo_calloff & ~0x7Fu) - 0x80u, 0x180);
+    const u32 put = vm_read32(obj), get = vm_read32(obj + 4);
+    pd_dump_io("around GET", (get & ~0x7Fu) - 0x80u, 0x180);
+    pd_dump_io("around PUT", (put & ~0x7Fu) - 0x80u, 0x180);
+    for (int k = 0; k < 6; k++) { fprintf(stderr, "[PIPEDBG] sample %d: ref %u PUT 0x%X GET 0x%X walker 0x%X\n", k, vm_read32(obj + 8), vm_read32(obj), vm_read32(obj + 4), s_fifo_getoff); Sleep(1); }
+    for (u32 seg = 0x10000; seg < 0x14000; seg += 0x1000) pd_dump_io("segment head", seg, 0x80);
+    for (u32 seg = 0x10000; seg < 0x14000; seg += 0x1000) pd_dump_io("segment tail", seg + 0xF80, 0x80);
+    fflush(stderr);
+}
+#endif

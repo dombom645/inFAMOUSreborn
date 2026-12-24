@@ -1,9 +1,11 @@
-//! Shared by the command-line installer, the setup program (GUI) and the game launcher.
+//! Shared by the command-line installer and the launcher (which also installs the game).
 
 pub mod diff;
 pub mod game;
 pub mod hash;
+pub mod icon;
 pub mod iso;
+pub mod launch;
 pub mod lock;
 pub mod manifest;
 pub mod payload;

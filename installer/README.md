@@ -1,15 +1,16 @@
 # infamous-installer
 
-Builds the inFamous (BCES00220) PC port from the player's **own** copy of the game. The port's
-repository holds no game code and no game data. The installer regenerates all of it from the
-player's dump, applies the port's patches, compiles it and writes a launcher.
+Builds the inFamous (BCES00220) PC port from the player's **own** copy of the game. The game and its
+data files are not in the repository; the patches quote parts of its translated code. The installer regenerates the
+game code from the player's dump, applies the port's patches, runs the performance passes, compiles it and writes a launcher.
 
-It's written in Rust with no dependencies, so it builds offline with a plain Rust toolchain:
+It's written in Rust. Only the window needs libraries (egui); `--no-default-features` builds the command-line
+installer alone, offline, with a plain Rust toolchain:
 
 ```bat
 cd installer
 cargo build --release
-:: -> installer\target\release\infamous-installer.exe
+:: -> installer\target\release\infamous-launch.exe (published as inFamous.exe) and infamous-installer.exe
 ```
 
 ## For players
@@ -21,9 +22,9 @@ You need:
 * **Visual Studio 2022 Build Tools** with the *Desktop development with C++* workload and the
   *C++ Clang Compiler for Windows* component.
 * **RPCS3**, if your `PS3_GAME\USRDIR` has only `EBOOT.BIN` and no decrypted `EBOOT.elf`.
-* Roughly 10 GB of free disk space and 16 GB of RAM. The generated C++ files are large.
+* Roughly 12 GB of free disk space and 16 GB of RAM. The generated C++ files are large.
 
-Double-click `infamous-installer.exe`, or run it from a terminal:
+Use `inFamous.exe` (below), or run the installer from a terminal:
 
 ```bat
 infamous-installer --game "D:\Dumps\inFamous" --rpcs3 "C:\RPCS3\rpcs3.exe"
@@ -40,10 +41,12 @@ The installer runs these steps:
 5. It creates a private Python environment in `.installer\venv` and installs the toolkit's packages.
 6. It runs the generation pipeline: PPU lift, SPU images, job manager, the 21 WWS job modules, the
    plugin blobs, the SPU post-passes and the UI assets.
-7. It checks every generated file against the hash recorded by the maintainer, then applies
-   `installer/patches/` and checks again. The result is byte-identical to the maintainer's tree.
+7. The last game-code step (`ps3recomp/tools/perf_passes.py`) checks the lifted files against
+   `installer/base-patches/base.lock`, applies the original port's patches from `installer/base-patches/`,
+   then runs this version's passes and `installer/hand.patch`. Every file is checked against
+   `installer/generated.lock` afterwards. The result is byte-identical to the maintainer's tree.
 8. It runs CMake and Ninja with clang-cl, using the same settings as `build.cmd`.
-9. It writes `Play inFamous.cmd`.
+9. It writes `Play inFamous.cmd`, `Update inFamous.cmd` and `inFamous.exe`.
 
 Finished steps are skipped when you run the installer again, so an interrupted install continues
 where it stopped. `--regen` starts the pipeline over.
@@ -68,22 +71,31 @@ zips through `tar.exe` (both part of Windows 10/11); a private repository needs 
 If the repository carries `installer/bin/infamous-installer.exe` or `installer/bin/infamous-launch.exe`,
 those replace the installer and the game's launcher too (a running copy is renamed to `.old`).
 
-## The setup program (what players download)
+## inFamous.exe (what players download)
 
-`inFamous Setup.exe` is a normal Windows installer window: Welcome → Requirements (Python and
-the C++ build tools, with **Install** buttons that use winget) → Your game (pick the **.iso** or a
-game folder; encrypted Redump images work with their `.dkey` next to them) → Install location →
-progress bar → **Play**. It carries the whole publishable tree inside itself, extracts it to the
-chosen folder, copies the game out of the disc image, runs `infamous-installer install` there and
-creates `inFamous.exe` (starts the game without a console) plus desktop/Start-menu shortcuts.
-Running it again on the same folder repairs/updates and only redoes what changed.
+One program, `src/bin/infamous-launch.rs`:
+
+* **No game installed yet:** Welcome → Requirements (Python and the C++ build tools, with **Install** buttons that use
+  winget) → Your game (pick the **.iso** or a game folder; encrypted Redump images work with their `.dkey` next to
+  them) → Install location → progress bar. The download carries the whole publishable tree inside itself, extracts it to
+  the chosen folder, copies the game out of the disc image, runs `infamous-installer install` there, puts itself into
+  the folder as `inFamous.exe` and creates desktop/Start-menu shortcuts.
+* **Installed:** the launcher, with **Play**, **Settings** (`settings.ini`, the same rows as the in-game menu) and
+  **Updates** (update, repair, install somewhere else).
+
+It finds the installed game in its own folder, or in the folder of the last install
+(`%LOCALAPPDATA%\inFamous PC\location.txt`). It never picks a git checkout by itself, and `update` refuses one, because
+that would overwrite a developer's edits. `--play` starts the game without a window.
 
 Build it (maintainer, after `make-patches`):
 
 ```bat
-cd installer && cargo build --release
-cd .. && installer\target\release\infamous-installer package --out "dist\inFamous Setup.exe"
+installer\release.cmd
+installer\target\release\infamous-installer package --out "dist\inFamous.exe"
 ```
+
+`release.cmd` keeps the folder names of your PC out of the programs, and `package` refuses programs that contain them.
+`package` also refreshes `installer/bin/`, which updates use.
 
 Disc images: `infamous-installer extract-iso --iso game.iso --out DIR [--dkey game.dkey]` is the
 same extractor on the command line. RPCS3 (`rpcs3 --decrypt`) unlocks EBOOT.BIN; the setup finds

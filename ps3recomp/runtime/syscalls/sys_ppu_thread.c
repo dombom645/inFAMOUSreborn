@@ -1876,7 +1876,9 @@ static void* fz_watch_thread(void* p)
                 if (fg) GetWindowThreadProcessId(fg, &pid);
                 if (pid == GetCurrentProcessId()) {
                     char w[32]; snprintf(w, sizeof w, "key F%d", key - 0x6F);
-                    fprintf(stderr, "[FREEZE] USER MARK: F%d pressed at t=%.1fs (user saw the freeze)\n", key - 0x6F, fz_t());
+                    { extern volatile unsigned long long g_audio_wav_blk;   /* v249: position in the AUDIO_WAV recording */
+                      fprintf(stderr, "[FREEZE] USER MARK: F%d pressed at t=%.1fs (user saw the freeze), audio recording at %.2f s\n", key - 0x6F, fz_t(),
+                              (double)g_audio_wav_blk * 256.0 / 48000.0); }
                     fz_dump(w); fz_slow_report(); fz_obj_report(); fz_convoy_report();
                     {   extern void (*volatile g_ps3_fr_dump)(void);   /* v113 FRAMEREC: 50 ms slices of the last ~6 s */
                         if (g_ps3_fr_dump) g_ps3_fr_dump();

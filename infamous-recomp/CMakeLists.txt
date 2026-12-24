@@ -75,6 +75,11 @@ if(PORT_PGO STREQUAL "GEN")
     add_link_options("${_pgo_rt}" "/LIBPATH:${_pgo_rt_dir}")
     message(STATUS "PGO:             GEN (instrumented), runtime ${_pgo_rt}")
 elseif(PORT_PGO STREQUAL "USE")
+    # The shipped profile names static functions by file name only, so it fits any install folder.
+    option(PORT_PGO_BASENAMES "The profile names static functions without their folder" OFF)
+    if(PORT_PGO_BASENAMES)
+        add_compile_options("SHELL:-mllvm -static-func-full-module-prefix=false")
+    endif()
     file(TO_CMAKE_PATH "${PORT_PGO_PROFILE}" PORT_PGO_PROFILE)
     if(NOT EXISTS "${PORT_PGO_PROFILE}")
         message(FATAL_ERROR "PORT_PGO=USE needs PORT_PGO_PROFILE=<file.profdata> (got '${PORT_PGO_PROFILE}')")
@@ -117,6 +122,18 @@ if(PORT_LTO)
     add_compile_options(-flto=thin)
     add_link_options("/lldltocache:${CMAKE_BINARY_DIR}/lto-cache")
     message(STATUS "LTO:             ThinLTO ON (cache ${CMAKE_BINARY_DIR}/lto-cache)")
+endif()
+# PORT_HOTCOLD (default OFF): LLVM hot/cold splitting -- with the PGO profile, blocks never run in training are
+# outlined into separate .cold functions (placed with the unlikely code), so the hot lifted code is denser in
+# the instruction cache. Code generation only (same results); the ThinLTO backend runs it at link time.
+option(PORT_HOTCOLD "LLVM hot/cold splitting (needs PGO)" OFF)
+if(PORT_HOTCOLD)
+    if(PORT_LTO)
+        add_link_options("/mllvm:-hot-cold-split=true")
+    else()
+        add_compile_options("SHELL:-mllvm -hot-cold-split=true")
+    endif()
+    message(STATUS "Hot/cold split:  ON")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -246,6 +263,11 @@ set(PORT_PPU_VR "OFF" CACHE STRING "Lifted PPU VMX register caching (v241B): OFF
 # v241: --nodrain is opt-in (PORT_PPU_VR_NODRAIN=ON). The 17:50 differential harness rerun showed 0 diffs
 # for --vr alone (1041 fns x 20 seeds) but 1 unexplained diff with --nodrain (func_002B9E80 seed 16, budget-cut run).
 option(PORT_PPU_VR_NODRAIN "v241B --nodrain trampoline-drain elision (unverified)" OFF)
+# v246 PORT_PPU_IPA (default OFF; with PORT_PPU_VR=ALL/AB): ppu_regcache_v241.py --ipa trims the register stores and
+# reloads around each direct call to the registers the callee (closed over its callees and trampoline targets) can read
+# or write. No control-flow change, so the PGO profile stays valid. See the --ipa comment in the script.
+option(PORT_PPU_IPA "v246 --ipa call-boundary register trimming from callee summaries" OFF)
+set(PORT_PPU_ABI2 "" CACHE FILEPATH "Translator v2 layer 1 plan (JSON) for --abi2 fast twins; empty = off")
 set(PORT_PPU_VR_LIST "${CMAKE_CURRENT_SOURCE_DIR}/tools/v241B_vr_hot.txt" CACHE FILEPATH "Function list for PORT_PPU_VR=AB (v241B)")
 # v243A/v245 PORT_PPU_MEMLEAN (default OFF; only with PORT_PPU_REGCACHE): lean guest-memory accessors. AB = after the regcache
 # script, ps3recomp/tools/ppu_memacc_v243.py gives every function in PORT_PPU_MEMLEAN_LIST a twin whose loads/stores use
@@ -276,6 +298,17 @@ if(PORT_PPU_REGCACHE)
         list(APPEND _rc_flags --vr)
         if(PORT_PPU_VR_NODRAIN)
             list(APPEND _rc_flags --nodrain)
+        endif()
+        if(PORT_PPU_ABI2)
+            # translator v2 layer 1 prototype: preserve_none fast twins with guest args in host registers for the
+            # functions in the plan (ps3recomp/tools/ppu_regcache_v241.py --abi2; plan from the session's abi2.py).
+            list(APPEND _rc_flags "--abi2=${PORT_PPU_ABI2}")
+            list(APPEND _rc_all_ppu "${PORT_PPU_ABI2}")
+            message(STATUS "Lifted PPU:      abi2 register-passing fast twins from ${PORT_PPU_ABI2}")
+        endif()
+        if(PORT_PPU_IPA)
+            list(APPEND _rc_flags --ipa)
+            message(STATUS "Lifted PPU:      call-boundary register trimming from callee summaries (PORT_PPU_IPA=ON, v246)")
         endif()
         set(_rc_deps ${_rc_all_ppu})
         message(STATUS "Lifted PPU:      VMX register caching in every function (PORT_PPU_VR=ALL, v241B)")
@@ -443,11 +476,16 @@ if(PORT_ENABLE_SPU)
     # Both copies are linked; the runtime serves the rc copy unless SPU_REGCACHE=0
     # (SPU_REGCACHE=ab + PS3_AB: rc in even A/B phases). OFF = original code only.
     option(PORT_SPU_REGCACHE "Also build the register-cached lifted SPU sources (spu_recomp_rc.c)" ON)
+    # local: PORT_SPU_MERGE=ON builds spu_recomp_mg.c (ps3recomp/tools/spu_merge.py: runs of chunks merged into one
+    # C function, then the usual regcache / ibfast / v200 passes) in place of spu_recomp_rc.c where present.
+    option(PORT_SPU_MERGE "Use the chunk-merged register-cached SPU sources (spu_recomp_mg.c) where present" OFF)
     if(PORT_SPU_REGCACHE)
         set(_spu_rc "")
         foreach(_f IN LISTS SPU_LIFTED)
             get_filename_component(_d "${_f}" DIRECTORY)
-            if(EXISTS "${_d}/spu_recomp_rc.c")
+            if(PORT_SPU_MERGE AND EXISTS "${_d}/spu_recomp_mg.c")
+                list(APPEND _spu_rc "${_d}/spu_recomp_mg.c")
+            elseif(EXISTS "${_d}/spu_recomp_rc.c")
                 list(APPEND _spu_rc "${_d}/spu_recomp_rc.c")
             endif()
         endforeach()
@@ -482,6 +520,12 @@ endif()
 set(PORT_GAME_SOURCES
     main.cpp
     stubs.cpp
+    zone_load.cpp    # zone loader without its long steps
+    ppu_rec.cpp      # inputs of game functions for offline tests (PPU_REC)
+    ppu_replay.cpp   # recorded calls again, offline: original against rewrite
+    cutscene_skip.cpp  # hold Cross to skip a comic
+    main_native.cpp  # hand-written replacements of hot game functions
+    anim_par.cpp  # animation command lists on helper threads
     trainer.cpp      # F10 in-game trainer (trainer.h)
 )
 
@@ -547,14 +591,25 @@ if(SPU_SOURCES)
                 set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o};${_c_no_tlsg}")
             endforeach()
         endif()
-        # v177: the lifted WWS job modules (post-processed by ps3recomp/tools/spu_ibfast.py) build with -w --
-        # clang-cl's -Wall is -Weverything and the generated code's warnings were ~800 MB of build_rc.log.
+        # Generated SPU code builds with -w: clang-cl's -Wall is -Weverything, and printing the generated code's
+        # warnings took most of the build with LLVM 19 (one file: 84 s with them, 6 s without, same object).
         foreach(_f IN LISTS SPU_SOURCES)
-            if(_f MATCHES "/jobmod_[^/]+/spu_recomp_rc\\.c$")
-                get_source_file_property(_o "${_f}" COMPILE_OPTIONS)
-                set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o};-w")
-            endif()
+            get_source_file_property(_o "${_f}" COMPILE_OPTIONS)
+            set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o};-w")
         endforeach()
+        # local: PORT_SPU_PROF_NOINLINE=ON (profiling builds only) force-includes <image>/noinline_prof.h where present,
+        # so every lifted function of that job module stays its own symbol and a sampling profile attributes time per
+        # SPU function instead of to whatever the callees were inlined into.
+        option(PORT_SPU_PROF_NOINLINE "Profiling: keep lifted SPU functions of modules with noinline_prof.h out of line" OFF)
+        if(PORT_SPU_PROF_NOINLINE)
+            foreach(_f IN LISTS SPU_SOURCES)
+                get_filename_component(_d "${_f}" DIRECTORY)
+                if(_f MATCHES "/spu_recomp_rc\\.c$" AND EXISTS "${_d}/noinline_prof.h")
+                    get_source_file_property(_o "${_f}" COMPILE_OPTIONS)
+                    set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o};/FI${_d}/noinline_prof.h")
+                endif()
+            endforeach()
+        endif()
     endif()
 endif()
 
@@ -671,6 +726,14 @@ if(PORT_CPU_COMPAT)
 endif()
 if(WIN32)
     target_link_options(${PROJECT_NAME} PRIVATE "/MAP:${CMAKE_BINARY_DIR}/${_v242b_exe}.map")
+endif()
+# local PORT_PDB (default ON): write <exe>.pdb next to the exe so profilers (AMD uProf, WPA) can name functions.
+# No compile-time debug info: the PDB holds the public symbols only, and the code is the same. /DEBUG turns
+# /OPT:REF and /OPT:ICF off by default, so they are named again to keep the exe identical apart from the debug
+# directory entry.
+option(PORT_PDB "Write a symbol PDB for profilers (same code)" ON)
+if(WIN32 AND MSVC AND PORT_PDB)
+    target_link_options(${PROJECT_NAME} PRIVATE "/DEBUG" "/OPT:REF" "/OPT:ICF")
 endif()
 # v242B PORT_CPU_CHECK (default ON): entry point v242b_entry (main.cpp) checks the CPU features BEFORE the C runtime
 # and static constructors run (AVX2 code there would crash an older CPU first) and starts inFamousRecomp_sse4.exe or

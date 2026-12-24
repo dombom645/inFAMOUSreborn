@@ -42,6 +42,7 @@ volatile int g_lodx_ab_set = -1;
 extern volatile int g_lodx_ab_set;
 #endif
 #define LODX233_MAXSETS 8
+#include "lodx_v252.h"   /* v252 FADE */
 /* enum before the globals (sizes) */
 enum { L233_EVAL, L233_NEAR, L233_FAR, L233_CULL, L233_B0, L233_NB = 7, L233_NF = L233_B0 + L233_NB };
 /* ONE copy of the state for both TUs (spu_recomp.c defines LODX233_OWNER; the _rc twin and the plain lifted file
@@ -51,6 +52,7 @@ enum { L233_EVAL, L233_NEAR, L233_FAR, L233_CULL, L233_B0, L233_NB = 7, L233_NF 
 #else
 #define L233_G extern
 #endif
+L233_G volatile uint32_t g_wk_grp_off[4], g_wk_grp_on[4];   /* test: MEMCMD grp, detail bits of city blocks forced off / on */
 L233_G volatile long  g_l233_init;     /* 0 = not yet, 1 = inert, 2 = active, 3 = initialising */
 L233_G int   g_l233_stats, g_l233_nsets;
 L233_G float g_l233_sc[LODX233_MAXSETS][2][7];   /* [set][0 swap / 1 cull][class] */
@@ -65,6 +67,16 @@ L233_G L233Cx g_l233_cx[L233_NCX];
 L233_G volatile long g_l233_st[5][2][7][L233_NF];
 L233_G volatile long g_l233_jobs[2];
 L233_G volatile long g_l233_next;
+/* v253 LOD_HYST: per-object switch margin. An object that was detailed last time switches away only past
+ * tab * (1 + margin); one that was not switches in at tab. State per object = world point of the tested record
+ * (+ op kind, class, view), in a lossy hash table of u64 {key 40 | last-flip tick 8 | tick 15 | near 1}; entries older than 2 s are dead. */
+#define L253_N (1u << 17)
+L233_G float g_l253_hyst;                 /* margin fraction, 0 = off */
+L233_G int   g_l253_stats;
+L233_G volatile uint64_t* g_l253_tab;
+L233_G volatile long g_l253_tick;         /* 0.1 s ticks, set at job entry */
+L233_G volatile long g_l253_st[7];        /* tests, known, flips to far, flips to near, held by the margin, table full, flip-backs < 2 s */
+L233_G volatile long g_l253_next;
 #define s_l233_init g_l233_init
 #define s_l233_stats g_l233_stats
 #define s_l233_nsets g_l233_nsets
@@ -161,19 +173,72 @@ static void lodx233_init_body(void)
         }
         g_l233_ident[s] = id;
     }
-    g_l233_init = (s_l233_stats || s_l233_nsets || g_l233_view[0] != 1.f || g_l233_view[1] != 1.f) ? 2 : 1;
+    { const char* h = getenv("LOD_HYST"); const char* hs = getenv("LOD_HYST_STATS");   /* v253 */
+      float hv = h && *h ? (float)atof(h) : 0.10f;
+      if (!(hv > 0.f)) hv = 0.f; if (hv > 1.f) hv = 1.f;
+      g_l253_stats = hs && *hs == '1';
+      if (hv > 0.f || g_l253_stats) {
+          g_l253_tab = (volatile uint64_t*)calloc(L253_N, sizeof(uint64_t));
+          if (!g_l253_tab) hv = 0.f, g_l253_stats = 0;
+      }
+      g_l253_hyst = hv;
+      { extern volatile float* volatile g_pad_live_hyst; g_pad_live_hyst = (volatile float*)&g_l253_hyst; }   /* local: MEMCMD hyst */
+      fprintf(stderr, "[LODHYST] v253 LOD switch margin %.0f%% (LOD_HYST=%s)%s\n", hv * 100.f, h ? h : "default",
+              g_l253_stats ? ", stats every 5 s" : ""); }
+    { const char* fe = getenv("FADE"); const int fade = fe && *fe == '1';   /* v252: the fade needs the per-test hook */
+      g_l233_init = (s_l233_stats || s_l233_nsets || g_l233_view[0] != 1.f || g_l233_view[1] != 1.f || fade || g_l253_tab) ? 2 : 1; }
 }
 
 /* job entry (from lodx_v231_apply, after the v231 scaling): remember this job's (fresh-DMA) base table */
 static void lodx233_job(spu_context* ctx, uint32_t p)
 {
     if (s_l233_init == 0) lodx233_init();
+    lodx252_reset(ctx);   /* v252: no fade tag / pending stand-in carried into a new job */
     if (s_l233_init != 2) return;
     L233Cx* e = l233_cx(ctx, 1);
     if (!e) return;
     e->params = p;
     for (int i = 0; i < 7; i++) { uint32_t w = spu_ls_read32(ctx, p + 0x48 + 4u * i); memcpy(&e->base[i], &w, 4); }
     if (s_l233_stats) L233_INC(s_l233_jobs[spu_ls_read32(ctx, p + 0x20) > 8 ? 0 : 1]);
+    if (g_l253_tab) g_l253_tick = (long)(clock() / (CLOCKS_PER_SEC / 10));
+}
+
+/* v253: the effective switch distance for this object; records its new state */
+static inline uint64_t l253_mix(uint64_t x) { x ^= x >> 31; x *= 0x9E3779B97F4A7C15ull; x ^= x >> 29; x *= 0xBF58476D1CE4E5B9ull; return x ^ (x >> 32); }
+static float l253_apply(int kind, int view, int cls, const float t[3], float d2, float tab)
+{
+    uint32_t a, b, c; memcpy(&a, &t[0], 4); memcpy(&b, &t[1], 4); memcpy(&c, &t[2], 4);
+    const uint64_t h = l253_mix(((uint64_t)a << 32 | b) ^ l253_mix((uint64_t)c << 8 | (uint64_t)(kind * 16 + cls * 2 + view)));
+    uint64_t key = h >> 24; if (!key) key = 1;
+    const uint32_t now = (uint32_t)g_l253_tick & 0x7FFFu;
+    volatile uint64_t* T = g_l253_tab;
+    uint32_t j0 = (uint32_t)h & (L253_N - 1u), slot = 0xFFFFFFFFu;
+    int known = 0, prev = 0; uint32_t lf = 0, had = 0;
+    for (uint32_t i = 0; i < 16; i++) {
+        const uint32_t j = (j0 + i) & (L253_N - 1u);
+        const uint64_t e = T[j];
+        const int dead = e == 0 || ((now - (uint32_t)(e >> 1)) & 0x7FFFu) > 20u;
+        if (e && (e >> 24) == key) { slot = j; if (!dead) { known = 1; prev = (int)(e & 1u); lf = (uint32_t)(e >> 16) & 0xFFu; had = 1; } break; }
+        if (dead && slot == 0xFFFFFFFFu) slot = j;
+    }
+    const float te = (known && prev) ? tab * (1.f + g_l253_hyst) : tab;
+    const int nearv = te * te > d2;
+    const int flip = known && prev != nearv;
+    const uint32_t lfn = flip ? (now & 0xFFu) | 0u : (had ? lf : ((now - 100u) & 0xFFu));   /* no flip yet = long ago */
+    if (slot != 0xFFFFFFFFu) T[slot] = key << 24 | (uint64_t)lfn << 16 | (uint64_t)now << 1 | (uint64_t)nearv;
+    if (g_l253_stats) {
+        L233_INC(g_l253_st[0]);
+        if (known) { L233_INC(g_l253_st[1]); if (flip) { L233_INC(g_l253_st[nearv ? 3 : 2]); if (((now - lf) & 0xFFu) < 20u) L233_INC(g_l253_st[6]); } }
+        if (nearv && !(tab * tab > d2)) L233_INC(g_l253_st[4]);
+        if (slot == 0xFFFFFFFFu) L233_INC(g_l253_st[5]);
+        const long nowl = g_l253_tick; long nx = g_l253_next;
+        if (nowl >= nx && __atomic_compare_exchange_n(&g_l253_next, &nx, nowl + 50, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && nx) {
+            fprintf(stderr, "[LODHYST] 5 s: %ld tests, %ld known, flips %ld to far / %ld to near, %ld flip back within 2 s, %ld held by the margin, %ld table full\n",
+                    g_l253_st[0], g_l253_st[1], g_l253_st[2], g_l253_st[3], g_l253_st[6], g_l253_st[4], g_l253_st[5]);
+            for (int i = 0; i < 7; i++) g_l253_st[i] = 0;
+        }
+    }
+    return te;
 }
 
 static inline float l233_f(spu_context* ctx, uint32_t a) { uint32_t w = spu_ls_read32(ctx, a); float f; memcpy(&f, &w, 4); return f; }
@@ -206,13 +271,35 @@ static void lodx233_test(spu_context* ctx, int kind)
     if (s_l233_init != 2) return;
     int set = 0;   /* v235A: follow the LOD_CLASS_SCALES rotation when active, else PS3_AB phases */
     if (s_l233_nsets > 1) { const int a = g_lodx_ab_set; set = (int)((unsigned)(a >= 0 ? a : g_ab_phase) % (unsigned)s_l233_nsets); }
-    if (!s_l233_stats && g_l233_ident[set]) return;
+    if (l252_on < 0) l252_init();   /* v252 (per translation unit) */
+    if (!s_l233_stats && g_l233_ident[set] && !l252_on && !g_l253_tab) return;
     const uint32_t r = ctx->gpr[82]._u32[0], p = ctx->gpr[87]._u32[0];
     L233Cx* e = l233_cx(ctx, 0);
     if (!e || p != e->params) return;            /* not the params block we captured: leave untouched */
     const float* s_l233_base = e->base;
     const int cls = ctx->ls[(r + 1) & SPU_LS_MASK];
     if (cls >= 7) return;
+    { /* v252 FADEPROBE=1 (probe only): dump the last emitted list entry + its 64-byte transform, then mark the
+       * transform's nonzero floats (low 3 mantissa bits = 101b) so the renderer can look for it in VP constants. */
+      static int s_fp = -1; if (s_fp < 0) { const char* q = getenv("FADEPROBE"); s_fp = (q && *q == '1'); }
+      if (s_fp) {
+          const uint32_t n = spu_ls_read32(ctx, 0x8370), b91 = ctx->gpr[91]._u32[0];
+          if (n > 0 && n < 400) {
+              const uint32_t ea = b91 + (n - 1) * 20u, ma = b91 + 0x1E10u + (n - 1) * 64u;
+              static volatile long s_pn = 0;
+              if (s_pn < 24) { s_pn++;
+                  fprintf(stderr, "[FADEPROBE] k%d c%d n%u b91 %05X rec %05X:", kind, cls, n, b91, r);
+                  for (int i = 0; i < 24; i++) fprintf(stderr, "%s%02X", (i & 3) ? "" : " ", ctx->ls[(r + i) & SPU_LS_MASK]);
+                  fprintf(stderr, " | ent");
+                  for (int i = 0; i < 24; i++) fprintf(stderr, "%s%02X", (i & 3) ? "" : " ", ctx->ls[(ea + i) & SPU_LS_MASK]);
+                  fprintf(stderr, " | m");
+                  for (int i = 0; i < 16; i++) fprintf(stderr, " %.3f", l233_f(ctx, ma + 4u * i));
+                  fprintf(stderr, "\n");
+              }
+              for (int i = 0; i < 16; i++) { uint32_t w = spu_ls_read32(ctx, ma + 4u * i);
+                  if (w & 0x7F800000u) spu_ls_write32(ctx, ma + 4u * i, (w & ~7u) | 5u); }
+          }
+      } }
     int cull;   /* no far program */
     if (kind == 2) cull = l233_h(ctx, r + 0x14) == 0;
     else if (kind == 4) cull = l233_h(ctx, r + 0x18) == 0;
@@ -227,18 +314,28 @@ static void lodx233_test(spu_context* ctx, int kind)
     }
     const float tab = s_l233_base[cls] * sc;
     { uint32_t w; memcpy(&w, &tab, 4); spu_ls_write32(ctx, p + 0x48 + 4u * cls, w); }
-    if (!s_l233_stats) return;
+    const int fade_here = l252_on && view == 0 && cls >= l252_mincls && !g_lodx_f5_off;   /* v252 */
+    const int hyst_here = g_l253_tab && !g_lodx_f5_off;   /* v253 */
+    if (!s_l233_stats && !fade_here && !hyst_here) return;
     /* replicate the job's distance (0x4030 transform + 0x6400.. compare) */
     float lx, ly, lz;
     if (kind == 3 || kind == 4) { lx = l233_f(ctx, r + 8); ly = l233_f(ctx, r + 12); lz = l233_f(ctx, r + 16); }
     else { lx = (float)(int16_t)l233_h(ctx, r + 2) * 4.f; ly = (float)(int16_t)l233_h(ctx, r + 4) * 4.f; lz = (float)(int16_t)l233_h(ctx, r + 6) * 4.f; }
     const uint32_t m = ctx->gpr[1]._u32[0] + 0xA0;
-    float d[3];
-    for (int i = 0; i < 3; i++)
-        d[i] = lx * l233_f(ctx, m + 4u * i) + ly * l233_f(ctx, m + 16 + 4u * i) + lz * l233_f(ctx, m + 32 + 4u * i)
-             + l233_f(ctx, m + 48 + 4u * i) - l233_f(ctx, p + 4u * i);
+    float d[3], t[3];
+    for (int i = 0; i < 3; i++) {
+        t[i] = lx * l233_f(ctx, m + 4u * i) + ly * l233_f(ctx, m + 16 + 4u * i) + lz * l233_f(ctx, m + 32 + 4u * i)
+             + l233_f(ctx, m + 48 + 4u * i);
+        d[i] = t[i] - l233_f(ctx, p + 4u * i);
+    }
     d[2] *= l233_f(ctx, p + 0x64);
     const float d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if (hyst_here) {   /* v253: per-object margin -> the job compares against this object's distance */
+        const float te = l253_apply(kind, view, cls, t, d2, tab);
+        if (te != tab) { uint32_t w; memcpy(&w, &te, 4); spu_ls_write32(ctx, p + 0x48 + 4u * cls, w); }
+    }
+    if (fade_here) lodx252_test(ctx, kind, r, d2, tab);   /* v252 */
+    if (!s_l233_stats) return;
     volatile long* s = s_l233_st[kind][view][cls];
     L233_INC(s[L233_EVAL]);
     if (tab * tab > d2) L233_INC(s[L233_NEAR]);

@@ -40,14 +40,15 @@ def main():
         if ln: names.add(ln.split()[0])
     hdr = opts['--hdr'].replace('\\', '/')
     L = open(src, encoding='utf-8', errors='replace').read().split('\n')
-    sig = re.compile(r'^void (func_[0-9A-Fa-z_]+)\(ppu_context\* ctx\) \{')
+    sig = re.compile(r'^(?:PPU_PN )?void (func_[0-9A-Fa-z_]+)\(ppu_context\* ctx(?:, [^)]*)?\) \{')   # abi2: also fast twins
     defs = {}
     for i, l in enumerate(L):
         m = sig.match(l)
         if m: defs[m.group(1)] = i
     targets = set()
     for n in names:
-        if n + '__n' in defs: targets.add(n + '__n')
+        if n + '__f' in defs: targets.add(n + '__f')            # abi2 fast twin (func_X is then a one-line wrapper)
+        elif n + '__n' in defs: targets.add(n + '__n')
         elif n in defs and not L[defs[n]].rstrip().endswith('}'): targets.add(n)
     o = []; inc_done = False; nt = 0
     i = 0
@@ -62,7 +63,8 @@ def main():
             name = m.group(1); body = L[i + 1:j + 1]
             o.extend(LEAN_ON)
             if mode == 'all':
-                o.append('void %s(ppu_context* ctx) {   /* v245 direct lean guest accessors */' % name)
+                o.append(l.rstrip() + '   /* v245 direct lean guest accessors */' if name.endswith('__f') else
+                         'void %s(ppu_context* ctx) {   /* v245 direct lean guest accessors */' % name)
                 o.extend(body)
                 o.extend(LEAN_OFF)
                 nt += 1; i = j + 1; continue

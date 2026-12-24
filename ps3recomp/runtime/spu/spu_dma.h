@@ -36,6 +36,7 @@ extern uint8_t* vm_base;
  * Queries the page state and demand-commits on first touch; the whole
  * [ea, ea+size) range must be committed and accessible.
  * Returns 1 if the range is safe to memcpy. */
+int spu_vm_page_miss(uint32_t pg);
 static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
 {
     /* The VM reserves the full 32-bit guest space but only commits specific
@@ -59,15 +60,7 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
       uint32_t pg[2] = { e >> 16, last >> 16 };
       for (int i = 0; i < (pg[0] == pg[1] ? 1 : 2); i++) {
           if ((g_vm_page_bitmap[pg[i] >> 3] >> (pg[i] & 7)) & 1) continue;
-          MEMORY_BASIC_INFORMATION mbi;
-          uint8_t* p = vm_base + ((uintptr_t)pg[i] << 16);
-          if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
-          if (mbi.State != MEM_COMMIT) {
-              if (!VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE)) return 0;
-          } else if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
-              return 0;
-          }
-          g_vm_page_bitmap[pg[i] >> 3] |= (uint8_t)(1u << (pg[i] & 7));
+          if (!spu_vm_page_miss(pg[i])) return 0;   /* spu_vm_pagemap.c */
       }
     }
     return 1;
@@ -191,10 +184,7 @@ int  spu_dma_fast_init(void);
 /* v103A: libs/video/cellGcmSys.c -- [VRAM-DMA] SPU transfers into RSX local memory (diagnostic) */
 void gcm_note_spu_vram_dma(int is_put, unsigned ea, unsigned size, int image_id);
 void spu_dmastat_flush(void);
-typedef struct spu_dmastat_tls {
-    unsigned long long n_get, n_put, b_get, b_put, n_small, n_resv, n_list, n_ops;
-} spu_dmastat_tls;
-extern SPU_THREAD_LOCAL spu_dmastat_tls g_spu_dmastat;
+/* spu_dmastat_tls / g_spu_dmastat: declared in spu_dmalane.h (v300, via spu_context.h) */
 static inline int spu_dma_fast_now(void)
 {
     int f = g_spu_dma_fast;
@@ -301,11 +291,13 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
                 v246c_pf_range(vm_base + (uint32_t)((uint32_t)ea + (uint32_t)d), size);
             pt->stride = d; pt->last_ea = (uint32_t)ea;
         }
+        if (__builtin_expect(g_spu_pmprof > 0, 0)) spu_pmprof_dma(1, lsa, ls_ptr, ea_ptr, size);   /* local PMPROF (before the copy) */
         spu_dma_copy(ls_ptr, ea_ptr, size);
         { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
           spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
     } else if (mfc_is_put(cmd)) {
         if (dmastat) { st->n_put++; st->b_put += size; }
+        if (__builtin_expect(g_spu_pmprof > 0, 0)) spu_pmprof_dma(0, lsa, ls_ptr, ea_ptr, size);   /* local PMPROF */
         extern int  spu_coh_is_reserved(uint32_t);
         extern void spu_coh_notify_write_except(uint32_t, const void*);
         extern void spu_lockline_lock(void);

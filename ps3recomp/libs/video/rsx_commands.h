@@ -317,6 +317,10 @@ typedef struct rsx_state {
      * (index = vertex % freq, repeats a mesh), clear = DIVIDE (index =
      * vertex / freq, advances once per instance). Instancing needs both. */
     u32 frequency_divider_op;
+    /* NV4097_SET_VERTEX_DATA_BASE_INDEX (0x173C): added to every index of an INDEXED draw (20-bit domain) before the
+     * vertex fetch; non-indexed draws do not use it. inFamous draws instanced shapes (map icons) as one draw per
+     * instance, moving this base by the mesh's vertex count each time. */
+    u32 vertex_base_index;
 
     /* Current draw state */
     u32 primitive_type;
@@ -392,6 +396,12 @@ typedef struct rsx_state {
     int stencil_dirty;
     int texture_dirty;
     int vertex_dirty;
+    /* Stage 1 step 3 (chunk contexts, docs/STAGE1_CHUNK_PARALLEL.md): per-state copies of what used to be read from
+     * decoder globals at draw time, so a chunk context sees the value of ITS point in the stream.
+     * vp_gen: g_rsx_vp_gen at the last real change of this state's VP microcode (globally unique per change, so
+     * equal vp_gen = equal microcode, across states). aa_control: NV4097 0x1D7C. */
+    u32 vp_gen;
+    u32 aa_control;
 } rsx_state;
 
 /* ---------------------------------------------------------------------------

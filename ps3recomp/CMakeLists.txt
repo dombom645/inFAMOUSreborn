@@ -77,7 +77,7 @@ if(WIN32 AND EXISTS "${PS3RECOMP_FSR_SDK}/Kits/FidelityFX/upscalers/include/ffx_
     set(_ps3recomp_ffx ON)
 endif()
 set(_ps3recomp_dlss OFF)
-if(_ps3recomp_ngx OR _ps3recomp_ffx)
+if(WIN32)   # always: AMD FSR 1.0 (third_party/ffx_fsr1, MIT) needs no SDK
     set(_ps3recomp_dlss ON)
     list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_dlss.cpp")
 endif()
@@ -109,6 +109,10 @@ list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/tests/|/runtime/ppu/|/runtime/host/|
 # ---------------------------------------------------------------------------
 # Static library
 # ---------------------------------------------------------------------------
+# local: source line numbers of the renderer in the PDB (profilers); the machine code stays the same
+if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_d3d12_backend.c" APPEND PROPERTY COMPILE_OPTIONS "-gline-tables-only")
+endif()
 add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}

@@ -33,6 +33,8 @@
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #include "ppu_store_observer.h"
 #include "ppu_recomp.h"
+#include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE */
+#include "ps3emu/ps3_lab.h"   /* LIVE_AB */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
 #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
@@ -1664,6 +1666,8 @@ static inline void vm_dep_note_small(uint32_t a, const uint8_t* src, uint32_t n)
     dep_note_span(w, ow, nw, 4, 7, g_active_ctx ? (uint32_t)g_active_ctx->lr : 0u,
                   g_active_ctx ? (uint32_t)g_active_ctx->thread_id : 0u);
 }
+extern "C" uint32_t* volatile g_texsf_pg;            /* local TEX_SF (spu_coherency.c) */
+extern "C" void texsf_note(uint32_t ea, uint32_t n);
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
         if ((n) >= 4) dep_note_span((uint32_t)(a), vm_base + (uint32_t)(a),  \
@@ -1679,6 +1683,7 @@ static inline void vm_dep_note_small(uint32_t a, const uint8_t* src, uint32_t n)
         } else {                                                              \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
         }                                                                     \
+        if (__builtin_expect(g_texsf_pg != 0, 0)) texsf_note((uint32_t)(a), (n)); /* local TEX_SF */ \
     } while (0)
 
 /* 2026-10-04 (FPS v28): FAST guest-memory accessors. Every lifted PPU load/store
@@ -2329,16 +2334,73 @@ void vm_write64(uint64_t a, uint64_t v) {
  * keep its live values out of rcx/rdx/r8-r10 around every guest access -- the slow path is rare, the
  * fast path is everywhere. Pure forwarders: same function, same arguments, same result. */
 #ifdef PPU_HAVE_SLOWCC
+/* 2026-12-19 TEX_SF stores, short way. ~20-40k stores a frame land on pages of cached textures (mostly small render
+ * structures that share a page with one); all but ~100 find the page already stamped for this frame. Such a line has
+ * flags 8|2 exactly (texsf_flag_page): no SPU reservation, not a special line, and only in the standard fast mode. Do
+ * the plain store, then go to texsf_note only if the page's stamp is older than the current one.
+ * No fence between store and stamp load, unlike texsf_note: the store may become visible a moment after a checksum
+ * that followed a stamp raise we did not see. The page then still carries the stamp of the frame before that checksum,
+ * and tww_clean trusts only stamps older than that (lim = vgen - 1, stamp < lim), so the texture is checksummed again
+ * next frame. TEX_SF_QUICK=0 = old. */
+extern "C" unsigned char g_v243a_stflag[];
+extern "C" volatile uint32_t g_texsf_stamp;
+static const bool s_texsf_quick = [] { const char* e = getenv("TEX_SF_QUICK"); return !(e && *e == '0'); }();
+extern "C" volatile int g_coh_quick;                                       /* spu_coherency.c */
+extern "C" {   /* spu_coherency.c */
+__attribute__((preserve_most)) void coh_quick_w8 (uint32_t a, uint8_t v);
+__attribute__((preserve_most)) void coh_quick_w16(uint32_t a, uint16_t v);
+__attribute__((preserve_most)) void coh_quick_w32(uint32_t a, uint32_t v);
+__attribute__((preserve_most)) void coh_quick_w64(uint32_t a, uint64_t v);
+__attribute__((preserve_most)) void coh_quick_v16(uint32_t a, const void* src);
+}
+static const bool s_coh_quick_env = [] { const char* e = getenv("PPU_COH_QUICK"); return !(e && *e == '0'); }();
+/* relay 11: the three ways, by the line's flags: 10 = a line of a cached texture, nothing else (above); 1 or 11 = an SPU reserved
+ * it once (and maybe a texture line): spu_coh_store_quick; anything else, or a store over a line's end: the long way (0). */
+static inline __attribute__((always_inline)) int texsf_way(uint32_t a, uint32_t n)
+{
+    const unsigned f = g_v243a_stflag[a >> 7];
+    if ((a & 127u) + n > 128u) return 0;
+    if (f == 10u) return s_texsf_quick ? 1 : 0;
+    return ((f == 1u || f == 11u) && g_coh_quick && s_coh_quick_env && a - g_ppu_store_observer.begin >= g_ppu_store_observer.size) ? 2 : 0;   /* the clock watcher sees its stores the long way */
+}
+static inline __attribute__((always_inline)) bool texsf_stale(uint32_t a)   /* after the store */
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    uint32_t* const pg = g_texsf_pg;
+    return pg && __atomic_load_n(&pg[a >> 12], __ATOMIC_RELAXED) < g_texsf_stamp;
+}
+#define SLOWCC_OUT __attribute__((preserve_most, noinline, no_stack_protector))
+#define SLOWCC_IN  __attribute__((preserve_most, no_stack_protector))
+extern "C" int ppu_store_way(uint32_t a, uint32_t n) { return texsf_way(a, n); }   /* coh_fuzz.h */
+SLOWCC_OUT static void texsf_note_out(uint32_t a, uint32_t n) { texsf_note(a, n); }
+#define SLOW_STORE(NAME, T, SWAP, LONG, COH) \
+SLOWCC_OUT static void NAME##_out(uint32_t a, T v) { LONG(a, v); } \
+SLOWCC_IN void NAME(uint64_t a64, T v) { \
+    const uint32_t a = (uint32_t)a64; const int way = texsf_way(a, sizeof(T)); \
+    if (way == 1) { \
+        const T w = SWAP(v); memcpy(vm_base + a, &w, sizeof w); \
+        if (__builtin_expect(texsf_stale(a), 0)) texsf_note_out(a, sizeof w); \
+    } else if (way == 2) COH(a, v); \
+    else NAME##_out(a, v); }
+SLOWCC_OUT static void ppu_slow_stvx16_out(uint32_t ea, const void* src) { ppu_stvx16(ea, src); }
 extern "C" {
 __attribute__((preserve_most)) uint8_t  ppu_slow_r8 (uint64_t a) { return vm_read8(a); }
 __attribute__((preserve_most)) uint16_t ppu_slow_r16(uint64_t a) { return vm_read16(a); }
 __attribute__((preserve_most)) uint32_t ppu_slow_r32(uint64_t a) { return vm_read32(a); }
 __attribute__((preserve_most)) uint64_t ppu_slow_r64(uint64_t a) { return vm_read64(a); }
-__attribute__((preserve_most)) void ppu_slow_w8 (uint64_t a, uint8_t v)  { vm_write8(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w16(uint64_t a, uint16_t v) { vm_write16(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w32(uint64_t a, uint32_t v) { vm_write32(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w64(uint64_t a, uint64_t v) { vm_write64(a, v); }
-__attribute__((preserve_most)) void ppu_slow_stvx16(uint32_t ea, const void* src) { ppu_stvx16(ea, src); }
+SLOW_STORE(ppu_slow_w8,  uint8_t,  , vm_write8, coh_quick_w8)
+SLOW_STORE(ppu_slow_w16, uint16_t, __builtin_bswap16, vm_write16, coh_quick_w16)
+SLOW_STORE(ppu_slow_w32, uint32_t, __builtin_bswap32, vm_write32, coh_quick_w32)
+SLOW_STORE(ppu_slow_w64, uint64_t, __builtin_bswap64, vm_write64, coh_quick_w64)
+SLOWCC_IN void ppu_slow_stvx16(uint32_t ea, const void* src)
+{
+    const uint32_t a = ea & ~15u; const int way = texsf_way(a, 16);
+    if (way == 1) {
+        memcpy(vm_base + a, src, 16);
+        if (__builtin_expect(texsf_stale(a), 0)) texsf_note_out(a, 16);
+    } else if (way == 2) coh_quick_v16(a, src);
+    else ppu_slow_stvx16_out(ea, src);
+}
 }
 #endif
 
@@ -2491,7 +2553,7 @@ extern "C" void ydkj_memmove_0036FA74(ppu_context* ctx)
             fprintf(stderr,"[memfix] copy dst=0x%08X src=0x%08X n=0x%X -> 0x400240A8 gets src[0x%08X]=0x%08X\n",
                     dst, src, n, soff, sval);
     }
-    if (n && vm_base) memmove(vm_base + dst, vm_base + src, n);
+    if (n && vm_base) { memmove(vm_base + dst, vm_base + src, n); if (g_texsf_pg) texsf_note(dst, n); }   /* local TEX_SF */
     /* r3 (dst) is preserved as the return value. */
 }
 
@@ -3163,8 +3225,10 @@ static int icall_fc_init(void)
             (unsigned)ICF_N, s_icall_fc == 2 ? "ON + VERIFY" : s_icall_fc ? "ON" : "off");
     return s_icall_fc;
 }
+extern "C" { extern int g_zone_watch; bool zone_vwatch(ppu_context* ctx); }   /* zone_load.cpp: set while a zone enters in parts */
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
+    if (__builtin_expect(g_zone_watch, 0) && zone_vwatch(ctx)) return;
     if (__builtin_expect(s_icall_fast > 0 && s_icall_fc != 0 && !(g_abx & 0x100) && !s_itl_on, 1)
         && (s_icall_fc > 0 || icall_fc_init())) {
         const uint32_t addr = (uint32_t)ctx->ctr;
@@ -3829,6 +3893,45 @@ static void telem_cpu_report(double win_ms)
         o += snprintf(line + o, sizeof line - o, " %lu:%.0f%%@%llX", (unsigned long)rows[i].id, rows[i].pct, rows[i].rva);
     fprintf(stderr, "%s\n", line);
 }
+
+/* The 10 s PS3_TELEM report runs on its own thread. Until 2026-12-21 the guest thread whose syscall crossed the 10 s
+ * mark wrote it, and listing every thread of the system took the MAIN thread 31 ms once (a frame of 41 ms). The counters
+ * are read and cleared without a lock: an update lost in that moment only changes the report by one syscall. */
+enum { TELEM_T = 64, TELEM_S = 256 };
+struct TelemCell { uint64_t acc, lrw; uint32_t cnt, lr; };
+static TelemCell s_telem[TELEM_T][TELEM_S];
+static DWORD WINAPI telem_thread(LPVOID)
+{
+    static TelemCell w[TELEM_T][TELEM_S];
+    LARGE_INTEGER f, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q);
+    for (LONGLONG t0 = q.QuadPart;;) {
+        Sleep(10000);
+        QueryPerformanceCounter(&q);
+        const double win_ms = (double)(q.QuadPart - t0) * 1000.0 / (double)f.QuadPart; t0 = q.QuadPart;
+        memcpy(w, s_telem, sizeof w); memset(s_telem, 0, sizeof s_telem);
+        uint64_t tot[TELEM_T];
+        for (int t = 0; t < TELEM_T; t++) { tot[t] = 0; for (int n = 0; n < TELEM_S; n++) tot[t] += w[t][n].acc; }
+        fprintf(stderr, "[TELEM] syscall wait time per guest thread, last %.0f ms:\n", win_ms);
+        telem_cpu_report(win_ms);
+        for (int r = 0; r < 6; r++) {
+            int bt = -1; for (int t = 0; t < TELEM_T; t++) if (tot[t] && (bt < 0 || tot[t] > tot[bt])) bt = t;
+            if (bt < 0) break;
+            char line[512]; int o = snprintf(line, sizeof line, "[TELEM]  tid %2d: %5.1f%% in syscalls:", bt,
+                100.0 * (double)tot[bt] * 1000.0 / (double)f.QuadPart / win_ms);
+            for (int k = 0; k < 4; k++) {
+                int bn = -1; for (int n = 0; n < TELEM_S; n++) if (w[bt][n].acc && (bn < 0 || w[bt][n].acc > w[bt][bn].acc)) bn = n;
+                if (bn < 0) break;
+                o += snprintf(line + o, sizeof line - o, " sc%d %.0fms/%u (lr %08X)", bn,
+                    (double)w[bt][bn].acc * 1000.0 / (double)f.QuadPart, w[bt][bn].cnt, w[bt][bn].lr);
+                w[bt][bn].acc = 0;
+                if (o >= (int)sizeof line - 64) break;
+            }
+            fprintf(stderr, "%s\n", line);
+            tot[bt] = 0;
+        }
+        fflush(stderr);
+    }
+}
 #endif
 
 /* v60b PS3_PCORE (default 1; 0 = off): the main guest thread was measured at 97% of a core
@@ -4186,6 +4289,31 @@ struct ProfTable { uint64_t key[1 << 16]; uint32_t ct[1 << 16]; uint64_t tot, ou
                    uint32_t fkey[1 << 14]; uint32_t fct[1 << 14]; };   /* v102: per-function self time */
 static ProfTable s_pt_main, s_pt_spu, s_pt_fifo;
 static HANDLE s_prof_fifo_h = NULL;
+/* local: PS3_PROF_PC=<file> (with PS3_PROF_MAIN, PS3_PROF_US): the exact code position of the main, walker and render thread
+ * at every tick: u32 0x9C00 | thread (0 main, 1 walker, 2 render) | main in a task wait << 31, u32 exe RVA (bit 31: in a
+ * DLL, RVA of the first exe frame), u32 PS3_FTRACE clock us. Report: tools/bench/pcsum.py. */
+static FILE* s_pc_f = NULL; static ProfTable s_pt_rf; static HANDLE s_prof_rf_h = NULL;
+/* local (2026-12-20) REC key: handles of the walker and render threads, taken once at their start; sampled only while
+ * an F7 recording runs (ps3_prof_live_start). */
+static HANDLE s_prof_live_fifo_h = NULL, s_prof_live_rf_h = NULL;
+extern "C" void ps3_prof_register_rf_thread(void)
+{
+    if (!s_prof_live_rf_h)
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_prof_live_rf_h,
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+    if (!getenv("PS3_PROF_PC") || s_prof_rf_h) return;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_prof_rf_h,
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+}
+/* the draw-command helpers (cellGcmSys.c chunk workers): threads 3.. of PS3_PROF_PC */
+static HANDLE s_prof_cp_h[6]; static volatile LONG s_prof_cp_n = 0; static ProfTable s_pt_cp[6];
+extern "C" void ps3_prof_register_cp_thread(void)
+{
+    if (!getenv("PS3_PROF_PC")) return;
+    const LONG n = InterlockedIncrement(&s_prof_cp_n) - 1; if (n >= 6) return;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_prof_cp_h[n],
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+}
 static HANDLE s_prof_spu_h[96]; static volatile LONG s_prof_spu_n = 0;
 static int s_prof_on = -1;
 /* v109: the async SPU task thread (inFamous: the FIOS streaming task) in a table of its own, sampled every
@@ -4223,6 +4351,7 @@ static volatile LONG s_prof_spu_wid[96];      /* wid+1 the SPU thread in that sl
 static thread_local int t_prof_spu_slot = -1;
 static int s_prof_wid = -1;
 static ProfTable s_pt_wid; static char s_pt_wid_name[8];
+static ProfTable s_pt_solo; static int s_prof_solo;   /* local: PS3_PROF_SOLO=1 -> "solo" = the ONE lane running w<wid> while the main thread waits */
 extern "C" void (*volatile g_prof_spu_wid_hook)(int wid);   /* spurs_policy.c */
 static void prof_spu_wid_hook(int wid) { const int k = t_prof_spu_slot; if (k >= 0 && k < 96) s_prof_spu_wid[k] = wid + 1; }
 /* v63: SPU kernel / lane threads register here so the profiler samples them too. */
@@ -4241,21 +4370,48 @@ extern "C" void ps3_prof_register_spu_thread(void)
 /* v64: the RSX FIFO thread (render_frame's first call) */
 extern "C" void ps3_prof_register_fifo_thread(void)
 {
+    if (!s_prof_live_fifo_h)   /* REC key */
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_prof_live_fifo_h,
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
     if (s_prof_on < 0) { const char* e = getenv("PS3_PROF_MAIN"); s_prof_on = (e && *e && *e != '0') ? 1 : 0; }
     if (!s_prof_on || s_prof_fifo_h) return;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_prof_fifo_h,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
 }
 /* v69 hitch ring: the last 4096 main-thread samples with their QPC time (key as in ProfTable). */
-static struct { long long t; uint64_t k; } s_hring[4096];
+static struct { long long t; uint64_t k; uint32_t g[8]; } s_hring[4096];
+/* v247 HITCH_ALL: the main thread's guest call chain per sample (saved LRs along the guest back chain from the
+ * ctx's r1, which the register cache keeps current at every call boundary). s_main_ctx_slot = &g_active_ctx of
+ * the main thread (its TLS slot, readable from the sampler thread). */
+static ppu_context** s_main_ctx_slot = NULL;
+static struct { long long t; uint64_t k; } s_wring[8192];   /* v247: PS3_PROF_WID samples (all lanes running that wid) */
+static volatile LONG s_wring_i = 0;
+static ProfTable* s_wring_tab = NULL;
+static int s_hall_g = -1;
+/* v248 PS3_PROF_CHAIN=<file> (with PS3_PROF_MAIN=<ms>): every main-thread sample's host function and guest call chain
+ * (up to 40 saved LRs) as binary records -- inclusive main-thread time per guest subsystem, offline
+ * . Record: u32 0xC4A1 | depth<<16 | in-task-wait<<31, u32 host fn RVA (bit31 = in a DLL),
+ * u32 GetTickCount ms, u32 LR[depth]. */
+static FILE* s_chain_f = NULL;
+/* local (2026-12-20) REC key: the sampler started and stopped mid-game (rsx_ui_overlay.c). Off: no thread at all. */
+static volatile int s_prof_live_run = 0, s_prof_live_stop = 0;
+static HANDLE s_prof_live_main_h = NULL;   /* main thread handle, taken at start whether or not anything samples */
+/* local: PS3_PROF_US=<us> samples every <us> (high-resolution timer) instead of PS3_PROF_MAIN ms, and the chain records carry
+ * the PS3_FTRACE clock (QPC us, low 32 bits) instead of GetTickCount, so samples can be put on the timeline. */
+static unsigned s_prof_us = 0;
+static uint64_t prof_now_us(void) { return (ps3_ft_now() - g_ps3_ft.base) / 1000; }
 static volatile LONG s_hring_i = 0;
 static ProfTable* s_hring_tab = NULL;
+extern "C" void ps3_sleepring_dump(long long from, const char* tag);   /* v247 sys_timer.c */
 extern "C" void ps3_prof_hitch_dump(double ms)
 {
-    static int n = 0, nmax = -1;
+    static int n = 0, nmax = -1, nb = 0;
     if (nmax < 0) { const char* e = getenv("HITCH_MAX"); nmax = (e && *e) ? atoi(e) : 30; }   /* v225A */
-    if (!s_hring_tab || n >= nmax) return;
-    n++;
+    const int basef = ms < 0;   /* v247: a normal frame dumped as a baseline sample ([HITCHB]) */
+    if (basef) ms = -ms;
+    const char* tag = basef ? "[HITCHB]" : "[HITCH]";
+    if (!s_hring_tab || (basef ? nb : n) >= nmax) return;
+    if (basef) nb++; else n++;
     LARGE_INTEGER f, now; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&now);
     long long from = now.QuadPart - (long long)(ms * (double)f.QuadPart / 1000.0);
     static uint64_t keys[4096]; static unsigned cnt[4096]; int nk = 0; unsigned tot = 0;
@@ -4267,22 +4423,65 @@ extern "C" void ps3_prof_hitch_dump(double ms)
         if (f2 < 0 && nk < 4096) { f2 = nk++; keys[f2] = k; cnt[f2] = 0; }
         if (f2 >= 0) cnt[f2]++;
     }
-    fprintf(stderr, "[HITCH] %.0f ms frame: %u main-thread samples in it; top (#%d, resolve: tools/bench/spikes.py):\n", ms, tot, n);
-    /* v70: hitches >= 500 ms list EVERY sampled key (aggregate by function offline with the map) */
-    const int rows = ms >= 500.0 ? nk : 12;
+    fprintf(stderr, "%s %.0f ms frame: %u main-thread samples in it; top (#%d, resolve: tools/bench/spikes.py):\n", tag, ms, tot, basef ? nb : n);
+    /* v70: hitches >= 500 ms list EVERY sampled key (aggregate by function offline with the map);
+     * v247 HITCH_ALL=1: every key of every dumped frame (spike-vs-baseline differential, tools/bench/spikediff.py) */
+    static int s_hall = -1; if (s_hall < 0) { const char* e = getenv("HITCH_ALL"); s_hall = (e && *e == '1') ? 1 : 0; }
+    const int rows = (ms >= 500.0 || s_hall) ? nk : 12;
     for (int r = 0; r < rows; r++) {
         int bi = -1; unsigned b = 0;
         for (int z = 0; z < nk; z++) if (cnt[z] > b) { b = cnt[z]; bi = z; }
         if (bi < 0) break;
         uint64_t kk = keys[bi] - 1;
         if ((kk >> 63) & 1)
-            fprintf(stderr, "[HITCH] %5u dll %d+%06llX ret %08llX\n", b, (int)((kk >> 56) & 0x7F),
+            fprintf(stderr, "%s %5u dll %d+%06llX ret %08llX\n", tag, b, (int)((kk >> 56) & 0x7F),
                     (unsigned long long)(((kk >> 32) & 0xFFFFFF) << 4), (unsigned long long)((kk & 0xFFFFFFFFu) << 4));
         else
-            fprintf(stderr, "[HITCH] %5u rip %08llX ret %08llX\n", b, (unsigned long long)((kk >> 32) << 4),
+            fprintf(stderr, "%s %5u rip %08llX ret %08llX\n", tag, b, (unsigned long long)((kk >> 32) << 4),
                     (unsigned long long)((kk & 0xFFFFFFFFu) << 4));
         cnt[bi] = 0;
     }
+    if (s_hall) {   /* v247: inclusive guest call sites (each LR counted once per sample) */
+        static uint32_t gl[2048]; static unsigned gc[2048]; int ng = 0;
+        for (LONG q = end - 1; q >= 0 && q > end - 4096; q--) {
+            if (s_hring[q & 4095].t < from) break;
+            for (int d = 0; d < 8; d++) {
+                const uint32_t a = s_hring[q & 4095].g[d]; if (!a) break;
+                int dup = 0; for (int e2 = 0; e2 < d; e2++) if (s_hring[q & 4095].g[e2] == a) { dup = 1; break; }
+                if (dup) continue;
+                int z = 0; for (; z < ng; z++) if (gl[z] == a) break;
+                if (z == ng) { if (ng == 2048) continue; gl[ng] = a; gc[ng] = 0; ng++; }
+                gc[z]++;
+            }
+        }
+        for (int r = 0; r < 24; r++) {
+            int bi = -1; for (int z = 0; z < ng; z++) if (gc[z] && (bi < 0 || gc[z] > gc[bi])) bi = z;
+            if (bi < 0) break;
+            fprintf(stderr, "%s glr %08X %u\n", tag, gl[bi], gc[bi]); gc[bi] = 0;
+        }
+    }
+    if (s_hall && s_wring_tab) {   /* v247: the PS3_PROF_WID workload's samples in this frame */
+        static uint64_t wk[512]; static unsigned wc[512]; int nw = 0; unsigned wt = 0;
+        const LONG wend = s_wring_i;
+        for (LONG q = wend - 1; q >= 0 && q > wend - 8192; q--) {
+            if (s_wring[q & 8191].t < from) break;
+            const uint64_t k = s_wring[q & 8191].k; wt++;
+            int z = 0; for (; z < nw; z++) if (wk[z] == k) break;
+            if (z == nw) { if (nw == 512) continue; wk[nw] = k; wc[nw] = 0; nw++; }
+            wc[z]++;
+        }
+        fprintf(stderr, "%s w samples %u\n", tag, wt);
+        for (int z = 0; z < nw; z++) {
+            const uint64_t kk = wk[z] - 1;
+            if (kk & 0x8000000000000000ull)
+                fprintf(stderr, "%s w %5u dll %d+%06llX ret %08llX\n", tag, wc[z], (int)((kk >> 56) & 0x7F),
+                        (unsigned long long)(((kk >> 32) & 0xFFFFFF) << 4), (unsigned long long)((kk & 0xFFFFFFFF) << 4));
+            else
+                fprintf(stderr, "%s w %5u rip %08llX ret %08llX\n", tag, wc[z], (unsigned long long)((kk >> 32) << 4),
+                        (unsigned long long)((kk & 0xFFFFFFFF) << 4));
+        }
+    }
+    ps3_sleepring_dump(from, tag);   /* v247 */
     fflush(stderr);
 }
 
@@ -4366,6 +4565,27 @@ static void prof_mod_add(uintptr_t pc)                      /* NOT while a sampl
     m.npd = m.pd ? dd.Size / (DWORD)sizeof(RUNTIME_FUNCTION) : 0;
     s_pmod[s_npmod++] = m;
 }
+/* relay 7: the DLL samples of r7prof had ~2 ms/frame of the render thread under "?" -- the stack-word scan took the first
+ * word inside the exe image, and pointers to the exe's own data (draw records, s_d3d) sit on the stack above the real
+ * return address. Now: (1) every DLL sample is unwound through the module's unwind data (as parked syscalls already were;
+ * PROF_UNWIND=0 = only those), (2) the scan fallback takes a word only when the bytes before it are a call instruction. */
+static int prof_unwind_all(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("PROF_UNWIND"); v = (e && *e == '0') ? 0 : 1; }
+    return v;
+}
+static int prof_after_call(uintptr_t v)
+{
+    const unsigned char* b = (const unsigned char*)v;
+    if (b[-5] == 0xE8) return 1;                                              /* call rel32 */
+    if (b[-6] == 0xFF && (b[-5] & 0x38) == 0x10) return 1;                    /* call [rip+d32] / [reg+d32] */
+    if (b[-7] == 0xFF && (b[-6] & 0x38) == 0x10) return 1;                    /* call [reg+sib+d32] */
+    if (b[-2] == 0xFF && (b[-1] & 0xF8) == 0xD0) return 1;                    /* call reg */
+    if (b[-3] == 0xFF && (b[-2] & 0x38) == 0x10) return 1;                    /* call [reg+d8] / [reg+sib] */
+    if (b[-4] == 0xFF && (b[-3] & 0x38) == 0x10) return 1;                    /* call [reg+sib+d8] */
+    return 0;
+}
 static const RUNTIME_FUNCTION* prof_mod_lookup(uintptr_t pc, uintptr_t* ib, int* known)   /* lock-free */
 {
     *known = 0;
@@ -4398,6 +4618,7 @@ static uintptr_t prof_stack_top(HANDLE h, uintptr_t rsp)
     if (slot >= 0) { hk[slot] = h; tk[slot] = top; }
     return top;
 }
+extern "C" { volatile int g_ps3_prof_hold = getenv("WALK_REPLAY") ? 1 : 0; }
 static void prof_sample(HANDLE h, ProfTable* t, uintptr_t base, uintptr_t lim)
 {
     if (!h || SuspendThread(h) == (DWORD)-1) return;
@@ -4414,7 +4635,7 @@ static void prof_sample(HANDLE h, ProfTable* t, uintptr_t base, uintptr_t lim)
             (void)prof_mod_lookup(rip, &ib0, &known);
             const unsigned char* ip = (const unsigned char*)rip;
             if (!known) s_pmod_pending = rip;
-            else if ((rip & 0xFFF) >= 2 && ip[-2] == 0x0F && ip[-1] == 0x05) {
+            else if (((rip & 0xFFF) >= 2 && ip[-2] == 0x0F && ip[-1] == 0x05) || prof_unwind_all()) {   /* relay 7: PROF_UNWIND=1 (default) unwinds every DLL sample */
                 CONTEXT u = c;
                 for (int fr = 0; fr < 24; fr++) {
                     if (u.Rsp < c.Rsp || u.Rsp + 8 > stop) { u.Rip = 0; break; }
@@ -4437,12 +4658,38 @@ static void prof_sample(HANDLE h, ProfTable* t, uintptr_t base, uintptr_t lim)
         for (uintptr_t i = 0; i < nw; i++) {
             uintptr_t v = 0;
             __try { v = sp[i]; } __except (1) { break; }
-            if (v > base + 0x1000 && v < lim && v != rip) { ret = v; break; }
+            if (v > base + 0x1000 && v < lim && v != rip && prof_after_call(v)) { ret = v; break; }
         }
+    }
+    uint32_t gch[40] = {0};   /* v248: 40 deep for PS3_PROF_CHAIN (the hitch ring keeps the first 8) */
+    int gdepth = 0;
+    if (ok && t == s_hring_tab && s_main_ctx_slot && vm_base) {   /* v247: guest back chain of the main thread */
+        if (s_hall_g < 0) { const char* e = getenv("HITCH_ALL"); s_hall_g = (e && *e == '1') ? 1 : 0; }
+        if (s_hall_g || s_chain_f) __try {
+            const ppu_context* gc = *s_main_ctx_slot;
+            if (gc) {
+                uint32_t sp = (uint32_t)gc->gpr[1]; const uint32_t sp0 = sp;
+                const int dmax = s_chain_f ? 40 : 8;
+                for (int d = 0; d < dmax; d++) {
+                    if (sp < 0x10000u || (sp & 7u) || sp - sp0 > 0x100000u) break;
+                    const uint32_t nsp = _byteswap_ulong(*(const uint32_t*)(vm_base + sp + 4));   /* low word of the 64-bit back chain */
+                    if (nsp <= sp || nsp - sp0 > 0x100000u) break;
+                    gch[d] = _byteswap_ulong(*(const uint32_t*)(vm_base + nsp + 16 + 4));         /* LR save word of that frame */
+                    gdepth = d + 1;
+                    sp = nsp;
+                }
+            }
+        } __except (1) {}
     }
     ResumeThread(h);
     if (s_pmod_pending) { prof_mod_add(s_pmod_pending); s_pmod_pending = 0; }   /* v229: target running again */
     if (!ok) return;
+    if (s_pc_f) {
+        const uint32_t id = t == &s_pt_main ? 0u : t == &s_pt_fifo ? 1u : t == &s_pt_rf ? 2u : t >= s_pt_cp && t < s_pt_cp + 6 ? 3u + (uint32_t)(t - s_pt_cp) : 9u;
+        if (id < 9u) { const uint32_t r[3] = { 0x9C00u | id | (g_spurs_tw_open_us ? 0x80000000u : 0u), inside ? (uint32_t)(rip - base) : ret ? (uint32_t)(ret - base) | 0x80000000u : 0xFFFFFFFFu, (uint32_t)prof_now_us() };
+            fwrite(r, 4, 3, s_pc_f); static unsigned n = 0; if ((++n & 4095) == 0) fflush(s_pc_f); }
+        if (id) return;
+    }
     t->tot++;
     /* v102: function key = start RVA of the host function (RUNTIME_FUNCTION.BeginAddress; lifted guest
      * code = func_XXXXXXXX). Samples outside the exe are credited to their first exe frame, flagged
@@ -4456,6 +4703,13 @@ static void prof_sample(HANDLE h, ProfTable* t, uintptr_t base, uintptr_t lim)
             uint32_t r = rf ? rf->BeginAddress : (uint32_t)(a - base);
             fk = (r & 0x7FFFFFFFu) | (inside ? 0u : 0x80000000u);
         } else fk = 0x7FFFFFFFu;   /* outside, no exe frame found */
+        if (s_chain_f && t == s_hring_tab) {   /* v248 PS3_PROF_CHAIN: one record per main-thread sample */
+            uint32_t rec[43]; rec[0] = 0xC4A1u | ((uint32_t)gdepth << 16) | (g_spurs_tw_open_us ? 0x80000000u : 0u);
+            rec[1] = fk; rec[2] = s_prof_us ? (uint32_t)prof_now_us() : (uint32_t)GetTickCount();
+            memcpy(rec + 3, gch, (size_t)gdepth * 4);
+            fwrite(rec, 4, (size_t)(3 + gdepth), s_chain_f);
+            static unsigned s_chain_n = 0; if ((++s_chain_n & 4095) == 0) fflush(s_chain_f);
+        }
         const uint32_t FN = 1u << 14;
         uint32_t j = (uint32_t)((fk * 0x9E3779B1u) >> 18) & (FN - 1);
         for (uint32_t n = 0; n < FN; n++, j = (j + 1) & (FN - 1)) {
@@ -4480,7 +4734,10 @@ static void prof_sample(HANDLE h, ProfTable* t, uintptr_t base, uintptr_t lim)
         k = ((uint64_t)((rip - base) >> 4) << 32) | (uint32_t)(ret ? (ret - base) >> 4 : 0);
     k += 1;
     if (t == s_hring_tab) { LARGE_INTEGER qn; QueryPerformanceCounter(&qn); LONG i = s_hring_i;
-        s_hring[i & 4095].t = qn.QuadPart; s_hring[i & 4095].k = k; s_hring_i = i + 1; }
+        s_hring[i & 4095].t = qn.QuadPart; s_hring[i & 4095].k = k;
+        memcpy(s_hring[i & 4095].g, gch, sizeof s_hring[0].g); s_hring_i = i + 1; }
+    if (t == s_wring_tab) { LARGE_INTEGER qn; QueryPerformanceCounter(&qn); LONG i = s_wring_i;
+        s_wring[i & 8191].t = qn.QuadPart; s_wring[i & 8191].k = k; s_wring_i = i + 1; }
     const uint32_t N = 1u << 16;
     uint32_t i = (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 48) & (N - 1);
     for (uint32_t n = 0; n < N; n++, i = (i + 1) & (N - 1)) {
@@ -4532,7 +4789,7 @@ static DWORD WINAPI prof_main_thread(LPVOID p)
 {
     const unsigned ms = (unsigned)(uintptr_t)p;
     const char* main_only_env = getenv("PS3_PROF_MAIN_ONLY");
-    const int main_only = main_only_env && atoi(main_only_env) != 0;
+    const int main_only = s_prof_live_run || (main_only_env && atoi(main_only_env) != 0);   /* REC key: main + pc only */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
     const PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(base + ((PIMAGE_DOS_HEADER)base)->e_lfanew);
@@ -4543,20 +4800,43 @@ static DWORD WINAPI prof_main_thread(LPVOID p)
     { const char* e = getenv("PS3_PROF_WID");   /* v147 */
       if (e && *e && *e != '-') { int w = atoi(e); if (w >= 0 && w < 16) {
           s_prof_wid = w; snprintf(s_pt_wid_name, sizeof s_pt_wid_name, "w%d", w); s_pt_wid.name = s_pt_wid_name;
+          s_wring_tab = &s_pt_wid;   /* v247 */
           g_prof_spu_wid_hook = prof_spu_wid_hook;
+          { const char* so = getenv("PS3_PROF_SOLO"); s_prof_solo = so && *so == '1'; s_pt_solo.name = "solo"; }
           fprintf(stderr, "[PROF] v147: sampling SPU threads while they run w%d as \"%s\" (PS3_PROF_WID)\n", w, s_pt_wid_name); } } }
     s_hring_tab = &s_pt_main;
+    { const char* e = s_prof_live_run ? NULL : getenv("PS3_PROF_CHAIN");   /* v248 (REC key: opened by ps3_prof_live_start) */
+      if (e && *e && *e != '0') { s_chain_f = fopen(e, "wb");
+          if (s_chain_f) setvbuf(s_chain_f, NULL, _IOFBF, 1 << 20);
+          fprintf(stderr, "[PROF] v248: main-thread guest call chains -> %s%s%c", e, s_chain_f ? "" : " (open FAILED)", 10); } }
+    { const char* e = s_prof_live_run ? NULL : getenv("PS3_PROF_PC"); if (e && *e) { s_pc_f = fopen(e, "wb"); if (s_pc_f) setvbuf(s_pc_f, NULL, _IOFBF, 1 << 20); s_pt_rf.name = "rf"; } }
+    HANDLE ptm = NULL;
+    { const char* e = getenv("PS3_PROF_US"); if (e && atoi(e) > 0) { s_prof_us = (unsigned)atoi(e); ptm = CreateWaitableTimerExW(NULL, NULL, 0x00000002, TIMER_ALL_ACCESS); } }
     ULONGLONG t0 = GetTickCount64();
     unsigned tick = 0;
     for (;;) {
-        Sleep(ms);
+        if (s_prof_live_stop) {   /* REC key stop (ps3_prof_live_stop) */
+            if (s_chain_f) { fclose(s_chain_f); s_chain_f = NULL; }
+            if (s_pc_f) { fclose(s_pc_f); s_pc_f = NULL; }
+            s_prof_live_stop = 0; s_prof_live_run = 0; return 0;
+        }
+        if (ptm) { LARGE_INTEGER due; due.QuadPart = -10LL * s_prof_us; SetWaitableTimer(ptm, &due, 0, NULL, NULL, FALSE); WaitForSingleObject(ptm, 10); }
+        else Sleep(ms);
+        if (g_ps3_prof_hold > 0) continue;   /* WALK_REPLAY: not while the main thread loads the driver's DLLs (stopped inside the loader = deadlock) */
         prof_sample(s_prof_main_h, &s_pt_main, base, lim);
+        if (s_pc_f) { if (s_prof_fifo_h) prof_sample(s_prof_fifo_h, &s_pt_fifo, base, lim); if (s_prof_rf_h) prof_sample(s_prof_rf_h, &s_pt_rf, base, lim);
+            for (int q = 0; q < 6; q++) if (s_prof_cp_h[q]) prof_sample(s_prof_cp_h[q], &s_pt_cp[q], base, lim); }
         if (s_prof_inwait && g_spurs_tw_open_us) prof_sample(s_prof_main_h, &s_pt_mainw, base, lim);   /* v241B */
         if (s_prof_task_h) prof_sample(s_prof_task_h, &s_pt_task, base, lim);   /* v109 */
         if (s_prof_w3_h) prof_sample(s_prof_w3_h, &s_pt_w3, base, lim);         /* v138 */
         if (s_prof_wid >= 0) {                                                  /* v147 PS3_PROF_WID */
             LONG n = s_prof_spu_n; if (n > 96) n = 96;
             for (LONG q = 0; q < n; q++) if (s_prof_spu_wid[q] == s_prof_wid + 1) prof_sample(s_prof_spu_h[q], &s_pt_wid, base, lim);
+            if (s_prof_solo && g_spurs_tw_open_us) {
+                int nb = 0, qs = -1;
+                for (LONG q = 0; q < n; q++) if (s_prof_spu_wid[q] == s_prof_wid + 1) { nb++; qs = (int)q; }
+                if (nb == 1) prof_sample(s_prof_spu_h[qs], &s_pt_solo, base, lim);
+            }
         }
         if (!main_only && s_prof_fifo_h) prof_sample(s_prof_fifo_h, &s_pt_fifo, base, lim);
         if (!main_only && (++tick & 1) == 0) {   /* SPU threads every 2nd tick */
@@ -4570,6 +4850,7 @@ static DWORD WINAPI prof_main_thread(LPVOID p)
             if (s_pt_w3.tot) prof_report(&s_pt_w3, 100);       /* v138 */
             if (s_pt_mainw.tot) prof_report(&s_pt_mainw, 120); /* v241B */
             if (s_pt_wid.tot) prof_report(&s_pt_wid, 100);     /* v147 */
+            if (s_pt_solo.tot) prof_report(&s_pt_solo, 100);
             if (!main_only) {
             prof_report(&s_pt_fifo, 400);
             fprintf(stderr, "[PROF] (%ld SPU kernel/lane threads sampled)\n", (long)s_prof_spu_n);
@@ -4581,11 +4862,63 @@ static DWORD WINAPI prof_main_thread(LPVOID p)
     return 0;
 }
 extern "C" void ps3_hz_set_main(void);   /* v225A rsx_d3d12_backend.c: hitch attribution needs the main guest thread */
+/* local: MAIN_SLOW=<pct> -- the critical-path test for the main guest thread. A helper thread looks every 0.5 ms at
+ * how much CPU the main thread used (QueryThreadCycleTime); outside PPU task waits (g_spurs_tw_open_us == 0: those
+ * are waiting, not work) it owes <pct>% of that, and while it is not in a task wait the helper suspends it for what it
+ * owes. Its own work thus takes about <pct>% longer. If slowing the main thread costs no fps, speeding it up gains
+ * none. [MAIN-SLOW] lines every 10 s: main-thread CPU outside waits and time it was held, per second. */
+static HANDLE s_mslow_h = NULL; static unsigned s_mslow_pct = 0;
+static DWORD WINAPI main_slow_thread(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    ULONG64 last = 0; QueryThreadCycleTime(s_mslow_h, &last);
+    unsigned long long owe = 0, busy = 0, held = 0, t_rep = __rdtsc(), tsc_hz = 0;
+    { LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0); const unsigned long long c0 = __rdtsc();
+      do QueryPerformanceCounter(&q1); while (q1.QuadPart - q0.QuadPart < f.QuadPart / 50);
+      tsc_hz = (__rdtsc() - c0) * (unsigned long long)f.QuadPart / (unsigned long long)(q1.QuadPart - q0.QuadPart); }
+    for (;;) {
+        if (tm) { LARGE_INTEGER due; due.QuadPart = -5000; SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE); WaitForSingleObject(tm, 10); }
+        else Sleep(1);
+        ULONG64 cyc = 0; QueryThreadCycleTime(s_mslow_h, &cyc);
+        const unsigned long long d = cyc - last; last = cyc;
+        if (!g_spurs_tw_open_us) { owe += d * (s_mslow_pct + (unsigned)g_lab_main) / 100u; busy += d; }   /* g_lab_main: LIVE_AB */
+        if (owe > tsc_hz / 20000u && !g_spurs_tw_open_us) {   /* > 50 us owed */
+            if (SuspendThread(s_mslow_h) != (DWORD)-1) {
+                const unsigned long long t0 = __rdtsc(), end = t0 + owe;
+                while (__rdtsc() < end) YieldProcessor();
+                ResumeThread(s_mslow_h);
+                { const unsigned long long h = __rdtsc() - t0; held += h; ps3_lab_add(PS3_LAB_MAIN, h); }
+            }
+            QueryThreadCycleTime(s_mslow_h, &last);
+            owe = 0;
+        }
+        const unsigned long long now = __rdtsc();
+        if (now - t_rep > tsc_hz * 10u) {
+            const double sec = (double)(now - t_rep) / (double)tsc_hz;
+            fprintf(stderr, "[MAIN-SLOW] %u%%: main thread CPU outside task waits %.0f ms/s, held %.0f ms/s (%.0f%%)%c", s_mslow_pct,
+                    busy * 1000.0 / tsc_hz / sec, held * 1000.0 / tsc_hz / sec, busy ? 100.0 * held / busy : 0.0, 10);
+            busy = held = 0; t_rep = now;
+        }
+    }
+    return 0;
+}
 extern "C" void ps3_prof_main_start(void)
 {
     ps3_hz_set_main();
+    s_main_ctx_slot = &g_active_ctx;   /* v247: this thread's TLS slot, read by the sampler (HITCH_ALL) */
+    { const char* ms = getenv("MAIN_SLOW"); const int p = (ms && *ms) ? atoi(ms) : 0;   /* local: MAIN_SLOW */
+      if ((p > 0 || ps3_lab_uses_main()) && DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_mslow_h,
+                                   THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, FALSE, 0)) {
+          s_mslow_pct = (unsigned)p; CreateThread(NULL, 0, main_slow_thread, NULL, 0, NULL);
+          fprintf(stderr, "[MAIN-SLOW] main guest thread slowed by %d%% (outside PPU task waits)%c", p, 10);
+      } }
     const char* e = getenv("PS3_PROF_MAIN");
-    if (!e || !*e || *e == '0') return;
+    if (!e || !*e || *e == '0') {   /* REC key: keep a handle to this thread for a later start; nothing runs */
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_prof_live_main_h,
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+        return;
+    }
     unsigned ms = (unsigned)atoi(e); if (!ms) ms = 1;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_prof_main_h,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
@@ -4593,7 +4926,36 @@ extern "C" void ps3_prof_main_start(void)
     CreateThread(NULL, 0, prof_main_thread, (LPVOID)(uintptr_t)ms, 0, NULL);
     fprintf(stderr, "[PROF] sampling the main guest thread every %u ms (v62)\n", ms);
 }
+/* REC key (rsx_ui_overlay.c): main-thread call chains into <path>, every 1 ms, until ps3_prof_live_stop. Same records as
+ * PS3_PROF_MAIN=1 + PS3_PROF_CHAIN. Returns 0 if the sampler already runs (env) or the main thread is not known yet. */
+extern "C" int ps3_prof_live_start(const char* path, const char* pc_path)
+{
+    if (s_prof_live_run || s_prof_main_h || !s_prof_live_main_h) return 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "[PROF] REC: cannot write %s%c", path, 10); return 0; }
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
+    /* code positions of main / walker / render thread every 1 ms (PS3_PROF_PC records, PS3_FTRACE clock) */
+    s_pc_f = (pc_path && (s_prof_live_fifo_h || s_prof_live_rf_h)) ? fopen(pc_path, "wb") : NULL;
+    if (s_pc_f) { setvbuf(s_pc_f, NULL, _IOFBF, 1 << 20); s_pt_rf.name = "rf";
+        s_prof_fifo_h = s_prof_live_fifo_h; s_prof_rf_h = s_prof_live_rf_h; }
+    s_chain_f = f; s_prof_main_h = s_prof_live_main_h; s_prof_live_stop = 0; s_prof_live_run = 1;
+    HANDLE h = CreateThread(NULL, 0, prof_main_thread, (LPVOID)(uintptr_t)1, 0, NULL);
+    if (!h) { s_prof_live_run = 0; s_prof_main_h = NULL; fclose(f); s_chain_f = NULL;
+        if (s_pc_f) { fclose(s_pc_f); s_pc_f = NULL; } s_prof_fifo_h = NULL; s_prof_rf_h = NULL; return 0; }
+    CloseHandle(h);
+    fprintf(stderr, "[PROF] REC: main-thread call chains every 1 ms -> %s%c", path, 10);
+    return 1;
+}
+extern "C" void ps3_prof_live_stop(void)
+{
+    if (!s_prof_live_run) return;
+    s_prof_live_stop = 1;
+    for (int i = 0; i < 200 && s_prof_live_run; i++) Sleep(5);   /* the sampler closes the files between samples */
+    s_prof_main_h = NULL; s_prof_fifo_h = NULL; s_prof_rf_h = NULL;
+}
 #else
+extern "C" int ps3_prof_live_start(const char* path, const char* pc_path) { (void)path; (void)pc_path; return 0; }
+extern "C" void ps3_prof_live_stop(void) {}
 extern "C" int ps3_host_ncpu(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (int)n : 1; }   /* v242B */
 extern "C" void ps3_thread_prefer_pcores(const char* who, int prio) { (void)who; (void)prio; }
 extern "C" void ps3_thread_pcore_set(const char* who, int want, int prio) { (void)who; (void)want; (void)prio; }
@@ -4611,7 +4973,9 @@ extern "C" void ps3_prof_hitch_timeline(void) {}
  * marker belong to that phase. bit0 flips PS3_SHORT_SLEEP_SPIN (<=50 us usleep: PAUSE spin vs
  * SwitchToThread), bit1 flips SPU_SPIN_BACKOFF, bit2 = SPURS kernel idle spin 2 ms instead of
  * 30 ms, bit3 = main guest thread ABOVE_NORMAL instead of HIGHEST. */
-extern "C" { volatile int g_ab_mask = 0; }
+/* local: ".hotro" = flags every SPU lane reads all the time and nobody writes; in a section of their own so that no
+ * counter shares their cache lines */
+extern "C" { __attribute__((section(".hotro"))) volatile int g_ab_mask = 0; }
 /* Monotonic A/B phase index, separate from the legacy phase mask. Experiments
  * that must not perturb any legacy mask/ABX feature can key off this value. */
 extern "C" { volatile int g_ab_phase = 0; }
@@ -4633,7 +4997,7 @@ extern "C" { int g_v241_vrsel = v241_vrsel_init(); }
  * [ABFPS] lines carry "x 0x.." (tools/abx_analyze.py). The bits are read where they act (cellSpurs.c, spurs_policy.c). */
 /* v137 default (no PS3_ABX_SEQ): 0x15 = compiled job-manager stubs (0x01) + wait boost (0x04) + compiled WWS plugins (0x10)
  * (play136: plugins 26.8 vs 19.0 fps, >50 ms frames 3.7% vs 61%). */
-extern "C" { volatile int g_abx = 0x83F; }   /* v206: + 0x800 hot SPU lanes for SPURS_HOT_WIDS (perf204-206: animation-job wait -25%, +1-2 fps) */   /* v142: + 0x20 eager audio (cellAudio.c) */   /* v138: + 0x02 rc plugin code, + 0x08 less spinning (play137: all three +) */
+extern "C" { __attribute__((section(".hotro"))) volatile int g_abx = 0x83F; }   /* v206: + 0x800 hot SPU lanes for SPURS_HOT_WIDS (perf204-206: animation-job wait -25%, +1-2 fps) */   /* v142: + 0x20 eager audio (cellAudio.c) */   /* v138: + 0x02 rc plugin code, + 0x08 less spinning (play137: all three +) */
 
 #ifdef _WIN32
 static HANDLE s_ab_main_h = NULL;
@@ -4690,6 +5054,12 @@ extern "C" void lv2_syscall(ppu_context* ctx)
           const char* e = getenv("PPU_GUARD_EA");
           if (e && *e) ppu_guard_page((uint32_t)strtoul(e, 0, 16)); } }
     uint64_t num = ctx->gpr[11];
+    /* PS3_FTRACE: time every syscall (usleep polls merged per thread + call site) */
+    struct _FtGuard { ppu_context* c; uint32_t num, lr; uint64_t t0;
+        ~_FtGuard() { if (!t0) return; const uint64_t t1 = ps3_ft_now();
+            if (num == 141) ps3_ft_usleep((uint32_t)c->thread_id, lr, t0, t1);
+            else ps3_ft_span_min(PS3_FT_SYSCALL, (uint32_t)c->thread_id, num, 0, t0, t1); } }
+    _ftg{ ctx, (uint32_t)num, (uint32_t)ctx->lr, PS3_FT_ON() ? ps3_ft_now() : 0 };
     /* Milestone: which lv2 calls this title makes, in first-occurrence order.
      * Formatting the key each time is noise next to the profiler stamp below,
      * which resolves a host return address to a guest function. */
@@ -4980,50 +5350,19 @@ extern "C" void lv2_syscall(ppu_context* ctx)
             LARGE_INTEGER _q0; if (s_tm) QueryPerformanceCounter(&_q0);
             int _handled = lv2_try_syscall(ctx);
             if (s_tm) {
-                enum { TT = 64, TS = 256 };
-                static uint64_t t_acc[TT][TS]; static uint32_t t_cnt[TT][TS]; static uint32_t t_lr[TT][TS];
-                static uint64_t t_lrw[TT][TS];
-                static LARGE_INTEGER s_f; static LONGLONG s_win = 0;
-                if (!s_f.QuadPart) QueryPerformanceFrequency(&s_f);
                 LARGE_INTEGER _q1; QueryPerformanceCounter(&_q1);
-                LONGLONG dt = _q1.QuadPart - _q0.QuadPart;
-                uint32_t tid = (uint32_t)ctx->thread_id;
-                if (tid < TT && num < TS) {
-                    t_acc[tid][num] += (uint64_t)dt; t_cnt[tid][num]++;
-                    if ((uint64_t)dt > t_lrw[tid][num] / 4) { t_lr[tid][num] = (uint32_t)ctx->lr; }
-                    t_lrw[tid][num] += (uint64_t)dt;
+                const uint64_t dt = (uint64_t)(_q1.QuadPart - _q0.QuadPart);
+                const uint32_t tid = (uint32_t)ctx->thread_id;
+                if (tid < TELEM_T && num < TELEM_S) {
+                    TelemCell& c = s_telem[tid][num];
+                    c.acc += dt; c.cnt++;
+                    if (dt > c.lrw / 4) c.lr = (uint32_t)ctx->lr;
+                    c.lrw += dt;
                 }
-                if (!s_win) s_win = _q1.QuadPart;
-                else if (_q1.QuadPart - s_win >= s_f.QuadPart * 10) {
-                    static SRWLOCK s_tl = SRWLOCK_INIT;
-                    if (TryAcquireSRWLockExclusive(&s_tl)) {
-                        double win_ms = (double)(_q1.QuadPart - s_win) * 1000.0 / (double)s_f.QuadPart;
-                        s_win = _q1.QuadPart;
-                        uint64_t tot[TT]; for (int t = 0; t < TT; t++) { tot[t] = 0; for (int n = 0; n < TS; n++) tot[t] += t_acc[t][n]; }
-                        fprintf(stderr, "[TELEM] syscall wait time per guest thread, last %.0f ms:\n", win_ms);
-#ifdef _WIN32
-                        telem_cpu_report(win_ms);
-#endif
-                        for (int r = 0; r < 6; r++) {
-                            int bt = -1; for (int t = 0; t < TT; t++) if (tot[t] && (bt < 0 || tot[t] > tot[bt])) bt = t;
-                            if (bt < 0) break;
-                            char line[512]; int o = snprintf(line, sizeof line, "[TELEM]  tid %2d: %5.1f%% in syscalls:", bt,
-                                100.0 * (double)tot[bt] * 1000.0 / (double)s_f.QuadPart / win_ms);
-                            for (int k = 0; k < 4; k++) {
-                                int bn = -1; for (int n = 0; n < TS; n++) if (t_acc[bt][n] && (bn < 0 || t_acc[bt][n] > t_acc[bt][bn])) bn = n;
-                                if (bn < 0) break;
-                                o += snprintf(line + o, sizeof line - o, " sc%d %.0fms/%u (lr %08X)", bn,
-                                    (double)t_acc[bt][bn] * 1000.0 / (double)s_f.QuadPart, t_cnt[bt][bn], t_lr[bt][bn]);
-                                t_acc[bt][bn] = 0;
-                                if (o >= (int)sizeof line - 64) break;
-                            }
-                            fprintf(stderr, "%s\n", line);
-                            tot[bt] = 0;
-                        }
-                        memset(t_acc, 0, sizeof t_acc); memset(t_cnt, 0, sizeof t_cnt); memset(t_lrw, 0, sizeof t_lrw);
-                        fflush(stderr);
-                        ReleaseSRWLockExclusive(&s_tl);
-                    }
+                static volatile LONG s_started = 0;
+                if (!s_started && !InterlockedExchange(&s_started, 1)) {
+                    HANDLE h = CreateThread(NULL, 0, telem_thread, NULL, 0, NULL);
+                    if (h) CloseHandle(h);
                 }
             }
             if (_handled) {

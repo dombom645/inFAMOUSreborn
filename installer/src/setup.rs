@@ -1,5 +1,5 @@
 //! The setup program's engine: requirement checks and installs, game checks, and the install
-//! worker. No GUI code here; `src/bin/infamous-setup.rs` draws the pages.
+//! worker. No GUI code here; `src/bin/infamous-launch.rs` draws the pages.
 
 use crate::{game, iso, lock, manifest::Manifest, payload, pipeline, toolchain, util};
 use std::io::{BufReader, Read};
@@ -458,13 +458,77 @@ pub fn find_rpcs3() -> Option<PathBuf> {
     None
 }
 
-pub fn default_location(title: &str) -> PathBuf {
+/// Set when `dir` holds an installation of another version of the port (updates from another repository).
+pub fn other_version(dir: &Path, repo: Option<&str>) -> Option<String> {
+    let repo = repo?;
+    let m = Manifest::load(&dir.join("installer").join("infamous.toml")).ok()?;
+    let theirs = m.update_repo.unwrap_or_default();
+    (!theirs.eq_ignore_ascii_case(repo)).then_some(theirs)
+}
+
+/// Why the game must not be installed into `dir`: its files would be overwritten.
+pub fn location_problem(dir: &Path, repo: Option<&str>) -> Option<String> {
+    if dir.join(".git").exists() {
+        return Some("That folder is a git checkout. Choose another folder.".into());
+    }
+    other_version(dir, repo).map(|r| {
+        format!("That folder holds another version of the game (from {r}). Choose another folder.")
+    })
+}
+
+/// `Games\<title> PC`, or a second name if that folder is taken by something else.
+pub fn default_location(title: &str, repo: Option<&str>) -> PathBuf {
+    let d = games_folder().join(format!("{title} PC"));
+    if location_problem(&d, repo).is_some() {
+        return games_folder().join(format!("{title} Tuned"));
+    }
+    d
+}
+
+fn games_folder() -> PathBuf {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".into());
-    PathBuf::from(home)
-        .join("Games")
-        .join(format!("{title} PC"))
+    PathBuf::from(home).join("Games")
+}
+
+fn location_file(title: &str) -> Option<PathBuf> {
+    let base = std::env::var(if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "HOME"
+    })
+    .ok()?;
+    Some(
+        PathBuf::from(base)
+            .join(format!("{title} PC"))
+            .join("location.txt"),
+    )
+}
+
+/// So that a copy of the program outside the install folder (the download) finds the game again.
+pub fn remember_location(title: &str, dir: &Path) {
+    if let Some(p) = location_file(title) {
+        let _ = util::write_file(&p, util::path_str(dir).as_bytes());
+    }
+}
+
+/// The installed game this program belongs to: its own folder, else the last install, else the default folder.
+pub fn installed_location(title: &str, repo: Option<&str>) -> Option<PathBuf> {
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    let last = location_file(title)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| PathBuf::from(s.trim()));
+    if let Some(d) = own.filter(|d| is_installed(d)) {
+        return Some(d);
+    }
+    // Never pick a developer's git checkout or another version by itself: an update would overwrite it.
+    [last, Some(default_location(title, repo))]
+        .into_iter()
+        .flatten()
+        .find(|d| is_installed(d) && location_problem(d, repo).is_none())
 }
 
 /// Space the install needs: the port files, the game (if copied) and the generated code + build.
@@ -476,8 +540,8 @@ pub fn space_needed(payload_bytes: u64, game_bytes: u64) -> u64 {
 // Where the port's files come from
 // ---------------------------------------------------------------------------------------------
 
-/// The packaged setup carries the port inside the .exe; the plain build output
-/// (`installer/target/release/infamous-setup.exe`) uses the checkout it sits in.
+/// The downloaded program carries the port inside the .exe; the copy in an install folder and the plain build
+/// output (`installer/target/release/infamous-launch.exe`) use the folder they sit in.
 #[derive(Clone, Debug)]
 pub enum Source {
     Embedded(PathBuf),
@@ -512,7 +576,7 @@ pub fn find_source(exe: &Path) -> Result<SourceInfo, String> {
         .ancestors()
         .find(|d| d.join("installer").join("infamous.toml").is_file())
         .map(util::absolute)
-        .ok_or("This setup program has no port files inside it, and it is not inside a port checkout.\nUse dist\\inFamous Setup.exe, or build it with `infamous-installer package`.")?;
+        .ok_or("This copy of the program has no port files inside it, and it is not in an install folder.\nDownload it again from the project page.")?;
     let manifest =
         Manifest::load(&root.join("installer").join("infamous.toml")).map_err(|e| e.to_string())?;
     if lock::Lock::load(&root.join("installer").join("generated.lock"))
@@ -522,13 +586,13 @@ pub fn find_source(exe: &Path) -> Result<SourceInfo, String> {
         return Err("This checkout has no patch set yet (installer/generated.lock). Run `infamous-installer make-patches` first.".into());
     }
     let ext = if cfg!(windows) { ".exe" } else { "" };
-    let cli = dir.join(format!("infamous-installer{ext}"));
-    let launcher = dir.join(format!("infamous-launch{ext}"));
-    for p in [&cli, &launcher] {
-        if !p.is_file() {
-            return Err(format!("{} is missing. Build everything with `cargo build --release` in the installer folder.", p.display()));
-        }
-    }
+    // Next to this program (cargo's output, installer/bin), or where an install has it.
+    let cli = [dir.clone(), root.join("installer")]
+        .iter()
+        .map(|d| d.join(format!("infamous-installer{ext}")))
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("infamous-installer{ext} is missing. Build everything with `cargo build --release` in the installer folder."))?;
+    let launcher = exe.to_path_buf();
     let skip: Vec<String> = manifest.link_name.iter().cloned().collect();
     let files = pipeline::export_files(&manifest, &root, &skip).map_err(|e| e.to_string())?;
     let bytes = files
@@ -662,7 +726,6 @@ impl Installer {
     pub fn start_update(
         location: PathBuf,
         game_title: String,
-        start_menu: bool,
         source: Source,
         update_repo: Option<String>,
         update_branch: String,
@@ -679,7 +742,6 @@ impl Installer {
             let r = run_update(
                 &location,
                 &game_title,
-                start_menu,
                 &source,
                 update_repo.as_deref(),
                 &update_branch,
@@ -784,7 +846,6 @@ pub fn check_update(
 fn run_update(
     dir: &Path,
     game_title: &str,
-    start_menu: bool,
     source: &Source,
     update_repo: Option<&str>,
     update_branch: &str,
@@ -836,32 +897,7 @@ fn run_update(
     }
     cmd.arg("--branch").arg(update_branch);
     run_cli(cmd, dir, p, child, &stopped, &set, &log)?;
-    if start_menu {
-        add_update_shortcut(dir, game_title, &log);
-    }
     Ok(())
-}
-
-/// Start menu: "Update <game>" -> the installation's `Update <game>.cmd`.
-fn add_update_shortcut(dir: &Path, game_title: &str, log: &dyn Fn(String)) {
-    let script = dir.join(format!("Update {game_title}.cmd"));
-    if !script.is_file() {
-        return;
-    }
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let icon = dir.join(format!("{game_title}{ext}"));
-    if let Some(d) = shell_folder("Programs") {
-        let l = d.join(format!("Update {game_title}.lnk"));
-        match make_shortcut_icon(
-            &l,
-            &script,
-            dir,
-            if icon.is_file() { &icon } else { &script },
-        ) {
-            Ok(()) => log(format!("Shortcut: {}", l.display())),
-            Err(e) => log(format!("Could not create {}: {e}", l.display())),
-        }
-    }
 }
 
 fn kill_tree(pid: u32) {
@@ -1010,9 +1046,6 @@ fn install(
             Ok(()) => log(format!("Shortcut: {}", l.display())),
             Err(e) => log(format!("Could not create {}: {e}", l.display())),
         }
-    }
-    if o.start_menu {
-        add_update_shortcut(&o.location, &o.game_title, &log);
     }
     Ok(())
 }
@@ -1210,14 +1243,10 @@ fn shell_folder(name: &str) -> Option<PathBuf> {
 }
 
 fn make_shortcut(lnk: &Path, target: &Path, cwd: &Path) -> Result<(), String> {
-    make_shortcut_icon(lnk, target, cwd, target)
-}
-
-fn make_shortcut_icon(lnk: &Path, target: &Path, cwd: &Path, icon: &Path) -> Result<(), String> {
     let q = |p: &Path| util::path_str(p).replace('\'', "''");
     let ps = format!(
         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.IconLocation = '{},0'; $s.Save()",
-        q(lnk), q(target), q(cwd), q(icon)
+        q(lnk), q(target), q(cwd), q(target)
     );
     let st = hide(Command::new("powershell").args([
         "-NoProfile",
@@ -1254,6 +1283,29 @@ pub fn open_url(u: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_that_must_not_be_overwritten() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("location-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("installer")).unwrap();
+        assert!(location_problem(&root, Some("a/b")).is_none());
+        let ours =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("infamous.toml"))
+                .unwrap();
+        std::fs::write(root.join("installer/infamous.toml"), ours).unwrap();
+        let repo = Manifest::load(&root.join("installer/infamous.toml"))
+            .unwrap()
+            .update_repo
+            .unwrap();
+        assert!(location_problem(&root, Some(&repo)).is_none());
+        assert!(location_problem(&root, Some("someone/else")).is_some());
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        assert!(location_problem(&root, Some(&repo)).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn phases() {

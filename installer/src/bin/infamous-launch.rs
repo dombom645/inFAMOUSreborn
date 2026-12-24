@@ -1,25 +1,1750 @@
-//! `inFamous.exe`: the launcher. A plain native Windows options dialog with the game's settings (the
-//! same ones as the in-game Settings menu, pause menu > Settings). Play writes them to `settings.ini` and starts the game
-//! the way `installer/launch.txt` says, without a console window.
+//! `inFamous.exe`: one program for everything. Without an installed game it installs it (Welcome, Requirements,
+//! Your game, Install location, Installing); with one it is the launcher (Play, Settings, Updates).
+//! The work itself is in `infamous_installer::setup` and `infamous_installer::launch`.
 //!
-//! `inFamous.exe --play` skips the window and starts the game straight away (the old behaviour).
-//!
-//! Dev builds (infamous-recomp/play_pgo.cmd): `infamous-launch.exe --settings-only --cwd <dir> --exe <game exe>`
-//! shows the same window, saves `<dir>/settings.ini` and exits 0 on Play (the script then starts the
-//! game itself), or exits 1 when the window is closed. Defaults come from the calling script's environment.
+//! `inFamous.exe --play` starts the game straight away, without a window.
+//! Dev builds: `infamous-launch.exe --settings-only --cwd <dir> --exe <game exe>` shows the settings, saves
+//! `<dir>/settings.ini` and exits 0 on Play (the script starts the game itself), or 1 when the window is closed.
 #![cfg_attr(windows, windows_subsystem = "windows")]
-#![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::BTreeMap;
+use eframe::egui::{self, Color32, RichText, Stroke};
+use infamous_installer::{icon as app_icon, launch, setup, util};
+use setup::{Check, GameInfo, GameProblem, GameSource, Installer, UpdateInfo};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
-#[cfg_attr(not(windows), allow(dead_code))]
-const REPO_URL: &str = "https://github.com/whompay/inFAMOUSreborn";
-#[cfg_attr(not(windows), allow(dead_code))]
-const REPO_TEXT: &str = "github.com/whompay/inFAMOUSreborn";
+// ---- look ------------------------------------------------------------------------------------
 
-// ---- launch.txt ------------------------------------------------------------------------------
+const BG: Color32 = Color32::from_rgb(0x10, 0x13, 0x19);
+const SIDE: Color32 = Color32::from_rgb(0x0A, 0x0C, 0x10);
+const CARD: Color32 = Color32::from_rgb(0x18, 0x1D, 0x25);
+const CARD_EDGE: Color32 = Color32::from_rgb(0x26, 0x2D, 0x38);
+const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEC, 0xF1);
+const MUTED: Color32 = Color32::from_rgb(0x8B, 0x95, 0xA3);
+const ACCENT: Color32 = Color32::from_rgb(0x3D, 0xA9, 0xFC);
+const ACCENT_HI: Color32 = Color32::from_rgb(0x6C, 0xC0, 0xFF);
+const OK: Color32 = Color32::from_rgb(0x3F, 0xB9, 0x50);
+const WARN: Color32 = Color32::from_rgb(0xE3, 0xA0, 0x08);
+const BAD: Color32 = Color32::from_rgb(0xF8, 0x51, 0x49);
+
+fn style(ctx: &egui::Context) {
+    let mut s = (*ctx.style()).clone();
+    use egui::{FontFamily::Proportional, FontId, TextStyle};
+    s.text_styles = [
+        (TextStyle::Heading, FontId::new(26.0, Proportional)),
+        (TextStyle::Body, FontId::new(15.0, Proportional)),
+        (TextStyle::Button, FontId::new(15.0, Proportional)),
+        (TextStyle::Small, FontId::new(12.5, Proportional)),
+        (
+            TextStyle::Monospace,
+            FontId::new(12.5, egui::FontFamily::Monospace),
+        ),
+    ]
+    .into();
+    s.spacing.item_spacing = egui::vec2(10.0, 10.0);
+    s.spacing.button_padding = egui::vec2(16.0, 8.0);
+    s.spacing.interact_size.y = 32.0;
+    let mut v = egui::Visuals::dark();
+    v.override_text_color = Some(TEXT);
+    v.panel_fill = BG;
+    v.window_fill = BG;
+    v.extreme_bg_color = Color32::from_rgb(0x0C, 0x0F, 0x14);
+    v.faint_bg_color = CARD;
+    v.hyperlink_color = ACCENT_HI;
+    v.selection.bg_fill = ACCENT.linear_multiply(0.6);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT_HI);
+    let r = egui::Rounding::same(7.0);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.rounding = r;
+    }
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x22, 0x28, 0x32);
+    v.widgets.inactive.bg_fill = Color32::from_rgb(0x22, 0x28, 0x32);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, CARD_EDGE);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2B, 0x33, 0x40);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x2B, 0x33, 0x40);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7));
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(0x33, 0x3C, 0x4A);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, CARD_EDGE);
+    v.widgets.active.fg_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    s.visuals = v;
+    // Windows in light mode would otherwise swap in egui's light theme.
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_style_of(egui::Theme::Dark, s.clone());
+    ctx.set_style_of(egui::Theme::Light, s);
+}
+
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(text)
+            .color(Color32::from_rgb(0x05, 0x10, 0x1C))
+            .strong()
+            .size(15.5),
+    )
+    .fill(ACCENT)
+    .min_size(egui::vec2(120.0, 38.0))
+    .rounding(8.0_f32)
+}
+
+fn secondary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).size(15.0))
+        .min_size(egui::vec2(100.0, 38.0))
+        .rounding(8.0_f32)
+}
+
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::none()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, CARD_EDGE))
+        .rounding(10.0_f32)
+        .inner_margin(egui::Margin::symmetric(18.0, 14.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Ok,
+    Bad,
+    Warn,
+    Busy,
+    Dot,
+}
+
+fn icon(ui: &mut egui::Ui, kind: Icon) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    match kind {
+        Icon::Busy => {
+            egui::Spinner::new()
+                .size(18.0)
+                .color(ACCENT)
+                .paint_at(ui, rect.shrink(2.0));
+        }
+        Icon::Ok => {
+            p.circle_filled(c, 10.0, OK);
+            let s = Stroke::new(2.4_f32, Color32::WHITE);
+            p.line_segment([c + egui::vec2(-4.5, 0.5), c + egui::vec2(-1.2, 3.8)], s);
+            p.line_segment([c + egui::vec2(-1.2, 3.8), c + egui::vec2(5.0, -3.5)], s);
+        }
+        Icon::Bad => {
+            p.circle_filled(c, 10.0, BAD);
+            let s = Stroke::new(2.4_f32, Color32::WHITE);
+            p.line_segment([c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)], s);
+            p.line_segment([c + egui::vec2(4.0, -4.0), c + egui::vec2(-4.0, 4.0)], s);
+        }
+        Icon::Warn => {
+            p.circle_filled(c, 10.0, WARN);
+            let s = Stroke::new(2.6_f32, Color32::from_rgb(0x20, 0x16, 0x00));
+            p.line_segment([c + egui::vec2(0.0, -5.0), c + egui::vec2(0.0, 1.5)], s);
+            p.circle_filled(
+                c + egui::vec2(0.0, 5.0),
+                1.5,
+                Color32::from_rgb(0x20, 0x16, 0x00),
+            );
+        }
+        Icon::Dot => {
+            p.circle_stroke(c, 9.0, Stroke::new(1.5_f32, MUTED));
+        }
+    }
+}
+
+/// The zig-zag bolt, in a `size` box at `origin`.
+fn bolt_points(origin: egui::Pos2, size: f32) -> Vec<egui::Pos2> {
+    [(0.64, 0.04), (0.28, 0.52), (0.62, 0.47), (0.34, 0.96)]
+        .iter()
+        .map(|&(x, y)| origin + egui::vec2(x * size, y * size))
+        .collect()
+}
+
+fn window_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: app_icon::bolt_rgba(64),
+        width: 64,
+        height: 64,
+    }
+}
+
+// ---- state -----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Page {
+    // the launcher
+    Home,
+    Settings,
+    Manage,
+    // installing
+    Welcome,
+    Requirements,
+    Game,
+    Location,
+    Installing,
+}
+
+const MENU: [(Page, &str); 3] = [
+    (Page::Home, "Play"),
+    (Page::Settings, "Settings"),
+    (Page::Manage, "Updates"),
+];
+
+const PAGES: [(Page, &str); 5] = [
+    (Page::Welcome, "Welcome"),
+    (Page::Requirements, "Requirements"),
+    (Page::Game, "Your game"),
+    (Page::Location, "Install location"),
+    (Page::Installing, "Installing"),
+];
+
+#[derive(Clone)]
+enum GameState {
+    None,
+    Checking,
+    Ok(GameInfo),
+    Problem(GameProblem),
+}
+
+#[derive(Clone)]
+enum UpdState {
+    Checking,
+    Done(Result<UpdateInfo, String>),
+}
+
+struct Reqs {
+    python: Check,
+    tools: Check,
+    log: Vec<String>,
+}
+
+struct App {
+    page: Page,
+    source: Option<setup::Source>,
+    payload_bytes: u64,
+    load_error: Option<String>,
+    title: String,
+    title_ids: Vec<String>,
+    link_name: String,
+    update_repo: Option<String>,
+    update_branch: String,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+
+    reqs: Arc<Mutex<Reqs>>,
+    show_req_log: bool,
+
+    game: Option<GameSource>,
+    game_state: Arc<Mutex<(u64, GameState)>>,
+    game_gen: u64,
+    rpcs3: Option<PathBuf>,
+    rpcs3_searched: bool,
+
+    location: String,
+    desktop: bool,
+    start_menu: bool,
+
+    installer: Option<Installer>,
+    show_log: bool,
+    confirm_cancel: bool,
+
+    /// An existing installation found at the default location (or picked), offered for updating.
+    existing: Option<PathBuf>,
+    upd: Arc<Mutex<(u64, UpdState)>>,
+    upd_gen: u64,
+    updating: bool,
+    repairing: bool,
+
+    /// The installed game this window starts, and its settings.
+    home: Option<PathBuf>,
+    game_settings: Option<launch::State>,
+    features: Arc<Mutex<Option<launch::Features>>>,
+    home_error: Option<String>,
+    /// Shown under the title once after an install, update or repair.
+    notice: Option<String>,
+    settings_only: bool,
+}
+
+/// What the program was started for.
+enum Start {
+    /// The launcher if a game is installed, else the installer.
+    Normal,
+    /// `--settings-only`
+    Settings(launch::Launch),
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
+        style(&cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let setup_exe = std::env::current_exe().unwrap_or_default();
+        let mut app = App {
+            page: Page::Welcome,
+            source: None,
+            payload_bytes: 0,
+            load_error: None,
+            title: "inFamous".into(),
+            title_ids: vec!["BCES00220".into()],
+            link_name: "Infamous (Europe) (Fr,De,Es,It,Nl)".into(),
+            update_repo: None,
+            update_branch: "main".into(),
+            repaint,
+            reqs: Arc::new(Mutex::new(Reqs {
+                python: Check::Unknown,
+                tools: Check::Unknown,
+                log: Vec::new(),
+            })),
+            show_req_log: false,
+            game: None,
+            game_state: Arc::new(Mutex::new((0, GameState::None))),
+            game_gen: 0,
+            rpcs3: None,
+            rpcs3_searched: false,
+            location: String::new(),
+            desktop: true,
+            start_menu: true,
+            installer: None,
+            show_log: false,
+            confirm_cancel: false,
+            existing: None,
+            upd: Arc::new(Mutex::new((0, UpdState::Checking))),
+            upd_gen: 0,
+            updating: false,
+            repairing: false,
+            home: None,
+            game_settings: None,
+            features: Arc::new(Mutex::new(None)),
+            home_error: None,
+            notice: None,
+            settings_only: false,
+        };
+        if let Start::Settings(l) = start {
+            app.settings_only = true;
+            app.set_launch(l);
+            app.page = Page::Settings;
+            return app;
+        }
+        match setup::find_source(&setup_exe) {
+            Ok(info) => {
+                app.payload_bytes = info.bytes;
+                app.title = info.manifest.game_title.clone();
+                app.title_ids = info.manifest.title_ids.clone();
+                app.update_repo = info.manifest.update_repo.clone();
+                app.update_branch = info.manifest.update_branch.clone();
+                if let Some(l) = info.manifest.link_name.clone() {
+                    app.link_name = l;
+                }
+                app.source = Some(info.source);
+            }
+            Err(e) => app.load_error = Some(e),
+        }
+        app.location = util::path_str(&setup::default_location(
+            &app.title,
+            app.update_repo.as_deref(),
+        ));
+        app.check_reqs();
+        if let Some(dir) = setup::installed_location(&app.title, app.update_repo.as_deref()) {
+            app.open_home(dir);
+        }
+        // For screenshots / testing: open on a given page.
+        if let Ok(pg) = std::env::var("INFAMOUS_SETUP_PAGE") {
+            app.page = match pg.as_str() {
+                "home" => Page::Home,
+                "settings" => Page::Settings,
+                "manage" => Page::Manage,
+                "requirements" => Page::Requirements,
+                "game" => Page::Game,
+                "location" => Page::Location,
+                _ => Page::Welcome,
+            };
+            if let Ok(g) = std::env::var("INFAMOUS_SETUP_GAME") {
+                let p = PathBuf::from(g);
+                app.set_game(if p.is_dir() {
+                    GameSource::Folder(p)
+                } else {
+                    GameSource::Iso { path: p, key: None }
+                });
+            }
+        }
+        app
+    }
+
+    /// Show the launcher for the game installed in `dir`.
+    fn open_home(&mut self, dir: PathBuf) {
+        self.location = util::path_str(&dir);
+        self.home_error = None;
+        self.game_settings = None;
+        match launch::Launch::load(&dir) {
+            Ok(l) if l.exe.is_file() => self.set_launch(l),
+            Ok(l) => self.home_error = Some(format!("{} is missing.", l.exe.display())),
+            Err(e) => self.home_error = Some(e),
+        }
+        self.find_existing(dir.clone());
+        self.home = Some(dir);
+        self.updating = false;
+        self.page = Page::Home;
+    }
+
+    fn set_launch(&mut self, l: launch::Launch) {
+        let (exe, cache) = (l.exe.clone(), l.cache_path());
+        let st = launch::State::new(l);
+        *self.features.lock().unwrap() = None;
+        if st.features.is_none() {
+            // Which upscalers this build has is only known after a look through the game's exe.
+            let (out, rp) = (self.features.clone(), self.repaint.clone());
+            std::thread::spawn(move || {
+                let f = launch::scan_features(&exe, &cache);
+                *out.lock().unwrap() = Some(f);
+                rp();
+            });
+        }
+        self.game_settings = Some(st);
+    }
+
+    fn play(&mut self, ctx: &egui::Context) {
+        let Some(s) = &mut self.game_settings else {
+            return;
+        };
+        match s.play() {
+            Ok(()) if self.settings_only => std::process::exit(0),
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.home_error = Some(e),
+        }
+    }
+
+    /// Run the installer over the existing install again: it checks every file and redoes what is missing.
+    fn repair(&mut self) {
+        let (Some(dir), Some(source)) = (self.home.clone(), self.source.clone()) else {
+            return;
+        };
+        let opts = setup::InstallOpts {
+            source,
+            game: GameSource::Folder(dir.join(&self.link_name)),
+            location: dir,
+            rpcs3: setup::find_rpcs3(),
+            desktop_shortcut: false,
+            start_menu: false,
+            game_title: self.title.clone(),
+            link_name: self.link_name.clone(),
+        };
+        self.installer = Some(Installer::start(opts, self.repaint.clone()));
+        self.repairing = true;
+        self.updating = false;
+        self.confirm_cancel = false;
+        self.show_log = false;
+        self.page = Page::Installing;
+    }
+
+    /// Remember `dir` if it holds an installation and ask its installer whether GitHub has an update.
+    fn find_existing(&mut self, dir: PathBuf) -> bool {
+        if !setup::is_installed(&dir) {
+            return false;
+        }
+        self.existing = Some(dir.clone());
+        self.upd_gen += 1;
+        let gen = self.upd_gen;
+        *self.upd.lock().unwrap() = (gen, UpdState::Checking);
+        let (st, repaint) = (self.upd.clone(), self.repaint.clone());
+        let update_repo = self.update_repo.clone();
+        let update_branch = self.update_branch.clone();
+        std::thread::spawn(move || {
+            let r = setup::check_update(&dir, update_repo.as_deref(), &update_branch);
+            let mut g = st.lock().unwrap();
+            if g.0 == gen {
+                g.1 = UpdState::Done(r);
+            }
+            drop(g);
+            repaint();
+        });
+        true
+    }
+
+    fn start_update(&mut self) {
+        let Some(dir) = self.existing.clone() else {
+            return;
+        };
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        self.location = util::path_str(&dir);
+        self.installer = Some(Installer::start_update(
+            dir,
+            self.title.clone(),
+            source,
+            self.update_repo.clone(),
+            self.update_branch.clone(),
+            self.repaint.clone(),
+        ));
+        self.updating = true;
+        self.repairing = false;
+        self.confirm_cancel = false;
+        self.show_log = false;
+        self.page = Page::Installing;
+    }
+
+    fn update_card(&mut self, ui: &mut egui::Ui) {
+        let Some(dir) = self.existing.clone() else {
+            return;
+        };
+        let st = self.upd.lock().unwrap().1.clone();
+        let mut do_update = false;
+        let mut recheck = false;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                icon(
+                    ui,
+                    match &st {
+                        UpdState::Checking => Icon::Busy,
+                        UpdState::Done(Ok(i)) if i.available => Icon::Warn,
+                        UpdState::Done(Ok(_)) => Icon::Ok,
+                        UpdState::Done(Err(_)) => Icon::Bad,
+                    },
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "{} is installed in {}",
+                            self.title,
+                            util::path_str(&dir)
+                        ))
+                        .strong(),
+                    );
+                    let (text, color) = match &st {
+                        UpdState::Checking => {
+                            ("Checking GitHub for a newer version...".to_string(), MUTED)
+                        }
+                        UpdState::Done(Ok(i)) if i.available && i.files > 0 => (
+                            format!(
+                                "An update is available (version {}): {} changed file(s), {}.",
+                                i.version,
+                                i.files,
+                                util::human_bytes(i.bytes)
+                            ),
+                            ACCENT_HI,
+                        ),
+                        UpdState::Done(Ok(i)) if i.available => (
+                            "The last update did not finish; Update finishes it.".to_string(),
+                            ACCENT_HI,
+                        ),
+                        UpdState::Done(Ok(i)) => {
+                            (format!("Up to date (version {}).", i.version), OK)
+                        }
+                        UpdState::Done(Err(e)) => (e.clone(), BAD),
+                    };
+                    ui.label(RichText::new(text).small().color(color));
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can = !matches!(st, UpdState::Checking);
+                if ui.add_enabled(can, primary("Update now")).on_hover_text("Download only the files that changed on GitHub, then rebuild what they affect.").clicked() {
+                    do_update = true;
+                }
+                if ui.add_enabled(can, secondary("Check again")).clicked() {
+                    recheck = true;
+                }
+            });
+        });
+        if do_update {
+            self.start_update();
+        } else if recheck {
+            self.find_existing(dir);
+        }
+    }
+
+    fn check_reqs(&self) {
+        {
+            let mut r = self.reqs.lock().unwrap();
+            r.python = Check::Checking;
+            r.tools = Check::Checking;
+        }
+        let (reqs, rp) = (self.reqs.clone(), self.repaint.clone());
+        std::thread::spawn(move || {
+            setup::refresh_path();
+            let py = setup::check_python();
+            reqs.lock().unwrap().python = py;
+            rp();
+            let t = setup::check_build_tools();
+            reqs.lock().unwrap().tools = t;
+            rp();
+        });
+    }
+
+    fn install_req(&self, python: bool) {
+        {
+            let mut r = self.reqs.lock().unwrap();
+            let msg = if python {
+                "Installing Python..."
+            } else {
+                "Installing the C++ build tools (a few GB; this can take a while)..."
+            };
+            if python {
+                r.python = Check::Installing(msg.into());
+            } else {
+                r.tools = Check::Installing(msg.into());
+            }
+        }
+        let (reqs, rp) = (self.reqs.clone(), self.repaint.clone());
+        std::thread::spawn(move || {
+            let log = {
+                let reqs = reqs.clone();
+                let rp = rp.clone();
+                move |l: String| {
+                    reqs.lock().unwrap().log.push(l);
+                    rp();
+                }
+            };
+            let r = if python {
+                setup::install_python(&log)
+            } else {
+                setup::install_build_tools(&log)
+            };
+            let state = match r {
+                Ok(()) => {
+                    if python {
+                        setup::check_python()
+                    } else {
+                        setup::check_build_tools()
+                    }
+                }
+                Err(e) => Check::Missing(e),
+            };
+            let mut g = reqs.lock().unwrap();
+            if python {
+                g.python = state;
+            } else {
+                g.tools = state;
+            }
+            drop(g);
+            rp();
+        });
+    }
+
+    fn set_game(&mut self, src: GameSource) {
+        self.game = Some(src.clone());
+        self.game_gen += 1;
+        let gen = self.game_gen;
+        *self.game_state.lock().unwrap() = (gen, GameState::Checking);
+        let (st, rp, ids) = (
+            self.game_state.clone(),
+            self.repaint.clone(),
+            self.title_ids.clone(),
+        );
+        std::thread::spawn(move || {
+            let r = match setup::check_game(&src, &ids) {
+                Ok(i) => GameState::Ok(i),
+                Err(p) => GameState::Problem(p),
+            };
+            let mut g = st.lock().unwrap();
+            if g.0 == gen {
+                g.1 = r;
+            }
+            drop(g);
+            rp();
+        });
+    }
+
+    fn game_info(&self) -> Option<GameInfo> {
+        match &self.game_state.lock().unwrap().1 {
+            GameState::Ok(i) => Some(i.clone()),
+            _ => None,
+        }
+    }
+
+    fn location_problem(&self) -> Option<String> {
+        let dir = Path::new(self.location.trim());
+        setup::location_problem(dir, self.update_repo.as_deref())
+    }
+
+    fn can_continue(&self) -> bool {
+        match self.page {
+            Page::Welcome => self.load_error.is_none(),
+            Page::Requirements => {
+                let r = self.reqs.lock().unwrap();
+                matches!(r.python, Check::Ok(_)) && matches!(r.tools, Check::Ok(_))
+            }
+            Page::Game => match self.game_info() {
+                Some(i) => {
+                    !i.needs_rpcs3 || self.rpcs3.as_ref().map(|p| p.is_file()).unwrap_or(false)
+                }
+                None => false,
+            },
+            Page::Location => !self.location.trim().is_empty() && self.location_problem().is_none(),
+            _ => false,
+        }
+    }
+
+    fn start_install(&mut self) {
+        let (Some(game), Some(source)) = (self.game.clone(), self.source.clone()) else {
+            return;
+        };
+        let needs = self.game_info().map(|i| i.needs_rpcs3).unwrap_or(true);
+        let opts = setup::InstallOpts {
+            source,
+            location: PathBuf::from(self.location.trim()),
+            game,
+            rpcs3: if needs { self.rpcs3.clone() } else { None },
+            desktop_shortcut: self.desktop,
+            start_menu: self.start_menu,
+            game_title: self.title.clone(),
+            link_name: self.link_name.clone(),
+        };
+        self.installer = Some(Installer::start(opts, self.repaint.clone()));
+        self.repairing = false;
+        self.updating = false;
+        self.confirm_cancel = false;
+        self.page = Page::Installing;
+    }
+
+    // ---- pages ---------------------------------------------------------------------------
+
+    fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(title).heading().strong());
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).color(MUTED));
+            }
+        });
+        ui.add_space(12.0);
+    }
+
+    fn page_welcome(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            &format!("Welcome to {} for PC", self.title),
+            "The game is not installed yet. This program builds the PC version from your own copy of it, and starts it from then on.",
+        );
+        if let Some(e) = &self.load_error {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icon(ui, Icon::Bad);
+                    ui.vertical(|ui| ui.label(RichText::new(e).color(BAD)));
+                });
+            });
+            return;
+        }
+        card(ui, |ui| {
+            ui.label(RichText::new("You will need").strong());
+            for (t, d) in [
+                ("Your game", format!("A disc image (.iso) or game folder of {}, European release ({}).", self.title, self.title_ids.join(", "))),
+                ("Disk space", format!("About {} free.", util::human_bytes(setup::space_needed(self.payload_bytes, 12 << 30)))),
+                ("Time", "The first build takes roughly 10 to 30 minutes, depending on your PC. It runs on its own.".into()),
+            ] {
+                ui.horizontal(|ui| {
+                    icon(ui, Icon::Dot);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(t).strong());
+                        ui.label(RichText::new(d).color(MUTED));
+                    });
+                });
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("No game files are included in this program. Everything is made from your disc on your PC.").small().color(MUTED));
+    }
+
+    fn page_requirements(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Requirements",
+            "The game is compiled on your PC, so it needs these free tools.",
+        );
+        let (python, tools, nlog) = {
+            let r = self.reqs.lock().unwrap();
+            (r.python.clone(), r.tools.clone(), r.log.len())
+        };
+        let busy = matches!(python, Check::Installing(_)) || matches!(tools, Check::Installing(_));
+        let mut install = None;
+        for (i, (name, what, c)) in [
+            (
+                "Python 3",
+                "Runs the tools that rebuild the game code.",
+                &python,
+            ),
+            (
+                "Visual Studio Build Tools + Clang",
+                "The C++ compiler. A free download from Microsoft (several GB).",
+                &tools,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icon(
+                        ui,
+                        match c {
+                            Check::Ok(_) => Icon::Ok,
+                            Check::Missing(_) => Icon::Bad,
+                            _ => Icon::Busy,
+                        },
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(name).strong());
+                            if let Check::Missing(_) = c {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add_enabled(!busy, primary("Install")).clicked() {
+                                            install = Some(i == 0);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                        let (txt, col) = match c {
+                            Check::Ok(s) => (s.clone(), MUTED),
+                            Check::Missing(s) => (format!("Not found. {}\n{s}", what), WARN),
+                            Check::Installing(s) => (s.clone(), ACCENT_HI),
+                            Check::Checking | Check::Unknown => ("Checking...".into(), MUTED),
+                        };
+                        ui.label(RichText::new(txt).small().color(col));
+                    });
+                });
+            });
+        }
+        if let Some(py) = install {
+            self.install_req(py);
+        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, secondary("Check again")).clicked() {
+                self.check_reqs();
+            }
+            if nlog > 0
+                && ui
+                    .add(secondary(if self.show_req_log {
+                        "Hide details"
+                    } else {
+                        "Show details"
+                    }))
+                    .clicked()
+            {
+                self.show_req_log = !self.show_req_log;
+            }
+        });
+        if self.show_req_log {
+            let log = self.reqs.lock().unwrap().log.join("\n");
+            log_box(ui, &log, 150.0);
+        }
+    }
+
+    fn page_game(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Your game",
+            &format!(
+                "Choose your {} disc image, or a folder with the game's files.",
+                self.title
+            ),
+        );
+        ui.horizontal(|ui| {
+            if ui.add(primary("Choose disc image (.iso)...")).clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_title("Choose your disc image")
+                    .add_filter("PS3 disc image", &["iso", "ISO"])
+                    .pick_file()
+                {
+                    self.set_game(GameSource::Iso { path: p, key: None });
+                }
+            }
+            if ui.add(secondary("Use a game folder...")).clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_title("Choose the folder that contains PS3_GAME")
+                    .pick_folder()
+                {
+                    self.set_game(GameSource::Folder(p));
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let state = self.game_state.lock().unwrap().1.clone();
+        let Some(src) = self.game.clone() else {
+            ui.label(RichText::new("Disc images from Redump that come with a .dkey file work too: keep the .dkey next to the .iso.").small().color(MUTED));
+            return;
+        };
+        let shown = match &src {
+            GameSource::Iso { path, .. } => path.clone(),
+            GameSource::Folder(p) => p.clone(),
+        };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                icon(
+                    ui,
+                    match &state {
+                        GameState::Ok(_) => Icon::Ok,
+                        GameState::Checking | GameState::None => Icon::Busy,
+                        GameState::Problem(GameProblem::NeedsKey) => Icon::Warn,
+                        GameState::Problem(_) => Icon::Bad,
+                    },
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    match &state {
+                        GameState::Ok(i) => {
+                            ui.label(
+                                RichText::new(format!("{}  ·  {}", i.title, i.title_id)).strong(),
+                            );
+                        }
+                        GameState::Checking | GameState::None => {
+                            ui.label(RichText::new("Checking...").strong());
+                        }
+                        GameState::Problem(p) => {
+                            ui.label(RichText::new(p.to_string()).strong().color(
+                                if matches!(p, GameProblem::NeedsKey) {
+                                    WARN
+                                } else {
+                                    BAD
+                                },
+                            ));
+                        }
+                    }
+                    let mut sub = util::path_str(&shown);
+                    if let GameState::Ok(i) = &state {
+                        if i.copy_bytes > 0 {
+                            sub.push_str(&format!(
+                                "\n{} of game files",
+                                util::human_bytes(i.copy_bytes)
+                            ));
+                        }
+                        if i.encrypted {
+                            sub.push_str("  ·  encrypted disc image, disc key OK");
+                        }
+                    }
+                    ui.label(RichText::new(sub).small().color(MUTED));
+                });
+            });
+            if let (
+                GameState::Problem(GameProblem::NeedsKey | GameProblem::BadKey),
+                GameSource::Iso { path, .. },
+            ) = (&state, &src)
+            {
+                ui.add_space(4.0);
+                if ui.add(primary("Choose disc key (.dkey)...")).clicked() {
+                    let mut d = rfd::FileDialog::new()
+                        .set_title("Choose the disc key for this image")
+                        .add_filter("Disc key", &["dkey", "key", "txt"]);
+                    if let Some(dir) = path.parent() {
+                        d = d.set_directory(dir);
+                    }
+                    if let Some(k) = d.pick_file() {
+                        self.set_game(GameSource::Iso {
+                            path: path.clone(),
+                            key: Some(k),
+                        });
+                    }
+                }
+            }
+        });
+
+        if let GameState::Ok(i) = &state {
+            if i.needs_rpcs3 {
+                if !self.rpcs3_searched {
+                    self.rpcs3_searched = true;
+                    if self.rpcs3.is_none() {
+                        self.rpcs3 = setup::find_rpcs3();
+                    }
+                }
+                ui.add_space(4.0);
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let found = self.rpcs3.as_ref().map(|p| p.is_file()).unwrap_or(false);
+                        icon(ui, if found { Icon::Ok } else { Icon::Warn });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("RPCS3").strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !found && ui.add(secondary("Download RPCS3")).clicked() {
+                                        setup::open_url("https://rpcs3.net/download");
+                                    }
+                                    if ui.add(if found { secondary("Change...") } else { primary("Locate rpcs3.exe...") }).clicked() {
+                                        if let Some(p) = rfd::FileDialog::new().set_title("Find rpcs3.exe").add_filter("RPCS3", &["exe"]).pick_file() {
+                                            self.rpcs3 = Some(p);
+                                        }
+                                    }
+                                });
+                            });
+                            let t = match (&self.rpcs3, found) {
+                                (Some(p), true) => format!("Found: {}\nUsed once to unlock the game's program file (EBOOT.BIN).", p.display()),
+                                _ => "The PS3 emulator RPCS3 is used once to unlock the game's program file (EBOOT.BIN). Install it (free), then locate rpcs3.exe.".into(),
+                            };
+                            ui.label(RichText::new(t).small().color(if found { MUTED } else { WARN }));
+                        });
+                    });
+                });
+            }
+        }
+    }
+
+    fn page_location(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Install location",
+            "Where should the game be built? Pick a drive with plenty of space.",
+        );
+        card(ui, |ui| {
+            ui.label(RichText::new("Folder").strong());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.location)
+                        .desired_width(ui.available_width() - 120.0),
+                );
+                if ui.add(secondary("Browse...")).clicked() {
+                    let mut d = rfd::FileDialog::new().set_title("Choose where to install");
+                    if let Some(p) = Path::new(self.location.trim())
+                        .parent()
+                        .filter(|p| p.is_dir())
+                    {
+                        d = d.set_directory(p);
+                    }
+                    if let Some(p) = d.pick_folder() {
+                        // An empty folder or an earlier install is used as is; otherwise a subfolder.
+                        let empty = std::fs::read_dir(&p)
+                            .map(|mut r| r.next().is_none())
+                            .unwrap_or(true);
+                        let ours = p.join("installer").join("infamous.toml").is_file();
+                        self.location = util::path_str(&if empty || ours {
+                            p
+                        } else {
+                            p.join(format!("{} PC", self.title))
+                        });
+                    }
+                }
+            });
+            let game_bytes = self.game_info().map(|i| i.copy_bytes).unwrap_or(0);
+            let need = setup::space_needed(self.payload_bytes, game_bytes);
+            let free = util::free_space(Path::new(self.location.trim()));
+            let (txt, col) = match free {
+                Some(f) if f < need => (
+                    format!(
+                        "Needs about {}, but only {} is free on that drive.",
+                        util::human_bytes(need),
+                        util::human_bytes(f)
+                    ),
+                    BAD,
+                ),
+                Some(f) => (
+                    format!(
+                        "Needs about {}  ·  {} free",
+                        util::human_bytes(need),
+                        util::human_bytes(f)
+                    ),
+                    MUTED,
+                ),
+                None => (format!("Needs about {}", util::human_bytes(need)), MUTED),
+            };
+            ui.label(RichText::new(txt).small().color(col));
+            if let Some(p) = self.location_problem() {
+                ui.label(RichText::new(p).small().color(BAD));
+            }
+            if self.location.contains(['(', ')', '&', '%', '!', '^']) {
+                ui.label(
+                    RichText::new(
+                        "Tip: a path without ( ) & % ! ^ avoids trouble with the build tools.",
+                    )
+                    .small()
+                    .color(WARN),
+                );
+            }
+        });
+        card(ui, |ui| {
+            ui.checkbox(&mut self.desktop, "Create a desktop shortcut");
+            ui.checkbox(&mut self.start_menu, "Add to the Start menu");
+        });
+        ui.label(RichText::new("When you click Install, the game is copied and compiled. It runs by itself; you can leave it alone.").small().color(MUTED));
+    }
+
+    fn page_installing(&mut self, ui: &mut egui::Ui) {
+        let Some(inst) = &self.installer else { return };
+        let (fraction, phase, detail, done, log, secs) = {
+            let p = inst.progress.lock().unwrap();
+            (
+                p.fraction,
+                p.phase.clone(),
+                p.detail.clone(),
+                p.done.clone(),
+                if self.show_log {
+                    p.log.join("\n")
+                } else {
+                    String::new()
+                },
+                p.started.map(|s| s.elapsed().as_secs()).unwrap_or(0),
+            )
+        };
+        match &done {
+            Some(Ok(())) => {
+                let dir = PathBuf::from(self.location.trim());
+                setup::remember_location(&self.title, &dir);
+                self.notice = Some(
+                    if self.updating {
+                        "The latest version is installed."
+                    } else if self.repairing {
+                        "Everything was checked and is in order."
+                    } else {
+                        "Installed. Have fun!"
+                    }
+                    .into(),
+                );
+                self.open_home(dir);
+                return;
+            }
+            Some(Err(e)) => {
+                let stopped = e == "cancelled";
+                Self::heading(
+                    ui,
+                    if stopped {
+                        "Stopped"
+                    } else {
+                        "Something went wrong"
+                    },
+                    if self.updating {
+                        "The update stopped. Nothing is lost: run the update again and it continues where it stopped."
+                    } else {
+                        "The installation stopped. Nothing is lost: Try again continues where it stopped."
+                    },
+                );
+                if !stopped {
+                    card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icon(ui, Icon::Bad);
+                            ui.vertical(|ui| ui.label(RichText::new(e).color(BAD)));
+                        });
+                    });
+                }
+            }
+            None => {
+                Self::heading(
+                    ui,
+                    if self.updating {
+                        "Updating"
+                    } else if self.repairing {
+                        "Repairing"
+                    } else {
+                        "Installing"
+                    },
+                    &format!("Elapsed {}:{:02}", secs / 60, secs % 60),
+                );
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new(if phase.is_empty() {
+                            "Starting..."
+                        } else {
+                            &phase
+                        })
+                        .strong()
+                        .size(16.5),
+                    );
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .fill(ACCENT)
+                            .show_percentage()
+                            .animate(true),
+                    );
+                    ui.label(
+                        RichText::new(if detail.is_empty() { " " } else { &detail })
+                            .small()
+                            .color(MUTED),
+                    );
+                });
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add(secondary(if self.show_log {
+                    "Hide details"
+                } else {
+                    "Show details"
+                }))
+                .clicked()
+            {
+                self.show_log = !self.show_log;
+            }
+            if done.is_some() {
+                if ui.add(secondary("Copy details")).clicked() {
+                    let all = inst.progress.lock().unwrap().log.join("\n");
+                    ui.output_mut(|o| o.copied_text = all);
+                }
+                if ui.add(secondary("Open folder")).clicked() {
+                    setup::open_folder(Path::new(self.location.trim()));
+                }
+            }
+        });
+        if self.show_log {
+            log_box(ui, &log, 230.0);
+        }
+        if done.is_none() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
+    // ---- the launcher --------------------------------------------------------------------
+
+    fn error_card(ui: &mut egui::Ui, text: &str) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                icon(ui, Icon::Bad);
+                ui.vertical(|ui| ui.label(RichText::new(text).color(BAD)));
+            });
+        });
+    }
+
+    fn page_home(&mut self, ui: &mut egui::Ui) {
+        // ---- banner with the Play button ----
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 196.0),
+            egui::Sense::hover(),
+        );
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 12.0_f32, Color32::from_rgb(0x12, 0x1B, 0x28));
+        for (dx, w, c) in [
+            (0.0, 34.0_f32, Color32::from_rgb(0x15, 0x27, 0x3C)),
+            (0.0, 18.0_f32, Color32::from_rgb(0x1B, 0x3C, 0x5E)),
+            (0.0, 6.0_f32, ACCENT_HI),
+        ] {
+            p.add(egui::Shape::line(
+                bolt_points(
+                    egui::pos2(rect.right() - 230.0 + dx, rect.top() - 14.0),
+                    224.0,
+                ),
+                Stroke::new(w, c),
+            ));
+        }
+        p.rect_stroke(rect, 12.0_f32, Stroke::new(1.0_f32, CARD_EDGE));
+        let ready = self.game_settings.is_some();
+        let mut inner =
+            ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(28.0, 26.0))));
+        inner.label(RichText::new(&self.title).size(38.0).strong());
+        inner.label(match &self.notice {
+            Some(n) => RichText::new(n).color(OK),
+            None if ready => RichText::new("Ready to play").color(MUTED),
+            None => RichText::new("The installation is not finished").color(WARN),
+        });
+        inner.add_space(12.0);
+        let text = if ready { "PLAY" } else { "FINISH INSTALLING" };
+        let b = egui::Button::new(
+            RichText::new(text)
+                .color(Color32::from_rgb(0x05, 0x10, 0x1C))
+                .strong()
+                .size(20.0),
+        )
+        .fill(ACCENT)
+        .rounding(10.0_f32);
+        let enter = ready && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let go = inner.add_sized([230.0, 54.0], b).clicked() || enter;
+        if go {
+            if ready {
+                let ctx = ui.ctx().clone();
+                self.play(&ctx);
+            } else {
+                self.repair();
+                return;
+            }
+        }
+        ui.add_space(8.0);
+        if let Some(e) = &self.home_error {
+            if ready {
+                Self::error_card(ui, e);
+            }
+        }
+
+        // ---- a new version ----
+        let st = self.upd.lock().unwrap().1.clone();
+        if let UpdState::Done(Ok(i)) = &st {
+            if i.available {
+                let mut go = false;
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        icon(ui, Icon::Warn);
+                        ui.label(RichText::new("A new version is available").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            go = ui.add(primary("Update now")).clicked();
+                        });
+                    });
+                });
+                if go {
+                    self.start_update();
+                    return;
+                }
+            }
+        }
+
+        // ---- the settings at a glance ----
+        let mut open = false;
+        if let Some(s) = &self.game_settings {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Settings").strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        open = ui.add(secondary("Change")).clicked();
+                    });
+                });
+                ui.add_space(2.0);
+                egui::Grid::new("glance")
+                    .num_columns(4)
+                    .spacing([22.0, 8.0])
+                    .show(ui, |ui| {
+                        let mut n = 0;
+                        for (_, rows) in s.groups() {
+                            for r in rows {
+                                if ![
+                                    "RES_SCALE",
+                                    "UPSCALER",
+                                    "FULLSCREEN",
+                                    "UI_FPS_CAP",
+                                    "PRESENT_VSYNC",
+                                    "PS3_LANG",
+                                ]
+                                .contains(&r.key)
+                                {
+                                    continue;
+                                }
+                                ui.label(RichText::new(r.label).color(MUTED));
+                                ui.label(r.names[s.get(r)]);
+                                n += 1;
+                                if n % 2 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        }
+                    });
+            });
+        }
+        if open {
+            self.page = Page::Settings;
+        }
+    }
+
+    fn page_settings(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Settings",
+            "Saved right away, used the next time the game starts. The same settings are in the game's pause menu.",
+        );
+        if let Some(e) = &self.home_error {
+            Self::error_card(ui, e);
+        }
+        let Some(s) = &mut self.game_settings else {
+            ui.label(RichText::new("Finish the installation first.").color(MUTED));
+            return;
+        };
+        let mut change: Option<(&'static launch::Row, usize)> = None;
+        for (name, rows) in s.groups() {
+            card(ui, |ui| {
+                ui.label(RichText::new(name).strong().color(ACCENT_HI));
+                for r in rows {
+                    ui.horizontal(|ui| {
+                        let l = ui.label(r.label);
+                        if !r.hint.is_empty() {
+                            l.on_hover_text(r.hint);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let cur = s.get(r);
+                            let c = egui::ComboBox::from_id_salt(r.key)
+                                .width(240.0)
+                                .height(330.0)
+                                .selected_text(r.names[cur])
+                                .show_ui(ui, |ui| {
+                                    for (i, n) in r.names.iter().enumerate() {
+                                        if ui.selectable_label(i == cur, *n).clicked() && i != cur {
+                                            change = Some((r, i));
+                                        }
+                                    }
+                                });
+                            if !r.hint.is_empty() {
+                                c.response.on_hover_text(r.hint);
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        let mut r = Ok(());
+        if let Some((row, i)) = change {
+            r = s.set(row, i);
+        }
+        ui.horizontal(|ui| {
+            if ui.add(secondary("Reset to defaults")).clicked() {
+                s.restore_defaults();
+                r = s.save();
+            }
+        });
+        if let Err(e) = r {
+            self.home_error = Some(e);
+        }
+        ui.add_space(8.0);
+    }
+
+    fn page_manage(&mut self, ui: &mut egui::Ui) {
+        Self::heading(ui, "Updates", "Keep the game up to date, or repair it.");
+        self.update_card(ui);
+        if self.page != Page::Manage {
+            return; // an update was started
+        }
+        let mut repair = false;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.set_max_width(ui.available_width() - 130.0);
+                    ui.label(RichText::new("Repair").strong());
+                    ui.label(
+                        RichText::new("Checks the game code and builds what is missing or damaged again. Saves and settings stay.")
+                            .small()
+                            .color(MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    repair = ui.add(secondary("Repair")).clicked();
+                });
+            });
+        });
+        let mut fresh = false;
+        ui.horizontal(|ui| {
+            if ui.add(secondary("Open install folder")).clicked() {
+                if let Some(d) = &self.home {
+                    setup::open_folder(d);
+                }
+            }
+            if let Some(r) = &self.update_repo {
+                if ui.add(secondary("Project page")).clicked() {
+                    setup::open_url(&format!("https://github.com/{r}"));
+                }
+            }
+            if ui.add(secondary("Install somewhere else...")).clicked() {
+                fresh = true;
+            }
+        });
+        if repair {
+            self.repair();
+        } else if fresh {
+            self.location = util::path_str(&setup::default_location(
+                &self.title,
+                self.update_repo.as_deref(),
+            ));
+            self.page = Page::Welcome;
+        }
+    }
+}
+
+fn log_box(ui: &mut egui::Ui, text: &str, h: f32) {
+    egui::Frame::none()
+        .fill(Color32::from_rgb(0x0B, 0x0D, 0x12))
+        .stroke(Stroke::new(1.0_f32, CARD_EDGE))
+        .rounding(8.0_f32)
+        .inner_margin(10.0_f32)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(h)
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .monospace()
+                            .color(Color32::from_rgb(0xB8, 0xC2, 0xCF)),
+                    );
+                });
+        });
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "shots")]
+        test_shot(ctx);
+        if let Some(f) = self.features.lock().unwrap().take() {
+            if let Some(s) = &mut self.game_settings {
+                s.set_features(f);
+            }
+        }
+
+        // ---- sidebar ----
+        egui::SidePanel::left("side")
+            .exact_width(232.0)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(SIDE).inner_margin(egui::Margin {
+                left: 26.0,
+                right: 18.0,
+                top: 30.0,
+                bottom: 20.0,
+            }))
+            .show(ctx, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 10.0_f32, Color32::from_rgb(0x14, 0x1A, 0x24));
+                ui.painter().add(egui::Shape::line(
+                    bolt_points(rect.min + egui::vec2(6.0, 6.0), 32.0),
+                    Stroke::new(4.5_f32, ACCENT_HI),
+                ));
+                ui.add_space(4.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(&self.title).size(28.0).strong());
+                    ui.label(RichText::new("FOR PC").size(12.0).color(ACCENT_HI).strong());
+                });
+                ui.add_space(28.0);
+                let launcher = self.page <= Page::Manage
+                    || (self.page == Page::Installing && (self.updating || self.repairing));
+                if launcher {
+                    let busy = self.page == Page::Installing;
+                    let on = if busy { Page::Manage } else { self.page };
+                    for (p, name) in MENU {
+                        if self.settings_only && p != Page::Settings {
+                            continue;
+                        }
+                        let t = RichText::new(name).size(16.0);
+                        let b =
+                            egui::Button::new(if p == on { t.strong() } else { t.color(MUTED) })
+                                .fill(if p == on { CARD } else { SIDE })
+                                .stroke(Stroke::NONE)
+                                .rounding(8.0_f32)
+                                .min_size(egui::vec2(ui.available_width(), 38.0));
+                        if ui.add_enabled(!busy, b).clicked() {
+                            self.page = p;
+                        }
+                    }
+                }
+                for (p, name) in PAGES {
+                    if launcher {
+                        break;
+                    }
+                    ui.horizontal(|ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        let c = r.center();
+                        let pt = ui.painter();
+                        if p < self.page {
+                            pt.circle_filled(c, 8.0, ACCENT.linear_multiply(0.35));
+                            let s = Stroke::new(2.0_f32, ACCENT_HI);
+                            pt.line_segment(
+                                [c + egui::vec2(-3.5, 0.3), c + egui::vec2(-1.0, 2.8)],
+                                s,
+                            );
+                            pt.line_segment(
+                                [c + egui::vec2(-1.0, 2.8), c + egui::vec2(3.8, -2.6)],
+                                s,
+                            );
+                        } else if p == self.page {
+                            pt.circle_filled(c, 8.0, ACCENT);
+                            pt.circle_filled(c, 3.0, SIDE);
+                        } else {
+                            pt.circle_stroke(
+                                c,
+                                7.0,
+                                Stroke::new(1.5_f32, Color32::from_rgb(0x3A, 0x42, 0x4E)),
+                            );
+                        }
+                        let t = RichText::new(name).size(15.0);
+                        ui.label(if p == self.page {
+                            t.strong().color(TEXT)
+                        } else if p < self.page {
+                            t.color(Color32::from_rgb(0xB6, 0xC0, 0xCC))
+                        } else {
+                            t.color(MUTED)
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Fan-made PC port. Not affiliated with Sony or Sucker Punch.",
+                        )
+                        .size(11.0)
+                        .color(Color32::from_rgb(0x5C, 0x66, 0x73)),
+                    );
+                });
+            });
+
+        // ---- navigation bar ----
+        egui::TopBottomPanel::bottom("nav")
+            .exact_height(if self.page == Page::Home { 0.0 } else { 70.0 })
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin {
+                        left: 30.0,
+                        right: 30.0,
+                        top: 14.0,
+                        bottom: 16.0,
+                    })
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x1C, 0x22, 0x2B))),
+            )
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match self.page {
+                        Page::Home => {}
+                        Page::Settings | Page::Manage => {
+                            if self.game_settings.is_some() && ui.add(primary("Play")).clicked() {
+                                self.play(ctx);
+                            }
+                        }
+                        Page::Welcome | Page::Requirements | Page::Game => {
+                            if ui
+                                .add_enabled(self.can_continue(), primary("Next"))
+                                .clicked()
+                            {
+                                self.page = match self.page {
+                                    Page::Welcome => Page::Requirements,
+                                    Page::Requirements => Page::Game,
+                                    _ => Page::Location,
+                                };
+                            }
+                        }
+                        Page::Location => {
+                            if ui
+                                .add_enabled(self.can_continue(), primary("Install"))
+                                .clicked()
+                            {
+                                self.start_install();
+                            }
+                        }
+                        Page::Installing => {
+                            let done = self
+                                .installer
+                                .as_ref()
+                                .and_then(|i| i.progress.lock().unwrap().done.clone());
+                            match done {
+                                Some(Err(_)) => {
+                                    if ui.add(primary("Try again")).clicked() {
+                                        if self.updating {
+                                            self.start_update();
+                                        } else if self.repairing {
+                                            self.repair();
+                                        } else {
+                                            self.start_install();
+                                        }
+                                    }
+                                    if ui.add(secondary("Back")).clicked() {
+                                        if self.updating || self.repairing {
+                                            if let Some(d) = self.home.clone() {
+                                                self.open_home(d);
+                                            }
+                                        } else {
+                                            self.page = Page::Location;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let label = if self.confirm_cancel {
+                                        "Click again to stop"
+                                    } else {
+                                        "Cancel"
+                                    };
+                                    if ui.add(secondary(label)).clicked() {
+                                        if self.confirm_cancel {
+                                            if let Some(i) = &self.installer {
+                                                i.stop();
+                                            }
+                                        } else {
+                                            self.confirm_cancel = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if self.page == Page::Welcome
+                        && self.home.is_some()
+                        && ui.add(secondary("Back")).clicked()
+                    {
+                        if let Some(d) = self.home.clone() {
+                            self.open_home(d);
+                        }
+                    }
+                    if matches!(self.page, Page::Requirements | Page::Game | Page::Location)
+                        && ui.add(secondary("Back")).clicked()
+                    {
+                        self.page = match self.page {
+                            Page::Requirements => Page::Welcome,
+                            Page::Game => Page::Requirements,
+                            _ => Page::Game,
+                        };
+                    }
+                });
+            });
+
+        // ---- page ----
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin {
+                left: 34.0,
+                right: 34.0,
+                top: 30.0,
+                bottom: 10.0,
+            }))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.page {
+                        Page::Home => self.page_home(ui),
+                        Page::Settings => self.page_settings(ui),
+                        Page::Manage => self.page_manage(ui),
+                        Page::Welcome => self.page_welcome(ui),
+                        Page::Requirements => self.page_requirements(ui),
+                        Page::Game => self.page_game(ui),
+                        Page::Location => self.page_location(ui),
+                        Page::Installing => self.page_installing(ui),
+                    });
+            });
+
+        // Keep spinners moving while something runs in the background.
+        let busy = {
+            let r = self.reqs.lock().unwrap();
+            matches!(r.python, Check::Checking | Check::Installing(_))
+                || matches!(r.tools, Check::Checking | Check::Installing(_))
+        } || matches!(self.game_state.lock().unwrap().1, GameState::Checking);
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(i) = &self.installer {
+            if i.progress.lock().unwrap().done.is_none() {
+                i.stop();
+            }
+        }
+    }
+}
+
+/// See the `shots` feature in Cargo.toml.
+#[cfg(feature = "shots")]
+fn test_shot(ctx: &egui::Context) {
+    let Ok(out) = std::env::var("INFAMOUS_UI_SHOT") else {
+        return;
+    };
+    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    if std::fs::remove_file(format!("{out}.req")).is_ok() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+    }
+    let img = ctx.input(|i| {
+        i.raw.events.iter().find_map(|e| match e {
+            egui::Event::Screenshot { image, .. } => Some(image.clone()),
+            _ => None,
+        })
+    });
+    if let Some(img) = img {
+        let mut d = format!("P6 {} {} 255\n", img.size[0], img.size[1]).into_bytes();
+        d.extend(img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]));
+        let _ = std::fs::write(&out, d);
+    }
+}
 
 fn message(text: &str) {
     #[cfg(windows)]
@@ -42,1638 +1767,45 @@ fn message(text: &str) {
     eprintln!("{text}");
 }
 
-fn resolve(root: &Path, p: &str) -> PathBuf {
-    let pb = PathBuf::from(p);
-    if pb.is_absolute() {
-        pb
-    } else {
-        p.split('/')
-            .filter(|s| !s.is_empty())
-            .fold(root.to_path_buf(), |a, s| a.join(s))
-    }
+fn fail(text: &str) -> ! {
+    message(text);
+    std::process::exit(1);
 }
 
-struct Launch {
-    root: PathBuf,
-    exe: PathBuf,
-    cwd: PathBuf,
-    args: Vec<PathBuf>,
-    env: Vec<(String, String)>,
-    out: Option<String>,
-    err: Option<String>,
-    /// `--settings-only`: Play just saves and returns to the calling script.
-    settings_only: bool,
-}
-
-impl Launch {
-    fn load() -> Result<Self, String> {
-        let me = std::env::current_exe().map_err(|e| e.to_string())?;
-        let root = me.parent().ok_or("no folder")?.to_path_buf();
-        let cfg = root.join("installer").join("launch.txt");
-        let txt = std::fs::read_to_string(&cfg).map_err(|_| {
-            "The game has not been built yet.\n\nRun inFamous Setup again to finish the installation."
-                .to_string()
-        })?;
-        let (mut exe, mut cwd, mut out, mut err) = (None, None, None, None);
-        let mut args = Vec::new();
-        let mut env = Vec::new();
-        for line in txt.lines() {
-            let line = line.trim_end();
-            if line.starts_with('#') || line.is_empty() {
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            match k {
-                "exe" => exe = Some(resolve(&root, v)),
-                "cwd" => cwd = Some(resolve(&root, v)),
-                "arg" => args.push(resolve(&root, v)),
-                "stdout" => out = Some(v.to_string()),
-                "stderr" => err = Some(v.to_string()),
-                "env" => {
-                    if let Some((a, b)) = v.split_once('=') {
-                        env.push((a.to_string(), b.to_string()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let exe = exe.ok_or("launch.txt names no game executable")?;
-        let cwd = cwd.unwrap_or_else(|| root.clone());
-        Ok(Self {
-            root,
-            exe,
-            cwd,
-            args,
-            env,
-            out,
-            err,
-            settings_only: false,
-        })
-    }
-
-    /// `--settings-only --cwd <dir> --exe <exe>` (dev scripts).
-    fn from_args(args: &[String]) -> Result<Self, String> {
-        let get = |name: &str| {
-            args.iter()
-                .position(|a| a == name)
-                .and_then(|i| args.get(i + 1))
-                .map(|v| PathBuf::from(v.trim_end_matches(['\\', '/'])))
-        };
-        let cwd = match get("--cwd") {
-            Some(d) => d,
-            None => std::env::current_dir().map_err(|e| e.to_string())?,
-        };
-        let exe = get("--exe").unwrap_or_default();
-        let root = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| cwd.clone());
-        Ok(Self {
-            root,
-            exe,
-            cwd,
-            args: Vec::new(),
-            env: Vec::new(),
-            out: None,
-            err: None,
-            settings_only: true,
-        })
-    }
-
-    /// Where the exe-feature cache goes: the installer folder of an install, else next to the game's settings.
-    fn cache_path(&self) -> PathBuf {
-        if self.settings_only {
-            self.cwd.join("launcher-features.txt")
-        } else {
-            self.root.join("installer").join("launcher-features.txt")
-        }
-    }
-
-    fn env_value(&self, key: &str) -> Option<String> {
-        self.env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var(key).ok())
-    }
-
-    /// `settings.ini` lives in the game's working folder (the in-game menu writes it there too).
-    fn settings_path(&self) -> PathBuf {
-        self.cwd.join("settings.ini")
-    }
-
-    fn start(&self) -> Result<(), String> {
-        if !self.exe.is_file() {
-            return Err(format!(
-                "{} is missing.\n\nRun inFamous Setup again to rebuild the game.",
-                self.exe.display()
-            ));
-        }
-        let mut c = Command::new(&self.exe);
-        c.args(&self.args)
-            .current_dir(&self.cwd)
-            .envs(self.env.iter().cloned())
-            .stdin(Stdio::null());
-        // The previous run's log is kept as <name>.prev.log (play.err.prev.log): a player who hits a problem
-        // usually restarts the game before sending the log, and File::create would have emptied it.
-        let open = |name: &Option<String>| -> Stdio {
-            match name
-                .as_deref()
-                .map(|n| resolve(&self.cwd, n))
-                .and_then(|p| {
-                    if p.is_file() {
-                        let prev = p.with_extension("prev.log");
-                        let _ = std::fs::remove_file(&prev);
-                        let _ = std::fs::rename(&p, &prev);
-                    }
-                    std::fs::File::create(p).ok()
-                }) {
-                Some(f) => Stdio::from(f),
-                None => Stdio::null(),
-            }
-        };
-        c.stdout(open(&self.out)).stderr(open(&self.err));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        c.spawn()
-            .map_err(|e| format!("Could not start {}: {e}", self.exe.display()))?;
-        Ok(())
-    }
-}
-
-// ---- the settings (same table as the in-game menu: ps3recomp/libs/video/rsx_ui_overlay.c) -----
-
-struct Row {
-    key: &'static str,
-    label: &'static str,
-    #[allow(dead_code)] // kept with each row for documentation; the dialog has no tooltips
-    hint: &'static str,
-    vals: &'static [&'static str],
-    names: &'static [&'static str],
-    /// Shown when neither settings.ini nor the launcher sets the key (menu_init's built-in default).
-    fallback: usize,
-}
-
-const DISPLAY: &[Row] = &[
-    Row {
-        key: "FULLSCREEN",
-        label: "Display Mode",
-        hint: "Also switchable in game with F11.",
-        vals: &["0", "1"],
-        names: &["Windowed", "Fullscreen"],
-        fallback: 0,
-    },
-    Row {
-        key: "RES_SCALE",
-        label: "Resolution",
-        hint: "Internal rendering resolution.",
-        vals: &["1", "1.5", "2", "2.5", "3"],
-        names: &["720p", "1080p", "1440p", "1800p", "2160p (4K)"],
-        fallback: 0,
-    },
-    Row {
-        key: "PRESENT_VSYNC",
-        label: "V-Sync",
-        hint: "Synchronise frames with the monitor's refresh rate.",
-        vals: &["0", "1"],
-        names: &["Off", "On"],
-        fallback: 0,
-    },
-    Row {
-        key: "UI_FPS_CAP",
-        label: "Frame Rate Limit",
-        hint: "Upper limit for the frame rate.",
-        vals: &["0", "60", "50", "45", "40", "30"],
-        names: &["Off", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS"],
-        fallback: 0,
-    },
-];
-
-const UPSCALER_BOTH: Row = Row {
-    key: "UPSCALER",
-    label: "Upscaling",
-    hint: "NVIDIA DLSS needs an RTX graphics card; AMD FSR works on any modern GPU.",
-    vals: &[
-        "off",
-        "dlaa",
-        "dlss_quality",
-        "dlss_balanced",
-        "dlss_performance",
-        "fsr_native",
-        "fsr_quality",
-        "fsr_balanced",
-        "fsr_performance",
-    ],
-    names: &[
-        "Off",
-        "NVIDIA DLAA",
-        "DLSS Quality",
-        "DLSS Balanced",
-        "DLSS Performance",
-        "FSR Native AA",
-        "FSR Quality",
-        "FSR Balanced",
-        "FSR Performance",
-    ],
-    fallback: 0,
-};
-const UPSCALER_DLSS: Row = Row {
-    key: "UPSCALER",
-    label: "Upscaling",
-    hint: "NVIDIA DLSS needs an RTX graphics card.",
-    vals: &[
-        "off",
-        "dlaa",
-        "dlss_quality",
-        "dlss_balanced",
-        "dlss_performance",
-    ],
-    names: &[
-        "Off",
-        "NVIDIA DLAA",
-        "DLSS Quality",
-        "DLSS Balanced",
-        "DLSS Performance",
-    ],
-    fallback: 0,
-};
-const UPSCALER_FSR: Row = Row {
-    key: "UPSCALER",
-    label: "Upscaling",
-    hint: "AMD FidelityFX Super Resolution.",
-    vals: &[
-        "off",
-        "fsr_native",
-        "fsr_quality",
-        "fsr_balanced",
-        "fsr_performance",
-    ],
-    names: &[
-        "Off",
-        "FSR Native AA",
-        "FSR Quality",
-        "FSR Balanced",
-        "FSR Performance",
-    ],
-    fallback: 0,
-};
-const FRAME_GEN: Row = Row {
-    key: "FSR_FG",
-    label: "Frame Generation",
-    hint: "AMD FSR frame generation.",
-    vals: &["0", "1"],
-    names: &["Off", "On (FSR)"],
-    fallback: 0,
-};
-
-const QUALITY: &[Row] = &[
-    Row {
-        key: "SHADOWS",
-        label: "Shadows",
-        hint: "",
-        vals: &["1", "0"],
-        names: &["On", "Off"],
-        fallback: 0,
-    },
-    Row {
-        key: "TEX_ANISO",
-        label: "Texture Filter",
-        hint: "",
-        vals: &["-1", "0", "4", "8", "16"],
-        names: &[
-            "Game Default",
-            "Bilinear",
-            "Anisotropic 4x",
-            "Anisotropic 8x",
-            "Anisotropic 16x",
-        ],
-        fallback: 0,
-    },
-    Row {
-        key: "TEX_MIPS",
-        label: "Mipmaps",
-        hint: "",
-        vals: &["1", "0"],
-        names: &["On", "Off"],
-        fallback: 0,
-    },
-];
-
-const CONTROLS: &[Row] = &[
-    Row {
-        key: "KBM_GLYPHS",
-        label: "Button Prompts",
-        hint: "Automatic follows whichever device you used last.",
-        vals: &["1", "0", "2"],
-        names: &["Automatic", "Controller", "Keyboard & Mouse"],
-        fallback: 0,
-    },
-    Row {
-        key: "PAD_MOUSE_SPEED",
-        label: "Mouse Speed",
-        hint: "",
-        vals: &["900", "650", "450", "325", "225"],
-        names: &["1 (Slow)", "2", "3", "4", "5 (Fast)"],
-        fallback: 2,
-    },
-];
-
-const GAME: &[Row] = &[Row {
-    key: "PS3_LANG",
-    label: "Language",
-    hint: "Dialogue, subtitles and HUD. Korean and Chinese are text only.",
-    vals: &[
-        "english",
-        "british",
-        "french",
-        "german",
-        "italian",
-        "spanish",
-        "dutch",
-        "polish",
-        "portuguese",
-        "russian",
-        "korean",
-        "chinese_t",
-    ],
-    names: &[
-        "English (US)",
-        "English (UK)",
-        "French",
-        "German",
-        "Italian",
-        "Spanish",
-        "Dutch",
-        "Polish",
-        "Portuguese",
-        "Russian",
-        "Korean (text)",
-        "Chinese (text)",
-    ],
-    fallback: 0,
-}];
-
-/// Order the in-game menu writes the keys in.
-const INI_ORDER: &[&str] = &[
-    "FULLSCREEN",
-    "PRESENT_VSYNC",
-    "UI_FPS_CAP",
-    "KBM_GLYPHS",
-    "PAD_MOUSE_SPEED",
-    "RES_SCALE",
-    "SHADOWS",
-    "TEX_ANISO",
-    "TEX_MIPS",
-    "UPSCALER",
-    "FSR_FG",
-    "PS3_LANG",
-];
-
-impl Row {
-    fn find(&self, v: &str) -> Option<usize> {
-        let v = v.trim();
-        if v.is_empty() {
-            return None;
-        }
-        self.vals.iter().position(|x| *x == v).or_else(|| {
-            if self.key == "RES_SCALE" {
-                let f: f64 = v.parse().ok()?;
-                self.vals
-                    .iter()
-                    .position(|x| (x.parse::<f64>().unwrap_or(-9.0) - f).abs() < 0.01)
-            } else {
-                None
-            }
-        })
-    }
-}
-
-// ---- which upscaler rows this build has --------------------------------------------------------
-
-/// The DLSS / FSR rows only exist in a game built with those SDKs; their menu labels are then
-/// compiled into the exe, so look for them. Cached per exe (size + modified time).
-#[derive(Clone, Copy, Default)]
-struct Features {
-    dlss: bool,
-    fsr: bool,
-}
-
-fn exe_stamp(exe: &Path) -> Option<String> {
-    let m = std::fs::metadata(exe).ok()?;
-    let t = m
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some(format!("{} {}", m.len(), t))
-}
-
-fn scan_features(exe: &Path, cache: &Path) -> Features {
-    let stamp = exe_stamp(exe);
-    if let (Some(stamp), Ok(txt)) = (&stamp, std::fs::read_to_string(cache)) {
-        let mut it = txt.lines();
-        if it.next() == Some(stamp.as_str()) {
-            let mut f = Features::default();
-            for l in it {
-                match l.trim() {
-                    "dlss" => f.dlss = true,
-                    "fsr" => f.fsr = true,
-                    _ => {}
-                }
-            }
-            return f;
-        }
-    }
-    let mut f = Features::default();
-    let needles: [&[u8]; 2] = [b"DLSS Quality\0", b"FSR Quality\0"];
-    if let Ok(mut file) = std::fs::File::open(exe) {
-        use std::io::Read;
-        let keep = 16usize;
-        let mut buf = vec![0u8; 8 << 20];
-        let mut have = 0usize;
-        loop {
-            let n = match file.read(&mut buf[have..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            let end = have + n;
-            let hay = &buf[..end];
-            for (i, nd) in needles.iter().enumerate() {
-                let hit = if i == 0 { &mut f.dlss } else { &mut f.fsr };
-                if !*hit {
-                    *hit = hay.windows(nd.len()).any(|w| w == *nd);
-                }
-            }
-            if f.dlss && f.fsr {
-                break;
-            }
-            let tail = end.min(keep);
-            buf.copy_within(end - tail..end, 0);
-            have = tail;
-        }
-        if let Some(stamp) = stamp {
-            let mut t = stamp;
-            if f.dlss {
-                t.push_str("\ndlss");
-            }
-            if f.fsr {
-                t.push_str("\nfsr");
-            }
-            t.push('\n');
-            let _ = std::fs::write(cache, t);
-        }
-    }
-    f
-}
-
-// ---- settings model (shared by the window and the tests) ----------------------------------------
-
-/// The cached exe scan, if it matches the exe (instant); `None` means a scan is needed.
-fn cached_features(exe: &Path, cache: &Path) -> Option<Features> {
-    let stamp = exe_stamp(exe)?;
-    let txt = std::fs::read_to_string(cache).ok()?;
-    let mut it = txt.lines();
-    if it.next() != Some(stamp.as_str()) {
-        return None;
-    }
-    let mut f = Features::default();
-    for l in it {
-        match l.trim() {
-            "dlss" => f.dlss = true,
-            "fsr" => f.fsr = true,
-            _ => {}
-        }
-    }
-    Some(f)
-}
-
-struct State {
-    launch: Launch,
-    /// Values on disk in settings.ini (all keys, incl. ones the window doesn't show).
-    ini: BTreeMap<String, String>,
-    /// What the game would use right now for each shown key (index into the row's values).
-    effective: BTreeMap<&'static str, usize>,
-    cur: BTreeMap<&'static str, usize>,
-    features: Option<Features>,
-}
-
-impl State {
-    fn new(launch: Launch) -> Self {
-        let ini = std::fs::read_to_string(launch.settings_path())
-            .map(|t| {
-                t.lines()
-                    .filter(|l| !l.starts_with(';') && !l.starts_with('#'))
-                    .filter_map(|l| l.split_once('='))
-                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let features = cached_features(&launch.exe, &launch.cache_path());
-        let mut s = Self {
-            launch,
-            ini,
-            effective: BTreeMap::new(),
-            cur: BTreeMap::new(),
-            features,
-        };
-        s.sync_rows();
-        s
-    }
-
-    fn set_features(&mut self, f: Features) {
-        self.features = Some(f);
-        self.sync_rows();
-    }
-
-    /// Groups of rows, in display order (a separator line goes between groups).
-    fn groups(&self) -> Vec<Vec<&'static Row>> {
-        let mut gfx: Vec<&'static Row> = Vec::new();
-        if let Some(f) = self.features {
-            match (f.dlss, f.fsr) {
-                (true, true) => gfx.push(&UPSCALER_BOTH),
-                (true, false) => gfx.push(&UPSCALER_DLSS),
-                (false, true) => gfx.push(&UPSCALER_FSR),
-                _ => {}
-            }
-            if f.fsr {
-                gfx.push(&FRAME_GEN);
-            }
-        }
-        gfx.extend(QUALITY.iter());
-        vec![
-            DISPLAY.iter().collect(),
-            gfx,
-            CONTROLS.iter().collect(),
-            GAME.iter().collect(),
-        ]
-    }
-
-    fn default_index(&self, r: &Row) -> usize {
-        self.launch
-            .env_value(r.key)
-            .and_then(|v| r.find(&v))
-            .unwrap_or(r.fallback)
-    }
-
-    fn sync_rows(&mut self) {
-        for r in self.groups().into_iter().flatten() {
-            if self.effective.contains_key(r.key) {
-                continue;
-            }
-            let k = self
-                .ini
-                .get(r.key)
-                .and_then(|v| r.find(v))
-                .unwrap_or_else(|| self.default_index(r));
-            self.effective.insert(r.key, k);
-            self.cur.insert(r.key, k);
-        }
-    }
-
-    fn get(&self, r: &Row) -> usize {
-        self.cur
-            .get(r.key)
-            .copied()
-            .unwrap_or(r.fallback)
-            .min(r.vals.len() - 1)
-    }
-
-    fn dirty(&self) -> bool {
-        self.cur
-            .iter()
-            .any(|(k, v)| self.effective.get(k) != Some(v))
-    }
-
-    fn save(&mut self) -> Result<(), String> {
-        let rows: Vec<&'static Row> = self.groups().into_iter().flatten().collect();
-        let mut vals = self.ini.clone();
-        for (k, &i) in &self.cur {
-            if let Some(r) = rows.iter().find(|r| r.key == *k) {
-                vals.insert(k.to_string(), r.vals[i.min(r.vals.len() - 1)].to_string());
-            }
-        }
-        let mut t = String::from(
-            "; inFamous recomp settings (written by the in-game Settings menu, F10). Loaded at startup; overrides the launcher.\n",
-        );
-        for k in INI_ORDER {
-            if let Some(v) = vals.get(*k) {
-                t.push_str(&format!("{k}={v}\n"));
-            }
-        }
-        for (k, v) in &vals {
-            if !INI_ORDER.contains(&k.as_str()) {
-                t.push_str(&format!("{k}={v}\n"));
-            }
-        }
-        std::fs::write(self.launch.settings_path(), t)
-            .map_err(|e| format!("Could not save settings.ini: {e}"))?;
-        self.ini = vals;
-        self.effective = self.cur.clone();
-        Ok(())
-    }
-
-    fn restore_defaults(&mut self) {
-        for r in self.groups().into_iter().flatten() {
-            let d = self.default_index(r);
-            self.cur.insert(r.key, d);
-        }
-    }
-
-    /// Play: save if needed, then start the game (or, `--settings-only`, just report success).
-    fn play(&mut self) -> Result<(), String> {
-        if self.dirty() {
-            self.save()?;
-        }
-        if self.launch.settings_only {
-            Ok(())
-        } else {
-            self.launch.start()
-        }
-    }
-}
-
-// ---- the window: a plain native Windows dialog (real controls, ClearType, per-monitor DPI) -------
-
-#[cfg(windows)]
-mod win {
-    use super::*;
-    use std::cell::RefCell;
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::*;
-    use windows_sys::Win32::Graphics::Gdi::*;
-    use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
-        ActivateActCtx, CreateActCtxW, ACTCTXW,
-    };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Controls::{
-        InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
-    };
-    use windows_sys::Win32::UI::HiDpi::{
-        AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        EnableWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    };
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-    // Message / style numbers spelled out so they don't depend on which module a crate version keeps them in.
-    const WM_MOUSELEAVE_: u32 = 0x02A3;
-    const WM_DPICHANGED_: u32 = 0x02E0;
-    const WM_FEATURES: u32 = 0x8000 + 1; // WM_APP + 1
-    const CB_SETMINVISIBLE_: u32 = 0x1701;
-    const CBN_SELCHANGE_: u32 = 1;
-    const BN_CLICKED_: u32 = 0;
-    const ID_PLAY: usize = 1; // IDOK: Enter
-    const ID_CANCEL: usize = 2; // IDCANCEL: Esc
-    const ID_RESTORE: usize = 10;
-    const ID_SAVE: usize = 11;
-    const ID_COMBO0: usize = 100;
-
-    // Layout at 96 dpi (100 %); everything is scaled by the window's dpi.
-    const CW: i32 = 420; // client width
-    const M: i32 = 9; // outer margin
-    const BANNER_H: i32 = 76;
-    const ROW_H: i32 = 27;
-    const SEP_H: i32 = 9;
-    const LIST_PAD: i32 = 4;
-    const COMBO_W: i32 = 190;
-    const BTN_H: i32 = 25;
-    const LINK_H: i32 = 16;
-
-    const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-        r as u32 | (g as u32) << 8 | (b as u32) << 16
-    }
-    const C_BANNER: COLORREF = rgb(0x0E, 0x0E, 0x0E);
-    const C_BANNER_EDGE: COLORREF = rgb(0x50, 0x50, 0x50);
-    const C_PLATE: COLORREF = rgb(0x1E, 0x74, 0xC8);
-    const C_WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
-    const C_INK: COLORREF = rgb(0x00, 0x00, 0x00);
-    const C_FRAME: COLORREF = rgb(0xAB, 0xAB, 0xAB);
-    const C_RULE: COLORREF = rgb(0xA0, 0xA0, 0xA0);
-    const C_LINK: COLORREF = rgb(0x6D, 0x6D, 0x6D);
-    const C_LINK_HOT: COLORREF = rgb(0x00, 0x66, 0xCC);
-
-    fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    struct Fonts {
-        ui: HFONT,
-        title: HFONT,
-        link: HFONT,
-        link_hot: HFONT,
-    }
-
-    impl Fonts {
-        fn new(dpi: u32) -> Self {
-            let mk = |face: &str, px: i32, weight: i32, underline: bool| -> HFONT {
-                // SAFETY: LOGFONTW is plain data; zeroed is a valid starting point.
-                let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-                lf.lfHeight = -scale(px, dpi);
-                lf.lfWeight = weight;
-                lf.lfUnderline = underline as _;
-                lf.lfCharSet = DEFAULT_CHARSET as _;
-                lf.lfQuality = CLEARTYPE_QUALITY as _;
-                for (i, c) in face.encode_utf16().take(31).enumerate() {
-                    lf.lfFaceName[i] = c;
-                }
-                // SAFETY: valid LOGFONTW.
-                unsafe { CreateFontIndirectW(&lf) }
-            };
-            Self {
-                ui: mk("Segoe UI", 12, 400, false),
-                title: mk("Segoe UI Semibold", 19, 600, false),
-                link: mk("Segoe UI", 11, 400, false),
-                link_hot: mk("Segoe UI", 11, 400, true),
-            }
-        }
-        fn free(&self) {
-            // SAFETY: fonts we created, not selected into any DC any more.
-            unsafe {
-                for f in [self.ui, self.title, self.link, self.link_hot] {
-                    DeleteObject(f as _);
-                }
-            }
-        }
-    }
-
-    fn scale(v: i32, dpi: u32) -> i32 {
-        ((v as i64 * dpi as i64 + 48) / 96) as i32
-    }
-
-    struct Combo {
-        hwnd: HWND,
-        row: &'static Row,
-    }
-
-    struct Win {
-        hwnd: HWND,
-        state: State,
-        dpi: u32,
-        fonts: Fonts,
-        combos: Vec<Combo>,
-        /// Label rows (y range at current dpi) and separator lines, for painting.
-        labels: Vec<(i32, &'static str)>,
-        seps: Vec<i32>,
-        list: RECT,
-        btn_restore: HWND,
-        btn_save: HWND,
-        btn_play: HWND,
-        link: RECT,
-        link_w: i32,
-        link_hot: bool,
-        played: bool,
-    }
-
-    thread_local! {
-        static APP: RefCell<Option<Win>> = const { RefCell::new(None) };
-    }
-
-    enum After {
-        Nothing,
-        Fail(String),
-        Close,
-    }
-
-    impl Win {
-        fn s(&self, v: i32) -> i32 {
-            scale(v, self.dpi)
-        }
-
-        fn child(&self, class: &str, text: &str, style: u32, id: usize) -> HWND {
-            let (c, t) = (w(class), w(text));
-            // SAFETY: plain child window creation; hwnd is our live top-level window.
-            let h = unsafe {
-                CreateWindowExW(
-                    WS_EX_NOPARENTNOTIFY,
-                    c.as_ptr(),
-                    t.as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
-                    0,
-                    0,
-                    10,
-                    10,
-                    self.hwnd,
-                    id as _,
-                    GetModuleHandleW(std::ptr::null()),
-                    std::ptr::null(),
-                )
-            };
-            // SAFETY: valid window + font.
-            unsafe { SendMessageW(h, WM_SETFONT, self.fonts.ui as WPARAM, 0) };
-            h
-        }
-
-        /// (Re)create the drop-downs for the current set of rows.
-        fn build_combos(&mut self) {
-            for c in self.combos.drain(..) {
-                // SAFETY: our child window.
-                unsafe { DestroyWindow(c.hwnd) };
-            }
-            let rows: Vec<&'static Row> = self.state.groups().into_iter().flatten().collect();
-            for (i, r) in rows.into_iter().enumerate() {
-                let h = self.child(
-                    "COMBOBOX",
-                    "",
-                    CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-                    ID_COMBO0 + i,
-                );
-                for n in r.names {
-                    let t = w(n);
-                    // SAFETY: NUL-terminated string, copied by the control.
-                    unsafe { SendMessageW(h, CB_ADDSTRING, 0, t.as_ptr() as LPARAM) };
-                }
-                // SAFETY: plain control messages; the height given here is field + open list.
-                unsafe {
-                    SetWindowPos(
-                        h,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        self.s(COMBO_W),
-                        self.s(300),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    SendMessageW(h, CB_SETMINVISIBLE_, 12, 0);
-                    SendMessageW(h, CB_SETCURSEL, self.state.get(r) as WPARAM, 0);
-                }
-                self.combos.push(Combo { hwnd: h, row: r });
-            }
-            // keep tab order: combos first, then the buttons
-            for b in [self.btn_restore, self.btn_save, self.btn_play] {
-                // SAFETY: our child windows.
-                unsafe {
-                    SetWindowPos(
-                        b,
-                        HWND_BOTTOM,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    )
-                };
-            }
-        }
-
-        fn refresh_values(&self) {
-            for c in &self.combos {
-                // SAFETY: plain control message.
-                unsafe { SendMessageW(c.hwnd, CB_SETCURSEL, self.state.get(c.row) as WPARAM, 0) };
-            }
-            self.refresh_save();
-        }
-
-        fn refresh_save(&self) {
-            // SAFETY: our child window.
-            unsafe { EnableWindow(self.btn_save, self.state.dirty() as BOOL) };
-        }
-
-        /// Position everything for the current dpi and size the window to fit. `at`: top-left to use.
-        fn layout(&mut self, at: Option<(i32, i32)>) {
-            let dpi = self.dpi;
-            let s = move |v| scale(v, dpi);
-            let cw = s(CW);
-            let mut y = s(M) + s(BANNER_H) + s(M);
-            let list_top = y;
-            y += s(LIST_PAD);
-            self.labels.clear();
-            self.seps.clear();
-            let groups = self.state.groups();
-            let n = groups.len();
-            let mut ci = 0;
-            let combo_w = s(COMBO_W);
-            let combo_x = cw - s(M) - s(8) - combo_w;
-            for (gi, rows) in groups.into_iter().enumerate() {
-                for r in rows {
-                    let row_h = s(ROW_H);
-                    self.labels.push((y + row_h / 2, r.label));
-                    if let Some(c) = self.combos.get(ci) {
-                        let mut rc: RECT = RECT {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        };
-                        // SAFETY: our child window; height = closed field + drop list.
-                        unsafe {
-                            GetWindowRect(c.hwnd, &mut rc);
-                            let field_h = rc.bottom - rc.top;
-                            SetWindowPos(
-                                c.hwnd,
-                                std::ptr::null_mut(),
-                                combo_x,
-                                y + (row_h - field_h) / 2,
-                                combo_w,
-                                s(300),
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                    }
-                    ci += 1;
-                    y += row_h;
-                }
-                if gi + 1 < n {
-                    self.seps.push(y + s(SEP_H) / 2);
-                    y += s(SEP_H);
-                }
-            }
-            y += s(LIST_PAD);
-            self.list = RECT {
-                left: s(M),
-                top: list_top,
-                right: cw - s(M),
-                bottom: y,
-            };
-            y += s(M);
-            let bh = s(BTN_H);
-            // SAFETY: our child windows.
-            unsafe {
-                let place = |h: HWND, x: i32, wd: i32| {
-                    SetWindowPos(
-                        h,
-                        std::ptr::null_mut(),
-                        x,
-                        y,
-                        wd,
-                        bh,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                };
-                place(self.btn_restore, s(M), s(128));
-                place(self.btn_play, cw - s(M) - s(80), s(80));
-                place(self.btn_save, cw - s(M) - s(80) - s(6) - s(80), s(80));
-            }
-            y += bh + s(5);
-            self.link = RECT {
-                left: 0,
-                top: y,
-                right: cw,
-                bottom: y + s(LINK_H),
-            };
-            // SAFETY: measuring text on the window's DC, released right after.
-            unsafe {
-                let dc = GetDC(self.hwnd);
-                let old = SelectObject(dc, self.fonts.link as _);
-                let t: Vec<u16> = REPO_TEXT.encode_utf16().collect();
-                let mut sz = SIZE { cx: 0, cy: 0 };
-                GetTextExtentPoint32W(dc, t.as_ptr(), t.len() as i32, &mut sz);
-                SelectObject(dc, old);
-                ReleaseDC(self.hwnd, dc);
-                self.link_w = sz.cx;
-            }
-            y += s(LINK_H) + s(6);
-            let ch = y;
-
-            // window size from client size
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-            let mut r = RECT {
-                left: 0,
-                top: 0,
-                right: cw,
-                bottom: ch,
-            };
-            // SAFETY: valid RECT.
-            unsafe { AdjustWindowRectExForDpi(&mut r, style, 0, 0, self.dpi) };
-            let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-            // SAFETY: our window.
-            unsafe {
-                match at {
-                    Some((x, y)) => SetWindowPos(
-                        self.hwnd,
-                        std::ptr::null_mut(),
-                        x,
-                        y,
-                        ww,
-                        wh,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    ),
-                    None => SetWindowPos(
-                        self.hwnd,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        ww,
-                        wh,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
-                    ),
-                };
-                InvalidateRect(self.hwnd, std::ptr::null(), 1);
-            }
-        }
-
-        fn set_fonts(&mut self) {
-            let old = std::mem::replace(&mut self.fonts, Fonts::new(self.dpi));
-            for h in self.combos.iter().map(|c| c.hwnd).chain([
-                self.btn_restore,
-                self.btn_save,
-                self.btn_play,
-            ]) {
-                // SAFETY: our child windows; redraw with the new font.
-                unsafe { SendMessageW(h, WM_SETFONT, self.fonts.ui as WPARAM, 1) };
-            }
-            old.free();
-        }
-
-        fn paint(&self, dc: HDC) {
-            // SAFETY: GDI drawing on the paint DC; every object we create is deleted again.
-            unsafe {
-                let s = |v| self.s(v);
-                SetBkMode(dc, TRANSPARENT as _);
-                let fill = |r: &RECT, c: COLORREF| {
-                    let b = CreateSolidBrush(c);
-                    FillRect(dc, r, b);
-                    DeleteObject(b as _);
-                };
-                let frame = |r: &RECT, c: COLORREF| {
-                    let b = CreateSolidBrush(c);
-                    FrameRect(dc, r, b);
-                    DeleteObject(b as _);
-                };
-                let cw = s(CW);
-
-                // ---- title box
-                let banner = RECT {
-                    left: s(M),
-                    top: s(M),
-                    right: cw - s(M),
-                    bottom: s(M) + s(BANNER_H),
-                };
-                fill(&banner, C_BANNER);
-                frame(&banner, C_BANNER_EDGE);
-                let old_font = SelectObject(dc, self.fonts.title as _);
-                let words = ["INFAMOUS", "REBORN"];
-                let track = s(7);
-                let gap = s(14);
-                let mut glyphs: Vec<(Vec<u16>, i32, i32)> = Vec::new(); // (char, width, extra gap before)
-                for (wi, word) in words.iter().enumerate() {
-                    for (ci, ch) in word.encode_utf16().enumerate() {
-                        let mut sz = SIZE { cx: 0, cy: 0 };
-                        GetTextExtentPoint32W(dc, &ch, 1, &mut sz);
-                        glyphs.push((vec![ch], sz.cx, if ci == 0 && wi > 0 { gap } else { 0 }));
-                    }
-                }
-                let text_w: i32 = glyphs.iter().map(|(_, w, g)| w + g).sum::<i32>()
-                    + track * (glyphs.len() as i32 - 1);
-                let mut tm: TEXTMETRICW = std::mem::zeroed();
-                GetTextMetricsW(dc, &mut tm);
-                let cy = (banner.top + banner.bottom) / 2;
-                let plate_h = s(36);
-                let plate = RECT {
-                    left: cw / 2 - text_w / 2 - s(18),
-                    top: cy - plate_h / 2,
-                    right: cw / 2 - text_w / 2 - s(18) + text_w + s(36),
-                    bottom: cy - plate_h / 2 + plate_h,
-                };
-                let rule_h = s(2).max(2);
-                fill(
-                    &RECT {
-                        left: banner.left + s(12),
-                        top: cy - rule_h / 2,
-                        right: plate.left,
-                        bottom: cy - rule_h / 2 + rule_h,
-                    },
-                    C_PLATE,
-                );
-                fill(
-                    &RECT {
-                        left: plate.right,
-                        top: cy - rule_h / 2,
-                        right: banner.right - s(12),
-                        bottom: cy - rule_h / 2 + rule_h,
-                    },
-                    C_PLATE,
-                );
-                fill(&plate, C_PLATE);
-                SetTextColor(dc, C_WHITE);
-                let mut x = cw / 2 - text_w / 2;
-                let ty = cy - tm.tmHeight / 2;
-                for (ch, wd, g) in &glyphs {
-                    x += g;
-                    TextOutW(dc, x, ty, ch.as_ptr(), 1);
-                    x += wd + track;
-                }
-
-                // ---- settings list
-                fill(&self.list, C_WHITE);
-                frame(&self.list, C_FRAME);
-                SelectObject(dc, self.fonts.ui as _);
-                SetTextColor(dc, C_INK);
-                for (cy, label) in &self.labels {
-                    let t = w(label);
-                    let mut r = RECT {
-                        left: self.list.left + s(10),
-                        top: cy - s(ROW_H) / 2,
-                        right: cw / 2,
-                        bottom: cy + s(ROW_H) / 2,
-                    };
-                    DrawTextW(
-                        dc,
-                        t.as_ptr(),
-                        -1,
-                        &mut r,
-                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-                    );
-                }
-                for y in &self.seps {
-                    fill(
-                        &RECT {
-                            left: self.list.left + 1,
-                            top: *y,
-                            right: self.list.right - 1,
-                            bottom: y + 1,
-                        },
-                        C_RULE,
-                    );
-                }
-
-                // ---- official source link
-                SelectObject(
-                    dc,
-                    if self.link_hot {
-                        self.fonts.link_hot
-                    } else {
-                        self.fonts.link
-                    } as _,
-                );
-                SetTextColor(dc, if self.link_hot { C_LINK_HOT } else { C_LINK });
-                let t = w(REPO_TEXT);
-                let mut r = self.link;
-                DrawTextW(
-                    dc,
-                    t.as_ptr(),
-                    -1,
-                    &mut r,
-                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-                );
-                SelectObject(dc, old_font);
-            }
-        }
-
-        /// Clickable part of the link line (just the text).
-        fn link_hit(&self, x: i32, y: i32) -> bool {
-            let text_w = self.link_w;
-            let cx = (self.link.left + self.link.right) / 2;
-            y >= self.link.top
-                && y < self.link.bottom
-                && x >= cx - text_w / 2
-                && x < cx + text_w / 2
-        }
-
-        fn command(&mut self, id: usize, code: u32) -> After {
-            match id {
-                ID_PLAY if code == BN_CLICKED_ => match self.state.play() {
-                    Ok(()) => {
-                        self.played = true;
-                        After::Close
-                    }
-                    Err(e) => After::Fail(e),
-                },
-                ID_CANCEL => After::Close,
-                ID_RESTORE if code == BN_CLICKED_ => {
-                    self.state.restore_defaults();
-                    self.refresh_values();
-                    After::Nothing
-                }
-                ID_SAVE if code == BN_CLICKED_ => {
-                    let r = self.state.save();
-                    self.refresh_save();
-                    match r {
-                        Ok(()) => After::Nothing,
-                        Err(e) => After::Fail(e),
-                    }
-                }
-                i if i >= ID_COMBO0 && code == CBN_SELCHANGE_ => {
-                    if let Some(c) = self.combos.get(i - ID_COMBO0) {
-                        // SAFETY: plain control message.
-                        let sel = unsafe { SendMessageW(c.hwnd, CB_GETCURSEL, 0, 0) };
-                        if sel >= 0 {
-                            self.state.cur.insert(c.row.key, sel as usize);
-                        }
-                    }
-                    self.refresh_save();
-                    After::Nothing
-                }
-                _ => After::Nothing,
-            }
-        }
-    }
-
-    fn lo(v: usize) -> u32 {
-        (v & 0xFFFF) as u32
-    }
-    fn hi(v: usize) -> u32 {
-        ((v >> 16) & 0xFFFF) as u32
-    }
-    fn mouse_xy(l: LPARAM) -> (i32, i32) {
-        (
-            (l & 0xFFFF) as i16 as i32,
-            ((l >> 16) & 0xFFFF) as i16 as i32,
-        )
-    }
-
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        match msg {
-            WM_CLOSE => {
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                return 0;
-            }
-            WM_ERASEBKGND => {} // default: COLOR_BTNFACE from the class brush
-            _ => {}
-        }
-        // Everything else needs the state; never hold it across a modal call (message box).
-        let after = APP.with(|a| {
-            let Ok(mut g) = a.try_borrow_mut() else {
-                return None;
-            };
-            let app = g.as_mut()?;
-            if app.hwnd != hwnd {
-                return None;
-            }
-            match msg {
-                WM_PAINT => {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let dc = BeginPaint(hwnd, &mut ps);
-                    app.paint(dc);
-                    EndPaint(hwnd, &ps);
-                    Some((0, After::Nothing))
-                }
-                WM_COMMAND => Some((0, app.command(lo(wp) as usize, hi(wp)))),
-                WM_MOUSEMOVE => {
-                    let (x, y) = mouse_xy(lp);
-                    let hot = app.link_hit(x, y);
-                    if hot != app.link_hot {
-                        app.link_hot = hot;
-                        InvalidateRect(hwnd, &app.link, 0);
-                    }
-                    let mut t = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    TrackMouseEvent(&mut t);
-                    Some((0, After::Nothing))
-                }
-                WM_MOUSELEAVE_ => {
-                    if app.link_hot {
-                        app.link_hot = false;
-                        InvalidateRect(hwnd, &app.link, 0);
-                    }
-                    Some((0, After::Nothing))
-                }
-                WM_SETCURSOR if app.link_hot && lo(lp as usize) == HTCLIENT => {
-                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
-                    Some((1, After::Nothing))
-                }
-                WM_LBUTTONUP => {
-                    let (x, y) = mouse_xy(lp);
-                    if app.link_hit(x, y) {
-                        let (op, url) = (w("open"), w(REPO_URL));
-                        ShellExecuteW(
-                            hwnd,
-                            op.as_ptr(),
-                            url.as_ptr(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            SW_SHOWNORMAL,
-                        );
-                    }
-                    Some((0, After::Nothing))
-                }
-                WM_FEATURES => {
-                    let f = Features {
-                        dlss: wp & 1 != 0,
-                        fsr: wp & 2 != 0,
-                    };
-                    let before = app.state.groups().into_iter().flatten().count();
-                    app.state.set_features(f);
-                    if app.state.groups().into_iter().flatten().count() != before {
-                        app.build_combos();
-                        app.layout(None);
-                    }
-                    Some((0, After::Nothing))
-                }
-                WM_DPICHANGED_ => {
-                    app.dpi = hi(wp).max(96);
-                    app.set_fonts();
-                    let r = &*(lp as *const RECT);
-                    app.layout(Some((r.left, r.top)));
-                    Some((0, After::Nothing))
-                }
-                _ => None,
-            }
-        });
-        match after {
-            Some((ret, After::Nothing)) => ret,
-            Some((ret, After::Fail(e))) => {
-                message(&e);
-                ret
-            }
-            Some((ret, After::Close)) => {
-                DestroyWindow(hwnd);
-                ret
-            }
-            None => DefWindowProcW(hwnd, msg, wp, lp),
-        }
-    }
-
-    /// Modern (Windows 10/11) control look: activate Common Controls 6 from a tiny manifest.
-    fn visual_styles() {
-        let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <dependency><dependentAssembly>
-    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
-      processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
-  </dependentAssembly></dependency>
-</assembly>
-"#;
-        let path = std::env::temp_dir().join("infamous-launcher.manifest");
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(manifest)
-            && std::fs::write(&path, manifest).is_err()
-        {
-            return;
-        }
-        let p = w(&path.to_string_lossy());
-        // SAFETY: ACTCTXW is plain data; the path string outlives the call.
-        unsafe {
-            let mut ctx: ACTCTXW = std::mem::zeroed();
-            ctx.cbSize = std::mem::size_of::<ACTCTXW>() as u32;
-            ctx.lpSource = p.as_ptr();
-            let h = CreateActCtxW(&ctx);
-            if h != INVALID_HANDLE_VALUE {
-                let mut cookie = 0usize;
-                ActivateActCtx(h, &mut cookie);
-            }
-            let icc = INITCOMMONCONTROLSEX {
-                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_STANDARD_CLASSES,
-            };
-            InitCommonControlsEx(&icc);
-        }
-    }
-
-    fn make_icon(n: usize) -> HICON {
-        let rgba = icon_rgba(n);
-        let mut bgra = rgba.clone();
-        for p in bgra.chunks_exact_mut(4) {
-            p.swap(0, 2);
-        }
-        let and = vec![0u8; n * n / 8];
-        // SAFETY: buffers sized for an n x n 32-bpp icon.
-        unsafe {
-            CreateIcon(
-                GetModuleHandleW(std::ptr::null()),
-                n as i32,
-                n as i32,
-                1,
-                32,
-                and.as_ptr(),
-                bgra.as_ptr(),
-            )
-        }
-    }
-
-    /// Shows the window; returns true when Play was pressed (and succeeded).
-    pub fn run(state: State) -> bool {
-        // SAFETY: plain Win32 window setup and message loop on this (the only UI) thread.
-        unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            visual_styles();
-            let inst = GetModuleHandleW(std::ptr::null());
-            let class = w("inFamousRebornLauncher");
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: inst,
-                hIcon: make_icon(32),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class.as_ptr(),
-                hIconSm: make_icon(16),
-            };
-            RegisterClassExW(&wc);
-            let title = w("inFamous Reborn - Options");
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-            let hwnd = CreateWindowExW(
-                WS_EX_CONTROLPARENT,
-                class.as_ptr(),
-                title.as_ptr(),
-                style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                100,
-                100,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                inst,
-                std::ptr::null(),
-            );
-            if hwnd.is_null() {
-                return state.launch.settings_only;
-            }
-            let mut dpi = GetDpiForWindow(hwnd);
-            if dpi == 0 {
-                dpi = GetDpiForSystem().max(96);
-            }
-
-            // exe scan (first run only; cached afterwards)
-            if state.features.is_none() {
-                let (exe, cache) = (state.launch.exe.clone(), state.launch.cache_path());
-                let target = hwnd as usize;
-                std::thread::spawn(move || {
-                    let f = scan_features(&exe, &cache);
-                    let bits = f.dlss as usize | (f.fsr as usize) << 1;
-                    PostMessageW(target as HWND, WM_FEATURES, bits, 0);
-                });
-            }
-
-            let mut app = Win {
-                hwnd,
-                state,
-                dpi,
-                fonts: Fonts::new(dpi),
-                combos: Vec::new(),
-                labels: Vec::new(),
-                seps: Vec::new(),
-                list: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                btn_restore: std::ptr::null_mut(),
-                btn_save: std::ptr::null_mut(),
-                btn_play: std::ptr::null_mut(),
-                link: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                link_w: 0,
-                link_hot: false,
-                played: false,
-            };
-            app.btn_restore = app.child(
-                "BUTTON",
-                "Restore to Defaults",
-                BS_PUSHBUTTON as u32,
-                ID_RESTORE,
-            );
-            app.btn_save = app.child("BUTTON", "Save", BS_PUSHBUTTON as u32, ID_SAVE);
-            app.btn_play = app.child("BUTTON", "Play", BS_DEFPUSHBUTTON as u32, ID_PLAY);
-            app.build_combos();
-            app.layout(None);
-            app.refresh_save();
-
-            // centre on the work area of the window's monitor
-            let mut wr = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            GetWindowRect(hwnd, &mut wr);
-            let mut work = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
-            let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                work.left + (work.right - work.left - ww) / 2,
-                work.top + (work.bottom - work.top - wh) / 2,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER,
-            );
-            let play = app.btn_play;
-            APP.with(|a| *a.borrow_mut() = Some(app));
-
-            ShowWindow(hwnd, SW_SHOW);
-            UpdateWindow(hwnd);
-            SetFocus(play);
-
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if IsDialogMessageW(hwnd, &msg) == 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            APP.with(|a| {
-                let app = a.borrow_mut().take();
-                app.map(|x| {
-                    x.fonts.free();
-                    x.played
-                })
-                .unwrap_or(false)
-            })
-        }
-    }
-}
-
-/// The app icon (a zig-zag bolt on a dark rounded square), `n` x `n` RGBA.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn icon_rgba(n: usize) -> Vec<u8> {
-    let k = n as f32 / 64.0;
-    let pts: Vec<(f32, f32)> = [(0.64, 0.10), (0.30, 0.52), (0.62, 0.48), (0.36, 0.92)]
-        .iter()
-        .map(|&(x, y)| (x * n as f32, y * n as f32))
-        .collect();
-    let dist = |px: f32, py: f32| -> f32 {
-        pts.windows(2)
-            .map(|w| {
-                let ((ax, ay), (bx, by)) = (w[0], w[1]);
-                let (dx, dy) = (bx - ax, by - ay);
-                let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
-            })
-            .fold(f32::MAX, f32::min)
-    };
-    let mut rgba = vec![0u8; n * n * 4];
-    let (r, thick) = (12.0 * k, (5.0 * k).max(1.6));
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (cx, cy) = (fx.clamp(r, n as f32 - r), fy.clamp(r, n as f32 - r));
-            let inside_bg = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() <= r;
-            let d = dist(fx, fy);
-            let i = (y * n + x) * 4;
-            if d < thick {
-                let a = (thick - d).clamp(0.0, 1.0);
-                let (r0, g0, b0) = (0x10 as f32, 0x13 as f32, 0x19 as f32);
-                rgba[i] = (r0 + (0x6C as f32 - r0) * a) as u8;
-                rgba[i + 1] = (g0 + (0xC0 as f32 - g0) * a) as u8;
-                rgba[i + 2] = (b0 + (0xFF as f32 - b0) * a) as u8;
-                rgba[i + 3] = 255;
-            } else if inside_bg {
-                rgba[i..i + 4].copy_from_slice(&[0x10, 0x13, 0x19, 255]);
-            }
-        }
-    }
-    rgba
-}
-
-fn main() {
+fn main() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let loaded = if argv.iter().any(|a| a == "--settings-only") {
-        Launch::from_args(&argv)
+    let start = if argv.iter().any(|a| a == "--settings-only") {
+        Start::Settings(launch::Launch::from_args(&argv).unwrap_or_else(|e| fail(&e)))
     } else {
-        Launch::load()
+        Start::Normal
     };
-    let launch = match loaded {
-        Ok(l) => l,
-        Err(e) => {
-            message(&e);
-            std::process::exit(1);
+    if argv.iter().any(|a| a == "--play" || a == "-play") {
+        let r = setup::installed_location("inFamous", None)
+            .ok_or_else(|| "The game is not installed yet.".to_string())
+            .and_then(|d| launch::Launch::load(&d))
+            .and_then(|l| l.start());
+        if let Err(e) = r {
+            fail(&e);
         }
-    };
-    if !launch.settings_only && argv.iter().any(|a| a == "--play" || a == "-play") {
-        if let Err(e) = launch.start() {
-            message(&e);
-            std::process::exit(1);
-        }
-        return;
+        return Ok(());
     }
-    let settings_only = launch.settings_only;
-    #[cfg(windows)]
-    let played = win::run(State::new(launch));
-    #[cfg(not(windows))]
-    let played = {
-        // No window off Windows (development only): behave like Play with the saved settings.
-        let mut s = State::new(launch);
-        match s.play() {
-            Ok(()) => true,
-            Err(e) => {
-                message(&e);
-                false
-            }
-        }
+    let settings_only = matches!(start, Start::Settings(_));
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([820.0, 560.0])
+            .with_title("inFamous")
+            .with_icon(window_icon()),
+        centered: true,
+        ..Default::default()
     };
-    if settings_only && !played {
-        std::process::exit(1);
+    let r = eframe::run_native(
+        "inFamous",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc, start)))),
+    );
+    if settings_only {
+        std::process::exit(1); // closed without Play
     }
+    r
 }

@@ -42,6 +42,8 @@ extern "C" void ydkj_host_bt(const char* tag);
 #endif
 
 extern "C" uint8_t* vm_base;
+extern "C" uint32_t* volatile g_texsf_pg;            /* local TEX_SF (spu_coherency.c) */
+extern "C" void texsf_note(uint32_t ea, uint32_t n);
 extern "C" void ppu_guest_caller(char* out, size_t n);
 extern "C" uint32_t ppu_vm_size;
 extern "C" void     ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
@@ -167,6 +169,13 @@ static int fs_is_story_cutscene(const char* gpath)
     if (!strstr(name, ".bik")) return 0;
     return strncmp(name, "splash_", 7) != 0 && strncmp(name, "infamous_logo", 13) != 0;
 }
+static int fs_skip_intro_movie(const char* gpath)
+{
+    const char* e = getenv("SKIP_INTRO");
+    if (!e || e[0] != '1') return 0;
+    const char* d = strstr(gpath, "/movies/cutscene/splash_");
+    return d && strstr(d, ".bik") != nullptr;
+}
 static char    g_fd_path[FS_MAX][192];   /* guest path per fd (diagnostics) */   /* 1 if this fd is an open .usm movie (read tracker) */
 static DIR*  g_dirs[FS_MAX];
 static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir stat) */
@@ -221,6 +230,12 @@ static void cellFsOpen(ppu_context* ctx)
             ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
             return;
         }
+    }
+    /* local: SKIP_INTRO=1 (settings menu) hides the startup logo movie (movies/cutscene/splash_*.bik: the Sony
+     * card and the Sucker Punch logo), so the game goes straight on as when a movie is missing. */
+    if (fs_skip_intro_movie(gpath)) {
+        fprintf(stderr, "[fs] SKIP_INTRO: '%s' hidden\n", gpath);
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
     int hfd = open(hpath, oflags | O_BINARY, 0666);
     if (hfd < 0) {
@@ -403,6 +418,7 @@ static void cellFsRead(ppu_context* ctx)
     fs_prefault(buf, nbytes);
     const unsigned long long _hz0 = hz_tsc();   /* v225A */
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
+    if (g_texsf_pg && n) texsf_note((uint32_t)buf, (uint32_t)n);   /* local TEX_SF */
     { const long long _hzd = (long long)(hz_tsc() - _hz0); hz_add(HZ_FS_TSC, _hzd); hz_add(HZ_FS_N, 1); hz_add(HZ_FS_BYTES, (long long)n);
       if (ps3_hz_is_main()) { hz_add(HZ_FS_MAIN_TSC, _hzd); hz_add(HZ_FS_MAIN_N, 1); } }
     /* v114 FS_READ_DELAY_MS=<ms> (default 0 = off): CAUSAL TEST, not a fix. Sleep after every exactly-64 KB
@@ -790,6 +806,7 @@ static void cellFsAioRead(ppu_context* ctx)
         const unsigned long long _hz0 = hz_tsc();   /* v225A */
         if (HOST_FSEEK64(g_files[fd], offset) == 0)
             n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
+        if (g_texsf_pg && n) texsf_note((uint32_t)buf, (uint32_t)n);   /* local TEX_SF */
         { const long long _hzd = (long long)(hz_tsc() - _hz0); hz_add(HZ_FS_TSC, _hzd); hz_add(HZ_FS_N, 1); hz_add(HZ_FS_BYTES, (long long)n);
           if (ps3_hz_is_main()) { hz_add(HZ_FS_MAIN_TSC, _hzd); hz_add(HZ_FS_MAIN_N, 1); } }
         err = CELL_OK;

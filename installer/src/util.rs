@@ -462,6 +462,31 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
+/// Whether `data` holds the folder path `dir`, in any case and with either kind of slash.
+pub fn contains_path(data: &[u8], dir: &str) -> bool {
+    let norm = |b: u8| {
+        if b == b'\\' {
+            b'/'
+        } else {
+            b.to_ascii_lowercase()
+        }
+    };
+    let want: Vec<u8> = dir.bytes().map(norm).collect();
+    want.len() > 3
+        && data
+            .windows(want.len())
+            .any(|w| w.iter().zip(&want).all(|(a, b)| norm(*a) == *b))
+}
+
+#[cfg(test)]
+#[test]
+fn finds_a_path_in_any_spelling() {
+    let home = "C:\\Users\\Some One";
+    assert!(contains_path(b"gitdir: c:/users/some one/x", home));
+    assert!(contains_path(b"..C:\\Users\\Some One\\.cargo", home));
+    assert!(!contains_path(b"C:\\Users\\Somebody", home));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

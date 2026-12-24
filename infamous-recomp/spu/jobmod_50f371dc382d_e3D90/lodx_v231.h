@@ -12,6 +12,7 @@
 extern volatile int g_lodx_f5_off;   /* rsx_d3d12_backend.c, F5 */
 extern volatile float g_v237_lodf;   /* v237B ADAPT_LOD factor (stubs.cpp / infamous_clock_probe.h); 1 = exactly the old path */
 #include "lodx_v233.h"   /* v233B per-class job LOD + LOD_STATS */
+#include "walk_job.h"    /* hand-written walker: per-job planes */
 static void lodx_v231_apply_inner(spu_context* ctx, uint32_t p)
 {
     static volatile float s_scale = -1.f;
@@ -73,6 +74,7 @@ static void lodx_v231_apply_inner(spu_context* ctx, uint32_t p)
 }
 static void lodx_v231_apply(spu_context* ctx, uint32_t p)
 {
+    walk_new_job(ctx);
     lodx_v231_apply_inner(ctx, p);
     lodx233_job(ctx, p);   /* v233B: capture this job's table (after v231 scaling) */
 }

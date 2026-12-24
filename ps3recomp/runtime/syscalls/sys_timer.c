@@ -104,9 +104,66 @@ static void write_be64(uint32_t addr, uint64_t val)
  *
  * r3 = microseconds
  * -----------------------------------------------------------------------*/
+/* v247 HITCH_ALL=1: ring of the MAIN guest thread's usleep calls (QPC time, guest lr, requested us), read by
+ * ps3_prof_hitch_dump for every slow frame: which poll site the main thread sat in during the frame. Time per
+ * site = sum of the gaps between consecutive calls from the same lr (a poll loop's period), gaps < 2 ms only. */
+#ifdef _WIN32
+static struct { long long t; uint32_t lr; uint32_t us; } s_sring[16384];
+static volatile long s_sring_i = 0;
+static int s_sring_on = -1;
+void ps3_sleepring_dump(long long from, const char* tag)
+{
+    if (s_sring_on != 1) return;
+    enum { NS = 64 };
+    uint32_t lr[NS]; unsigned n[NS]; double ms[NS]; int ns = 0;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    const long end = s_sring_i;
+    long q = end - 1;
+    while (q >= 0 && q > end - 16384 && s_sring[q & 16383].t >= from) q--;
+    q++;
+    for (; q < end; q++) {
+        const uint32_t a = s_sring[q & 16383].lr;
+        int k = 0; for (; k < ns; k++) if (lr[k] == a) break;
+        if (k == ns) { if (ns == NS) continue; lr[ns] = a; n[ns] = 0; ms[ns] = 0; ns++; }
+        n[k]++;
+        if (q + 1 < end && s_sring[(q + 1) & 16383].lr == a) {
+            const double g = (double)(s_sring[(q + 1) & 16383].t - s_sring[q & 16383].t) * 1000.0 / (double)f.QuadPart;
+            if (g < 2.0) ms[k] += g;
+        }
+    }
+    for (int r = 0; r < 6; r++) {
+        int b = -1; for (int k = 0; k < ns; k++) if (n[k] && (b < 0 || ms[k] > ms[b])) b = k;
+        if (b < 0) break;
+        fprintf(stderr, "%s sleep lr %08X calls %u polled %.2f ms\n", tag, lr[b], n[b], ms[b]);
+        n[b] = 0;
+    }
+}
+#else
+void ps3_sleepring_dump(long long from, const char* tag) { (void)from; (void)tag; }
+#endif
+
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
+#ifdef _WIN32
+    { static int s_cw = -1; if (s_cw) { if (s_cw < 0) s_cw = getenv("CNTW") ? 1 : 0;   /* CNTW=1: cellSpurs.c ps3_cntw_usleep */
+        if (s_cw && (uint32_t)ctx->lr == 0x116824u && ctx->thread_id == 1) { extern void ps3_cntw_usleep(ppu_context*); ps3_cntw_usleep(ctx); } } }
+    { static int s_pd = -1; if (s_pd) { if (s_pd < 0) s_pd = getenv("PIPEDBG") ? 1 : 0;   /* PIPEDBG=1: cellGcmSys.c ps3_pipedbg_usleep */
+        if (s_pd && (uint32_t)ctx->lr == 0x116824u && ctx->thread_id == 1) { extern void ps3_pipedbg_usleep(ppu_context*); ps3_pipedbg_usleep(ctx); } } }
+    if ((uint32_t)ctx->lr == 0x116824u && ctx->thread_id == 1) { extern void ps3_pipe_bufwait(ppu_context*); ps3_pipe_bufwait(ctx); }   /* PIPE: buffer-full wait -> send the deferred frame (ppu_recomp_000.cpp) */
+#endif
+#ifdef _WIN32
+    if (s_sring_on != 0) {
+        extern int ps3_hz_is_main(void);
+        if (s_sring_on < 0) { const char* e = getenv("HITCH_ALL"); s_sring_on = (e && *e == '1') ? 1 : 0; }
+        if (s_sring_on == 1 && ps3_hz_is_main()) {
+            LARGE_INTEGER t; QueryPerformanceCounter(&t);
+            const long i = s_sring_i;
+            s_sring[i & 16383].t = t.QuadPart; s_sring[i & 16383].lr = (uint32_t)ctx->lr; s_sring[i & 16383].us = (uint32_t)usec;
+            s_sring_i = i + 1;
+        }
+    }
+#endif
     { extern unsigned long long ps3_qpc_us(void);
       static int n=0; if ((n < 60 && n++ < 60))
         fprintf(stderr, "[WAIT] t=%lluus timer_usleep(%llu us) lr=0x%08llX cia=0x%08llX\n", ps3_qpc_us(),
@@ -217,6 +274,9 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     { extern int ps3_spurs_kick_us(void); extern void ps3_spurs_kick(void);
       static int s_kus = -2; if (s_kus == -2) s_kus = ps3_spurs_kick_us();
       if (s_kus >= 0 && usec <= (uint64_t)s_kus) ps3_spurs_kick(); }
+
+    /* LANE_LATE_US (cellSpurs.c): main stuck on particle jobs -> idle particle lanes rejoin */
+    if (usec == 1) { extern void ps3_taskwait_late(void); ps3_taskwait_late(); }
 
     /* v183 PS3_USLEEP_CAP=<lr-hex>:<us>[,<lr-hex>:<us>...]: shorten the sleep of a known POLL site.
      * A poll loop re-checks its condition after every usleep, so waking early only makes it notice

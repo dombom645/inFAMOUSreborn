@@ -1,0 +1,528 @@
+--- a/infamous-recomp/recompiled/ppu_recomp_000.cpp
++++ infamous-recomp/recompiled/ppu_recomp_000.cpp
+@@ -2,7 +2,2 @@
+ #include "ppu_recomp.h"
+-extern "C" int ps3_pad_no_decay(uint32_t site);   /* cellPad.c, pad_hooks.py */
+-extern "C" int ps3_pad_game_dz(uint32_t site, double m, double* out); extern "C" float ps3_pad_cam_accel_k(void);   /* cellPad.c, pad_hooks.py */
+-void func_000A2800_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_001E4408_nat(ppu_context* ctx);   /* main_native.cpp */
+-extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
+ void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -13,2 +8,3 @@
+ void func_00280E28_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00098090_pause(ppu_context* ctx); void func_000DF220_fast(ppu_context* ctx); void func_000DF220_pause(ppu_context* ctx); void func_000DF220_run(ppu_context* ctx); void func_0016EFF0_fast(ppu_context* ctx); void func_00217760_fast(ppu_context* ctx); void func_00218F30_fast(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
+ void func_000285A0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -35,5 +31,2 @@
+ void func_0014D858_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_000259A0_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00025F30_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_0025E418_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -55,2 +48,5 @@
+ void func_0041AF30_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_000259A0_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00025F30_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_002BA8B0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -87,2 +83,4 @@
+ void func_00389200_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_000A2800_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_001E4408_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_000CEF88_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -98,2 +96,4 @@
+ void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
++extern "C" int ps3_pad_game_dz(uint32_t site, double m, double* out); extern "C" float ps3_pad_cam_accel_k(void);   /* cellPad.c, pad_hooks.py */
++extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
+ void func_001E1B78_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -102,3 +102,2 @@
+ #include "../anim_par.h"
+-void func_00098090_pause(ppu_context* ctx); void func_000DF220_fast(ppu_context* ctx); void func_000DF220_pause(ppu_context* ctx); void func_000DF220_run(ppu_context* ctx); void func_0016EFF0_fast(ppu_context* ctx); void func_00217760_fast(ppu_context* ctx); void func_00218F30_fast(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
+ #include <stdio.h>
+@@ -273,2 +272,52 @@
+ extern "C" void ps3_hle_call(unsigned int nid, ppu_context* ctx);
++extern "C" int ps3_pipe_on(void); extern "C" int ps3_pipe_inflight(uint32_t list);   /* PIPE frame pipelining (cellSpurs.c) */
++extern "C" int ps3_pipe_wait_wid(int wid, double max_ms); extern "C" int ps3_pipe_early(void); extern "C" void ps3_pipe_ph(int ph);
++extern "C" long ps3_pipe_kicks(int wid); extern "C" double ps3_pipe_now_ms(void); extern "C" int ps3_pipe_list_wid(uint32_t list);
++static long g_pipe_k0, g_pipe_kd, g_pipe_kb;   /* PIPE: main-thread w0 kicks: before the drain, by the drain, by the rest of the deferred block */
++extern "C" void ps3_taskwait_begin(void); extern "C" void ps3_taskwait_spin(void); extern "C" void ps3_taskwait_end(void);
++extern "C" int ps3_pipe_allow(void);   /* PIPE: gameplay frame (draw-count gate), cellSpurs.c */
++static int g_pipe_now, g_pipe_began;   /* this iteration pipelines; block B already ran begin-frame for the next update */
++static int g_pipe_pend, g_pipe_nd, g_pipe_early; static uint32_t g_pipe_def[32];
++static int g_pipe_flushed;   /* PIPE: the buffer-full wait already ran last frame's drain..present this iteration (block B skips it) */
++static uint64_t g_pf_r17, g_pf_r23, g_pf_r24; static ppu_context* g_pf_ctx;   /* frame-loop registers block B uses */
++
++/* PIPE_W0WAIT bits (default 256 = before func_0024B2B0, clean on the power rail at 86.8 fps; 4 = loop top also held in play): 32/64/128/256 before func_0010DBE8/00219FF8/002C0388/0024B2B0 inside T; 16 before the PIPE_EARLY calls (normal order runs them after the particle jobs finish; func_0021A020 resets allocators); before 1 block B (ph5), 2 the tail (ph9), 4 the loop top (ph1), 8 the update (ph3),
++ * wait until every busy w0 (particle) lane has left its policy module once. Stats per point every 600 frames. */
++extern "C" volatile int g_w0wp_bit;
++extern "C" int ps3_dfree_on(void);
++static void ps3_pipe_w0wait(int bit)
++{
++    g_w0wp_bit = bit;   /* local W0WP: which top-of-frame call is running */
++    static int s_w = -1; static long s_n[512], s_waited[512], s_gu; static double s_tot[512], s_max[512];
++    if (s_w < 0) { const char* e = getenv("PIPE_W0WAIT"); s_w = e && *e ? (int)strtol(e, NULL, 0) : (ps3_dfree_on() ? 0 : 256);   /* local DFREE makes the particle wait unnecessary */ fprintf(stderr, "[PIPE] PIPE_W0WAIT %d\n", s_w); }
++    if (!(s_w & bit) || !(g_pipe_now || g_pipe_began)) return;   /* g_pipe_began: the last iteration pipelined, its tail jobs started after block B */
++    const double t0 = ps3_pipe_now_ms();
++    const int ok = ps3_pipe_wait_wid(0, 50.0);
++    const double dt = ps3_pipe_now_ms() - t0;
++    s_n[bit]++; if (dt > 0.01) s_waited[bit]++; s_tot[bit] += dt; if (dt > s_max[bit]) s_max[bit] = dt;
++    if (!ok && ++s_gu <= 20) fprintf(stderr, "[PIPE] w0 wait (point %d) gave up after 50 ms\n", bit);
++    if (s_n[bit] % 600 == 0 && bit == (s_w & -s_w)) {
++        fprintf(stderr, "[PIPE] w0 wait, last 600 frames (waited frames, avg ms, max ms):");
++        static const char* nm[9] = {"blockB", "tail", "top", "update", "before-early", "before-DBE8", "before-9FF8", "before-0388", "before-B2B0"};
++        for (int b = 1, k = 0; b <= 256; b <<= 1, k++) if (s_w & b) { fprintf(stderr, " %s %ld %.3f %.2f;", nm[k], s_waited[b], s_tot[b] / 600.0, s_max[b]); s_waited[b] = 0; s_tot[b] = 0; s_max[b] = 0; }
++        fprintf(stderr, " give-ups %ld total\n", s_gu);
++    }
++}
++/* ALLOCPH=1 (diagnostic): bytes taken from the per-frame arena ([[TOC-0x7E80]-0x7FF4]+0x2028: base, cur, end) by phase.
++ * Points: 0 after begin-frame (update starts), 1 after the w16 wait, 3 after a PIPE deferred begin, 2 after func_0024B2B0 (tail end). */
++static void ps3_allocph(int pt)
++{
++    static int on = -1; if (on < 0) { const char* e = getenv("ALLOCPH"); on = e && *e == '1'; }
++    if (!on) return;
++    static uint32_t last; static int lastpt = -1; static double sum[4][4]; static long n[4][4], nz[4][4], frames;
++    const uint32_t obj = vm_read32(vm_read32(0x0078BFC0u - 0x7E80) - 0x7FF4);
++    const uint32_t cur = vm_read32(obj + 0x2028 + 4), base = vm_read32(obj + 0x2028);
++    if (lastpt >= 0) { const int64_t d = (cur && last) ? (int64_t)cur - (int64_t)last : 0; sum[lastpt][pt] += (double)d; n[lastpt][pt]++; if (d) nz[lastpt][pt]++; }
++    if (pt == 2 && ++frames % 600 == 0) {
++        fprintf(stderr, "[ALLOCPH] last 600 frames, arena bytes/frame by span (from->to: avg bytes, spans with any): cur 0x%08X base 0x%08X\n", cur, base);
++        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) if (n[i][j]) fprintf(stderr, "[ALLOCPH]   %d->%d: %.0f B (%ld of %ld)\n", i, j, sum[i][j] / n[i][j], nz[i][j], n[i][j]);
++        memset(sum, 0, sizeof sum); memset(n, 0, sizeof n); memset(nz, 0, sizeof nz);
++    }
++    last = cur; lastpt = pt;
++}
+ extern "C" void ps3_pad_mouse_inject(uint32_t ctrl);   /* v151 */
+@@ -293,2 +342,36 @@
+ 
++/* PIPE buffer-full flush: the update (U) of a pipelined iteration can fill the command ring and wait (func_001167C4,
++ * usleep loop at 0x116860) for GPU progress that only last frame's deferred drain/present would submit -> deadlock
++ * (loading screens, 12k+ draw frames). sys_timer_usleep calls this on that wait (main thread, lr 0x116824); after
++ * 1 ms of waiting it runs block B's drain .. present right here, with block B's registers, and restores the wait's. */
++extern "C" volatile int g_pipe_ph;
++extern "C" void ps3_pipe_bufwait(ppu_context* ctx)
++{
++    static double s_t0; static long s_n, s_skip; static int s_in, s_lastph = -1;
++    if (!g_pipe_pend || g_pipe_flushed || s_in || ctx != g_pf_ctx) return;
++    if (g_pipe_ph != 3) { if (s_skip++ < 10) fprintf(stderr, "[PIPE] buffer-full wait in phase %d (not the update): no flush\n", g_pipe_ph); return; }
++    if (g_pipe_early != 7) return;   /* the flush mirrors block B with all three early calls moved out (default) */
++    const double now = ps3_pipe_now_ms();
++    if (s_lastph != 3 || now - s_t0 > 100.0) { s_t0 = now; s_lastph = 3; return; }   /* first sight: start the clock */
++    if (now - s_t0 < 1.0) return;
++    s_lastph = -1; s_in = 1;
++    ppu_context sv; memcpy(&sv, ctx, offsetof(ppu_context, cia));
++    g_pipe_k0 = ps3_pipe_kicks(0);
++    ctx->lr = 0x00192D88; func_000B20D0(ctx); DRAIN_TRAMPOLINE(ctx);
++    g_pipe_kd = ps3_pipe_kicks(0) - g_pipe_k0;
++    ctx->gpr[3] = (uint32_t)g_pf_r17;
++    ctx->lr = 0x00192D94; func_001164E8(ctx); DRAIN_TRAMPOLINE(ctx);
++    for (int _i = 0; _i < g_pipe_nd; _i++) {
++        ctx->gpr[3] = g_pipe_def[_i]; ctx->lr = 0x00192DF8; func_002CF028(ctx); DRAIN_TRAMPOLINE(ctx); }
++    g_pipe_nd = 0;
++    ctx->gpr[3] = (uint32_t)g_pf_r23;
++    ctx->lr = 0x00192DA0; func_002CEFD8(ctx); DRAIN_TRAMPOLINE(ctx);
++    ctx->gpr[4] = 1; ctx->gpr[3] = (uint32_t)g_pf_r24;
++    ctx->lr = 0x00192DBC; func_000BEE78(ctx); DRAIN_TRAMPOLINE(ctx);
++    g_pipe_kb = ps3_pipe_kicks(0) - g_pipe_k0 - g_pipe_kd;
++    memcpy(ctx, &sv, offsetof(ppu_context, cia));
++    g_pipe_flushed = 1; s_in = 0;
++    if (++s_n <= 20 || s_n % 100 == 0) fprintf(stderr, "[PIPE] buffer-full wait during the update: sent last frame early (%ld so far, waited %.1f ms)\n", s_n, now - s_t0);
++}
++
+ 
+@@ -442204,2 +442287,3 @@
+ loc_00192D48:
++        ps3_pipe_ph(1); g_pipe_now = ps3_pipe_on() && ps3_pipe_allow(); ps3_pipe_w0wait(4); g_pf_r17 = ctx->gpr[17]; g_pf_r23 = ctx->gpr[23]; g_pf_r24 = ctx->gpr[24]; g_pf_ctx = ctx;
+         ctx->gpr[3] = ctx->gpr[26] | ctx->gpr[26];
+@@ -442208,2 +442292,3 @@
+         ctx->gpr[3] = ppc_rldicl(ctx->gpr[18], 0, 32);
++        ps3_pipe_w0wait(32);
+         ctx->lr = 0x00192D5C; func_0010DBE8(ctx); DRAIN_TRAMPOLINE(ctx);
+@@ -442211,2 +442296,3 @@
+         ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];
++        ps3_pipe_w0wait(64);
+         ctx->lr = 0x00192D68; func_00219FF8(ctx); DRAIN_TRAMPOLINE(ctx);
+@@ -442214,2 +442300,3 @@
+         ctx->gpr[3] = ctx->gpr[29] | ctx->gpr[29];
++        ps3_pipe_w0wait(128);
+         ctx->lr = 0x00192D74; func_002C0388(ctx); DRAIN_TRAMPOLINE(ctx);
+@@ -442217,3 +442304,20 @@
+         ctx->gpr[3] = ctx->gpr[29] | ctx->gpr[29];
++        ps3_pipe_w0wait(256);
+         ctx->lr = 0x00192D80; func_0024B2B0(ctx); DRAIN_TRAMPOLINE(ctx);
++        ps3_allocph(2);
++        ps3_pipe_ph(2);
++        if (g_pipe_now) { g_pipe_pend = 1; g_pipe_early = ps3_pipe_early();   /* PIPE_EARLY: these stay before the update */
++            ps3_pipe_w0wait(16);   /* the early calls ran after the tail's particle jobs finished in normal order (func_0021A020 resets their allocators) */
++            if (g_pipe_early & 1) {
++        ctx->gpr[3] = ctx->gpr[26] | ctx->gpr[26];
++        ctx->lr = 0x00192DAC; func_0024EC70(ctx); DRAIN_TRAMPOLINE(ctx);
++            }
++            if (g_pipe_early & 2) {
++        ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];
++        ctx->lr = 0x00192DC8; func_0021A020(ctx); DRAIN_TRAMPOLINE(ctx);
++            }
++            if (g_pipe_early & 4) {
++        ctx->lr = 0x00192DD0; func_0055D06C(ctx); DRAIN_TRAMPOLINE(ctx);
++            }
++            goto loc_pipe_chk; }   /* PIPE: drain..present runs after the next update */
+         /* nop */;
+@@ -442238,2 +442342,3 @@
+         ctx->lr = 0x00192DD0; func_0055D06C(ctx); DRAIN_TRAMPOLINE(ctx);
++loc_pipe_chk:
+         ctx->gpr[2] = 0x0078BFC0ULL; /*TOCFIX ld r2,N(r1)*/
+@@ -442248,3 +442353,12 @@
+         /* nop */;
++        if (g_pipe_pend) {   /* PIPE: reset every list except the ones last frame's render jobs still run on */
++            const uint32_t _head = vm_read32(vm_read32((uint32_t)ctx->gpr[2] - 0x7B98) - 0x8000); uint32_t _link = _head;
++            for (;;) { const uint32_t _L = vm_read32(_link); if (!_L) break; _link = _L + 0x70;
++                if (!vm_read32(_L + 0x18)) continue;
++                if (ps3_pipe_inflight(_L) && g_pipe_nd < 32) { g_pipe_def[g_pipe_nd++] = _L; continue; }
++                ctx->gpr[3] = _L; ctx->lr = 0x00192DF8; func_002CF028(ctx); DRAIN_TRAMPOLINE(ctx); }
++            ctx->gpr[3] = _head + 8; ctx->lr = 0x00192DF8; func_00361D08(ctx); DRAIN_TRAMPOLINE(ctx);
++        } else {
+         ctx->lr = 0x00192DF8; func_002CF0B0(ctx); DRAIN_TRAMPOLINE(ctx);
++        }
+         /* nop */;
+@@ -442258,3 +442372,6 @@
+         ctx->gpr[4] = (int64_t)(int32_t)(1);
+-        ctx->lr = 0x00192E20; func_000BEFF8(ctx); DRAIN_TRAMPOLINE(ctx);
++        if (!g_pipe_pend && !g_pipe_began) { ctx->lr = 0x00192E20; func_000BEFF8(ctx); DRAIN_TRAMPOLINE(ctx); }   /* PIPE: a pipelined update never begins here (that would reset the arena half the last frame's render jobs still read: the half only toggles at the deferred present); a normal one skips it when block B already ran it */
++        g_pipe_began = 0;
++        ps3_allocph(0);
++        ps3_pipe_ph(3); ps3_pipe_w0wait(8);
+         /* nop */;
+@@ -442335,2 +442452,3 @@
+         ctx->gpr[4] = (int64_t)(int32_t)(1);
++        ps3_pipe_ph(4);
+         ctx->lr = 0x00192F4C; func_00287058(ctx); DRAIN_TRAMPOLINE(ctx);
+@@ -442338,2 +442456,71 @@
+ loc_00192F50:
++        ps3_allocph(1);
++        if (g_pipe_pend) {   /* PIPE: last frame's drain, w1 wait, list reset, present; then this frame's begin */
++        ps3_pipe_ph(5);
++        ps3_pipe_w0wait(1);
++        if (!g_pipe_flushed) {   /* PIPE: not already sent from the buffer-full wait */
++        g_pipe_k0 = ps3_pipe_kicks(0);
++        ctx->lr = 0x00192D88; func_000B20D0(ctx); DRAIN_TRAMPOLINE(ctx);
++        g_pipe_kd = ps3_pipe_kicks(0) - g_pipe_k0;
++        ps3_pipe_ph(6);
++        ctx->gpr[3] = ppc_rldicl(ctx->gpr[17], 0, 32);
++        ctx->lr = 0x00192D94; func_001164E8(ctx); DRAIN_TRAMPOLINE(ctx);
++        for (int _i = 0; _i < g_pipe_nd; _i++) {   /* PIPE: reset the lists the update skipped, now that they are drained */
++            ctx->gpr[3] = g_pipe_def[_i]; ctx->lr = 0x00192DF8; func_002CF028(ctx); DRAIN_TRAMPOLINE(ctx); }
++        g_pipe_nd = 0;
++        ctx->gpr[3] = ppc_rldicl(ctx->gpr[23], 0, 32);
++        ctx->lr = 0x00192DA0; func_002CEFD8(ctx); DRAIN_TRAMPOLINE(ctx);
++        if (!(g_pipe_early & 1)) {
++        ctx->gpr[3] = ctx->gpr[26] | ctx->gpr[26];
++        ctx->lr = 0x00192DAC; func_0024EC70(ctx); DRAIN_TRAMPOLINE(ctx);
++        }
++        ctx->gpr[4] = (int64_t)(int32_t)(1);
++        ctx->gpr[3] = ppc_rldicl(ctx->gpr[24], 0, 32);
++        ps3_pipe_ph(7);
++        ctx->lr = 0x00192DBC; func_000BEE78(ctx); DRAIN_TRAMPOLINE(ctx);
++        ps3_pipe_ph(8);
++        if (!(g_pipe_early & 2)) {
++        ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];
++        ctx->lr = 0x00192DC8; func_0021A020(ctx); DRAIN_TRAMPOLINE(ctx);
++        }
++        if (!(g_pipe_early & 4)) {
++        ctx->lr = 0x00192DD0; func_0055D06C(ctx); DRAIN_TRAMPOLINE(ctx);
++        }
++        ctx->gpr[2] = 0x0078BFC0ULL;
++        g_pipe_kb = ps3_pipe_kicks(0) - g_pipe_k0 - g_pipe_kd;
++        } else { g_pipe_flushed = 0;
++            if (!(g_pipe_early & 1) || !(g_pipe_early & 2) || !(g_pipe_early & 4)) fprintf(stderr, "[PIPE] flush with PIPE_EARLY != 7\n"); }
++        { /* PIPE_LISTWAIT: 0 off, 1 always, 2 (default) only when the drain/deferred block kicked w0 this frame.
++           * The original waited w0's list (reset at 0x192DF8) before the loop top ran again; the particle jobs (w0) the
++           * drain kicks must not overlap the next loop-top calls (corrupt job descriptors -> SPU crash, see memory). */
++          static int s_lw = -1; static long s_fr, s_fd, s_fb, s_nw, s_bail; static double s_wt, s_wmax;
++          if (s_lw < 0) { const char* e = getenv("PIPE_LISTWAIT"); s_lw = (e && *e) ? atoi(e) : 2;
++              fprintf(stderr, "[PIPE] PIPE_LISTWAIT %d (0 off, 1 always, 2 when the deferred block kicked w0)\n", s_lw); }
++          s_fr++; if (g_pipe_kd) s_fd++; if (g_pipe_kb) s_fb++;
++          if (s_lw == 1 || (s_lw == 2 && (g_pipe_kd || g_pipe_kb))) {
++            const uint32_t _head = vm_read32(vm_read32((uint32_t)ctx->gpr[2] - 0x7B98) - 0x8000); uint32_t _link = _head;
++            for (;;) { const uint32_t _L = vm_read32(_link); if (!_L) break; _link = _L + 0x70;
++                if (!vm_read32(_L + 0x18) || ps3_pipe_list_wid(_L) != 0) continue;
++                const uint32_t _jl = _L + 0x24; const double _t0 = ps3_pipe_now_ms();
++                ps3_taskwait_begin(); s_nw++;
++                for (;;) { ctx->gpr[3] = _jl; ctx->gpr[4] = 3; ctx->gpr[5] = vm_read16(_jl + 0x2A);
++                    ctx->lr = 0x0041FC70; func_0041D028(ctx); DRAIN_TRAMPOLINE(ctx);
++                    if ((uint32_t)ctx->gpr[3] & 0xFF) break;
++                    if (ps3_pipe_now_ms() - _t0 > 1000.0) {   /* never hang the game on this */
++                        if (s_bail++ < 20) fprintf(stderr, "[PIPE] list wait: w0 list 0x%08X not done after 1 s -> give up (kd %ld kb %ld)\n", _L, g_pipe_kd, g_pipe_kb);
++                        break; }
++                    ps3_taskwait_spin(); }
++                ps3_taskwait_end();
++                { const double ms = ps3_pipe_now_ms() - _t0; s_wt += ms; if (ms > s_wmax) s_wmax = ms; } }
++            ctx->gpr[2] = 0x0078BFC0ULL; }
++          if (s_fr % 600 == 0) { fprintf(stderr, "[PIPE] last 600 frames: drain kicked w0 in %ld, rest of block in %ld; w0 list waits %ld, %.2f ms avg, max %.2f ms, give-ups %ld\n",
++                                         s_fd, s_fb, s_nw, s_nw ? s_wt / s_nw : 0.0, s_wmax, s_bail);
++              s_fd = s_fb = s_nw = 0; s_wt = s_wmax = 0; } }
++            g_pipe_pend = 0;
++            ctx->gpr[3] = ppc_rldicl(ctx->gpr[24], 0, 32); ctx->gpr[4] = (int64_t)(int32_t)(1);
++            ctx->lr = 0x00192E20; func_000BEFF8(ctx); DRAIN_TRAMPOLINE(ctx);
++            g_pipe_began = 1;
++        }
++        ps3_allocph(3);
++        ps3_pipe_ph(9); ps3_pipe_w0wait(2);
+         ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];
+@@ -442366,2 +442553,27 @@
+ loc_00192FB8:
++        g_pipe_began = 0;
++        if (g_pipe_pend) {   /* PIPE: loop exit -- run the deferred block as the original did */
++        ctx->lr = 0x00192D88; func_000B20D0(ctx); DRAIN_TRAMPOLINE(ctx);
++        ctx->gpr[3] = ppc_rldicl(ctx->gpr[17], 0, 32);
++        ctx->lr = 0x00192D94; func_001164E8(ctx); DRAIN_TRAMPOLINE(ctx);
++        g_pipe_nd = 0;
++        ctx->gpr[3] = ppc_rldicl(ctx->gpr[23], 0, 32);
++        ctx->lr = 0x00192DA0; func_002CEFD8(ctx); DRAIN_TRAMPOLINE(ctx);
++        if (!(g_pipe_early & 1)) {
++        ctx->gpr[3] = ctx->gpr[26] | ctx->gpr[26];
++        ctx->lr = 0x00192DAC; func_0024EC70(ctx); DRAIN_TRAMPOLINE(ctx);
++        }
++        ctx->gpr[4] = (int64_t)(int32_t)(1);
++        ctx->gpr[3] = ppc_rldicl(ctx->gpr[24], 0, 32);
++        ctx->lr = 0x00192DBC; func_000BEE78(ctx); DRAIN_TRAMPOLINE(ctx);
++        if (!(g_pipe_early & 2)) {
++        ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];
++        ctx->lr = 0x00192DC8; func_0021A020(ctx); DRAIN_TRAMPOLINE(ctx);
++        }
++        if (!(g_pipe_early & 4)) {
++        ctx->lr = 0x00192DD0; func_0055D06C(ctx); DRAIN_TRAMPOLINE(ctx);
++        }
++        ctx->gpr[2] = 0x0078BFC0ULL;
++            g_pipe_pend = 0;
++        }
+         ctx->gpr[0] = vm_read64(ctx->gpr[1] + 0x120);
+--- a/infamous-recomp/recompiled/ppu_recomp_001.cpp
++++ infamous-recomp/recompiled/ppu_recomp_001.cpp
+@@ -2,5 +2,2 @@
+ #include "ppu_recomp.h"
+-void func_0038D220_nat(ppu_context* ctx);   /* main_native.cpp */
+-extern "C" void ps3_comic_wait(ppu_context* ctx);   /* cutscene_skip.cpp */
+-extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
+ void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -11,2 +8,3 @@
+ void func_00280E28_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00248BF0_fast(ppu_context* ctx); void func_00248BF0_pause(ppu_context* ctx); void func_002507A0_fast(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
+ void func_000285A0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -86,2 +84,3 @@
+ void func_000CEF88_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_0038D220_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_0035DBC0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -96,2 +95,4 @@
+ void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
++extern "C" void ps3_comic_wait(ppu_context* ctx);   /* cutscene_skip.cpp */
++extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
+ void func_001E1B78_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -100,3 +101,2 @@
+ #include "../anim_par.h"
+-void func_00248BF0_fast(ppu_context* ctx); void func_00248BF0_pause(ppu_context* ctx); void func_002507A0_fast(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
+ #include <stdio.h>
+@@ -104,2 +104,3 @@
+ #include <math.h>
++extern "C" int ps3_dfree_on(void); extern "C" void ps3_dfree(uint32_t pool, uint32_t obj); extern "C" void ps3_dfree_alloc(uint32_t pool);   /* local DFREE */
+ 
+@@ -15660,2 +15661,3 @@
+         ctx->gpr[30] = vm_read32(ctx->gpr[2] + -0x7C7C);
++        if (ps3_dfree_on()) ps3_dfree_alloc(vm_read32((uint32_t)ctx->gpr[30] + -0x8000));   /* local DFREE: release safe frees first */
+         vm_write64(ctx->gpr[1] + 0x98, ctx->gpr[31]);
+@@ -16264,5 +16266,6 @@
+         ctx->gpr[11] = ctx->gpr[11] + (int64_t)(-1);
++        if (ps3_dfree_on()) { vm_write32(ctx->gpr[9] + 0x14C, ctx->gpr[11]); ps3_dfree((uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[29]); } else {   /* local DFREE: delayed free */
+         vm_write32(ctx->gpr[9] + 0x130, ctx->gpr[31]);
+         vm_write32(ctx->gpr[9] + 0x14C, ctx->gpr[11]);
+-        vm_write32(ctx->gpr[29] + 0x0, ctx->gpr[0]);
++        vm_write32(ctx->gpr[29] + 0x0, ctx->gpr[0]); }
+ loc_0022C17C:
+@@ -203225,3 +203228,11 @@
+ 
++/* v248 hand patch: the usleep(1) job-completion poll (lr 002D0054) is a CTaskMgr task wait too -- same
++ * func_0041D028 check as func_0041FC38 -- but had no task-wait hooks: no wait attribution, no kick / lane poke of
++ * the waited workload. Hooks only (begin with the waited object, end on exit); the guest loop is unchanged.
++ * TASKWAIT2=0 turns it off. */
++extern "C" void ps3_taskwait_begin_obj(uint32_t obj);
++extern "C" void ps3_taskwait_end(void);
++extern "C" int ps3_taskwait2_on(void);
+ void func_002CFFE0(ppu_context* ctx) {
++        int v248_tw = 0;
+         uint64_t _cs_31 = ctx->gpr[31];
+@@ -203241,4 +203252,5 @@
+         { int64_t a = (int32_t)ctx->gpr[0]; int64_t b = (int32_t)ctx->gpr[9]; uint32_t cr_val = (a < b) ? 8 : (a > b) ? 4 : 2; ctx->cr = (ctx->cr & ~(0xFu << 0)) | (cr_val << 0); }
+-        if (((ctx->cr >> 0) & 2)) goto loc_002D0044;
++        if (((ctx->cr >> 0) & 2)) { if (ps3_taskwait2_on()) { ps3_taskwait_begin_obj((uint32_t)vm_read32(ctx->gpr[31] + 0x4)); v248_tw = 1; } goto loc_002D0044; }
+ loc_002D001C:
++        if (v248_tw) { ps3_taskwait_end(); v248_tw = 0; }
+         ctx->gpr[0] = (int64_t)(int32_t)(0);
+--- a/infamous-recomp/recompiled/ppu_recomp_002.cpp
++++ infamous-recomp/recompiled/ppu_recomp_002.cpp
+@@ -2,10 +2,3 @@
+ #include "ppu_recomp.h"
+-extern "C" int ps3_pad_no_decay(uint32_t site);   /* cellPad.c, pad_hooks.py */
+-extern "C" int ps3_pad_game_dz(uint32_t site, double m, double* out); extern "C" float ps3_pad_cam_accel_k(void);   /* cellPad.c, pad_hooks.py */
+-void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_003559D0_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00219BA8_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00355420_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_003546A0_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00280E28_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_0009D0D8_fast(ppu_context* ctx); void func_0009D0D8_pause(ppu_context* ctx); void func_000A5520_fast(ppu_context* ctx); void func_000A5C58_pause(ppu_context* ctx); void func_000A5F68_fast(ppu_context* ctx); void func_000A6290_pause(ppu_context* ctx); void func_000A84F8_pause(ppu_context* ctx); void func_000E3718_fast(ppu_context* ctx); void func_000E3718_pause(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
+ void func_000285A0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -32,5 +25,2 @@
+ void func_0014D858_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_000259A0_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00025F30_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_0025E418_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -52,2 +42,5 @@
+ void func_0041AF30_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_000259A0_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00025F30_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_002BA8B0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -93,9 +86,10 @@
+ void func_0035F460_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_000D12C0_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_001E1B78_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_00385F48_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_000D12C0_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
++extern "C" int ps3_pad_no_decay(uint32_t site);   /* cellPad.c, pad_hooks.py */
++extern "C" int ps3_pad_game_dz(uint32_t site, double m, double* out); extern "C" float ps3_pad_cam_accel_k(void);   /* cellPad.c, pad_hooks.py */
+ void func_00369118_nat(ppu_context* ctx);   /* main_native.cpp */
+ #include "../anim_par.h"
+-void func_0009D0D8_fast(ppu_context* ctx); void func_0009D0D8_pause(ppu_context* ctx); void func_000A5520_fast(ppu_context* ctx); void func_000A5C58_pause(ppu_context* ctx); void func_000A5F68_fast(ppu_context* ctx); void func_000A6290_pause(ppu_context* ctx); void func_000A84F8_pause(ppu_context* ctx); void func_000E3718_fast(ppu_context* ctx); void func_000E3718_pause(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
+ #include <stdio.h>
+--- a/infamous-recomp/recompiled/ppu_recomp_003.cpp
++++ infamous-recomp/recompiled/ppu_recomp_003.cpp
+@@ -2,11 +2,3 @@
+ #include "ppu_recomp.h"
+-extern "C" int heap_nat(ppu_context* ctx, int what);   /* main_heap.h */
+-extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
+-extern "C" void pair_log(ppu_context* ctx);   /* main_native.cpp */
+-void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_003559D0_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00219BA8_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00355420_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_003546A0_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00280E28_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_002520E0_pause(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
+ void func_000285A0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -86,2 +78,3 @@
+ void func_000CEF88_nat(ppu_context* ctx);   /* main_native.cpp */
++extern "C" int heap_nat(ppu_context* ctx, int what);   /* main_heap.h */
+ void func_0035DBC0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -93,2 +86,3 @@
+ void func_00369B30_nat(ppu_context* ctx);   /* main_native.cpp */
++extern "C" void pair_log(ppu_context* ctx);   /* main_native.cpp */
+ void func_0035F460_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -96,2 +90,3 @@
+ void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
++extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
+ void func_001E1B78_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -100,3 +95,2 @@
+ #include "../anim_par.h"
+-void func_002520E0_pause(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
+ #include <stdio.h>
+@@ -104,2 +98,3 @@
+ #include <math.h>
++extern "C" int ps3_dfree_on(void); extern "C" void ps3_dfree(uint32_t pool, uint32_t obj); extern "C" void ps3_dfree_alloc(uint32_t pool);   /* local DFREE */
+ 
+@@ -37890,3 +37885,10 @@
+ 
++/* v247 hand patch: static-name hash lookup instead of the 646-entry scan (stubs.cpp); the scan is kept below as
++ * func_00195E68_v247scan (SNAME_HASH=0, and SNAME_VERIFY=1 runs both and compares). */
++extern "C" int infamous_sname_lookup(ppu_context* ctx);
++void func_00195E68_v247scan(ppu_context* ctx);
+ void func_00195E68(ppu_context* ctx) {
++        if (!infamous_sname_lookup(ctx)) func_00195E68_v247scan(ctx);
++}
++void func_00195E68_v247scan(ppu_context* ctx) {
+         uint64_t _cs_31 = ctx->gpr[31];
+@@ -132854,2 +132856,3 @@
+         ctx->gpr[30] = vm_read32(ctx->gpr[2] + -0x7C7C);
++        if (ps3_dfree_on()) ps3_dfree_alloc(vm_read32((uint32_t)ctx->gpr[30] + -0x8000));   /* local DFREE: release safe frees first */
+         vm_write64(ctx->gpr[1] + 0x98, ctx->gpr[31]);
+@@ -133023,5 +133026,6 @@
+         ctx->gpr[11] = ctx->gpr[11] + (int64_t)(-1);
++        if (ps3_dfree_on()) { vm_write32(ctx->gpr[9] + 0x14C, ctx->gpr[11]); ps3_dfree((uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[29]); } else {   /* local DFREE: delayed free */
+         vm_write32(ctx->gpr[9] + 0x130, ctx->gpr[31]);
+         vm_write32(ctx->gpr[9] + 0x14C, ctx->gpr[11]);
+-        vm_write32(ctx->gpr[29] + 0x0, ctx->gpr[0]);
++        vm_write32(ctx->gpr[29] + 0x0, ctx->gpr[0]); }
+ loc_0022C17C:
+--- a/infamous-recomp/recompiled/ppu_recomp_004.cpp
++++ infamous-recomp/recompiled/ppu_recomp_004.cpp
+@@ -2,5 +2,2 @@
+ #include "ppu_recomp.h"
+-void func_00497638_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_004D1288_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_004BBFA8_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -11,2 +8,5 @@
+ void func_00280E28_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00497638_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_004D1288_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_004BBFA8_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_000285A0_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -36,9 +36,2 @@
+ void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_0025E418_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00260C10_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_0031E090_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00258278_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00323E40_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_0025B9C8_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_0025CF00_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_0025B920_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -53,4 +46,2 @@
+ void func_0041AF30_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_002BA8B0_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_003305E0_nat(ppu_context* ctx);   /* main_native.cpp */
+ void func_0041AA70_nat(ppu_context* ctx);   /* main_native.cpp */
+@@ -99,2 +90,11 @@
+ void func_00369118_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_0025E418_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00260C10_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_0025CF00_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_0025B9C8_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_0031E090_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00258278_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_00323E40_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_002BA8B0_nat(ppu_context* ctx);   /* main_native.cpp */
++void func_003305E0_nat(ppu_context* ctx);   /* main_native.cpp */
+ #include <stdio.h>
+--- a/infamous-recomp/spu/jobmod_50f371dc382d_e3D90/native_gen.h
++++ infamous-recomp/spu/jobmod_50f371dc382d_e3D90/native_gen.h
+@@ -155,2 +155,3 @@
+ L_4DF8: ;
++    lodx252_step(ctx, spu__p32(r82));   /* v252 FADE (hand-added) */
+     r6 = spu_clgt(r84, r82);
+--- a/infamous-recomp/spu/jobmod_50f371dc382d_e3D90/spu_recomp.c
++++ infamous-recomp/spu/jobmod_50f371dc382d_e3D90/spu_recomp.c
+@@ -1057,2 +1057,3 @@
+ void jobmod_50f371dc382d_e3D90_spu_func_00004DF8(spu_context* ctx) {
++        lodx252_step(ctx, ctx->gpr[82]._u32[0]);   /* v252 FADE */
+         ctx->gpr[6] = spu_clgt(ctx->gpr[84], ctx->gpr[82]);
+--- a/infamous-recomp/spu/jobmod_50f371dc382d_e3D90/spu_recomp_rc.c
++++ infamous-recomp/spu/jobmod_50f371dc382d_e3D90/spu_recomp_rc.c
+@@ -1424,2 +1424,3 @@
+ 	SPU_NATIVE_REGION_STOP(ctx);   /* spu_natives_apply */
++	lodx252_step(ctx, ctx->gpr[82]._u32[0]);   /* v252 FADE */
+ 	uint8_t* spu_rc_ls = ctx->ls;  /* v95: LS base (spu_helpers_vec.h LS accessors) */
+@@ -4322,2 +4323,3 @@
+ 	uint8_t* spu_rc_ls = ctx->ls;  /* v95: LS base (spu_helpers_vec.h LS accessors) */
++	lodx252_putprobe(ctx);   /* v252 FADEPUT probe */
+ 	u128 r5 = ctx->gpr[5], r6 = ctx->gpr[6], r7 = ctx->gpr[7], r8 = ctx->gpr[8], r9 = ctx->gpr[9], r10 = ctx->gpr[10], r17 = ctx->gpr[17], r18 = ctx->gpr[18];
+--- a/infamous-recomp/spu/pm_wwsjob/spu_recomp_rc.c
++++ infamous-recomp/spu/pm_wwsjob/spu_recomp_rc.c
+@@ -3324,2 +3324,3 @@
+ 
++void ps3_ft_job_begin(spu_context* ctx); void ps3_ft_job_end(spu_context* ctx);   /* local: PS3_FTRACE_JOBS (spurs_policy.c) */
+ void pm_wwsjob_rc_spu_func_000031C8(spu_context* ctx) {
+@@ -3366,3 +3367,3 @@
+         spu_arch_fence();
+-        ctx->gpr[0] = spu_link(0x3258); { int32_t _si = (int32_t)ctx->image_id; ctx->int_enable = 1; ctx->pc = ctx->gpr[5]._u32[0]; ctx->host_depth++; spu_indirect_branch(ctx); spu_drain_call(ctx, 0x3258); ctx->host_depth--; spu_img_restore(ctx, _si); }
++        ctx->gpr[0] = spu_link(0x3258); { int32_t _si = (int32_t)ctx->image_id; ctx->int_enable = 1; ctx->pc = ctx->gpr[5]._u32[0]; ctx->host_depth++; ps3_ft_job_begin(ctx); spu_indirect_branch(ctx); spu_drain_call(ctx, 0x3258); ps3_ft_job_end(ctx); ctx->host_depth--; spu_img_restore(ctx, _si); }
+         spu_rc_ls = ctx->ls;

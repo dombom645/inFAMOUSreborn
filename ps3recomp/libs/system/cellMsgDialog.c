@@ -78,6 +78,7 @@ extern unsigned long long uiov_last_draw_ms(void);
 extern void uiov_dialog_open(const char* msg, int kind, int default_no);
 extern int  uiov_dialog_result(void);
 extern void uiov_dialog_close(void);
+static int  s_dialogs_opened = 0;          /* local: SKIP_INTRO answers only the first */
 static int  s_overlay = 0;               /* the open dialog is the in-game one */
 static char s_overlay_msg[2048];
 
@@ -196,6 +197,7 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
     }
     if (s_overlay) { uiov_dialog_close(); s_overlay = 0; }
 
+    s_dialogs_opened++;
     s_dialog_open = 1;
     s_callback    = callback;
     s_userdata    = userdata;
@@ -252,6 +254,21 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
     if (!stays_open) {
         /* Queue the headless auto-response for non-progress dialogs */
         s32 result = CELL_MSGDIALOG_BUTTON_OK;
+        /* local: SKIP_INTRO=1 (settings menu) answers OK for the player to the first dialog of the run when it
+         * only has an OK button: the autosave notice the game shows once at startup. */
+        if (s_dialogs_opened == 1 && button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK) {
+            const char* si = getenv("SKIP_INTRO");
+            if (si && si[0] == '1') {
+                printf("[cellMsgDialog] SKIP_INTRO: startup notice answered OK\n");
+                s_dialog_open = 0;
+                if (s_callback) {
+                    CellMsgDialogCallback cb = s_callback;
+                    s_callback = NULL;
+                    return queue_dialog_callback(cb, CELL_MSGDIALOG_BUTTON_OK, s_userdata);
+                }
+                return CELL_OK;
+            }
+        }
         if (native_dialogs_enabled() && overlay_wanted() &&
             (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK || button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO) &&
             uiov_dialog_available()) {

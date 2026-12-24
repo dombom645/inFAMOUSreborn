@@ -390,6 +390,11 @@ typedef struct spu_context {
      * manager then ran its buffer loop a second time on the job's registers
      * and died in its own assert (the song-freeze). */
     uint32_t drain_ret_pc;
+
+    /* v300 SPU_DMA_LANE (spu_dmalane.h): this context's MFC engine tag_completed word, set by mfc_for() when it
+     * binds the engine, cleared by spu_mfc_release(). NULL = no engine yet -> the lane falls back. */
+    uint32_t* mfc_tagc;
+    const void* mfc_tagc_owner;           /* == this context when mfc_tagc is valid (a struct copy fails the test) */
 } spu_context;
 
 /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
@@ -874,6 +879,7 @@ static inline __attribute__((always_inline)) void spu_tlc(spu_context* ctx, void
  * as v98f (g_spu_wrch_fast_pub mirrors SPU_WRCH_FAST / SPU_CHHIST, set by the real spu_wrch on first use; PS3_AB
  * bit 0 -> real path). Every other channel -> the real spu_wrch. -DSPU_WRCH_OUTLINE = old (plain calls). */
 SPU_GATE int g_spu_wrch_fast_pub = -1;
+#include "spu_dmalane.h"   /* v300 */
 #if !defined(SPU_CHANNELS_IMPL) && !defined(SPU_WRCH_OUTLINE)
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
 extern volatile int g_ab_mask;
@@ -892,8 +898,24 @@ static inline __attribute__((always_inline)) void spu_wrch_inl(spu_context* ctx,
         default: break;
         }
     }
+    if (__builtin_expect(g_spu_rtslow_pct != 0, 0) && (channel == MFC_Cmd || channel == MFC_WrTagUpdate)) {
+        void spu_wrch_rts(spu_context*, uint32_t, u128); spu_wrch_rts(ctx, channel, value); return;   /* local: SPU_RT_SLOW */
+    }
+    if (__builtin_expect(g_spu_dma_lane > 0, 1)) {                 /* v300 SPU_DMA_LANE */
+        if (channel == MFC_Cmd) { if (spu_dmalane_cmd(ctx, value._u32[0])) return; }
+        else if (channel == MFC_WrTagUpdate) { if (spu_dmalane_tagupd(ctx, value._u32[0])) return; }
+    }
     spu_wrch(ctx, channel, value);
 }
+/* v300 SPU_DMA_LANE: MFC_RdTagStat inline (the stored status; spu_rdch_impl returns the same via mfc_channel_read). */
+u128 spu_rdch(spu_context* ctx, uint32_t channel);
+static inline __attribute__((always_inline)) u128 spu_rdch_inl(spu_context* ctx, uint32_t channel)
+{
+    if (channel == MFC_RdTagStat && __builtin_expect(g_spu_dma_lane > 0, 1) && !g_ab_mask)
+        return spu_make_preferred_u32(ctx->mfc_tag_status);
+    return spu_rdch(ctx, channel);
+}
+#  define spu_rdch spu_rdch_inl
 /* Later "void spu_wrch(...);" declarations (each module's generated spu_recomp.h, spu_interp.c) become
  * redeclarations of this static inline -- legal C (internal linkage carries over). */
 #  define spu_wrch spu_wrch_inl
@@ -946,6 +968,15 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc);
  * the real function. -DSPU_DRAIN_CALL_OUTLINE restores a plain call everywhere. */
 SPU_GATE int g_spu_drain_fastret_pub = -1;          /* mirror of spu_drain.c s_drain_fastret */
 extern SPU_THREAD_LOCAL int g_irq_live_n;            /* spu_drain.c: irq frames registered on this thread */
+/* local (call spills, tools/spu_callspill.py): the fast-return test of spu_drain_call_inl on its own. A call site
+ * that left registers unspilled (the callee provably does not touch them) writes them back and reloads them before
+ * the out-of-line drain whenever this is false, since that drain may run arbitrary guest code. */
+static inline __attribute__((always_inline)) int spu_drain_fast_ok(spu_context* ctx, uint32_t return_pc)
+{
+    return g_spu_drain_fastret_pub > 0 && !g_spu_trampoline_fn &&
+           ((ctx->pc ^ return_pc) & SPU_LS_MASK) == 0 && !ctx->irq_frame &&
+           ctx->host_depth + 64u < g_spu_depth_lim && g_irq_live_n == 0;
+}
 #if !defined(SPU_DRAIN_IMPL) && !defined(SPU_DRAIN_CALL_OUTLINE)
 static inline __attribute__((always_inline)) void spu_drain_call_inl(spu_context* ctx, uint32_t return_pc)
 {

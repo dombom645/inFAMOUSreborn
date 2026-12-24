@@ -29,6 +29,39 @@ infamous-recomp/spu/**
 infamous-recomp/spu/jobmod_50f371dc382d_e3D90/**
 !infamous-recomp/spu/jobmod_50f371dc382d_e3D90/lodx_v231.h
 !infamous-recomp/spu/jobmod_50f371dc382d_e3D90/lodx_v233.h
+# hand-written game code of the performance version (everything else in spu/ is generated)
+!infamous-recomp/spu/*/
+!infamous-recomp/spu/**/anim_ops.h
+!infamous-recomp/spu/**/anim_stat.h
+!infamous-recomp/spu/**/chain.h
+!infamous-recomp/spu/**/cmds.h
+!infamous-recomp/spu/**/cull.h
+!infamous-recomp/spu/**/d466_loop.h
+!infamous-recomp/spu/**/draw.h
+!infamous-recomp/spu/**/draw2.h
+!infamous-recomp/spu/**/hand.h
+!infamous-recomp/spu/**/hand8.h
+!infamous-recomp/spu/**/items.h
+!infamous-recomp/spu/**/items2.h
+!infamous-recomp/spu/**/kspec_addrs.txt
+!infamous-recomp/spu/**/kspec_values.txt
+!infamous-recomp/spu/**/lightning.h
+!infamous-recomp/spu/**/lodx_v252.h
+!infamous-recomp/spu/**/loopgen_spec.py
+!infamous-recomp/spu/**/mk_hand.py
+!infamous-recomp/spu/**/mk_solver.py
+!infamous-recomp/spu/**/natgen_spec.py
+!infamous-recomp/spu/**/native.h
+!infamous-recomp/spu/**/ops.h
+!infamous-recomp/spu/**/pack.h
+!infamous-recomp/spu/**/pd.h
+!infamous-recomp/spu/**/procgen_spec.py
+!infamous-recomp/spu/**/sd.h
+!infamous-recomp/spu/**/sd_test.h
+!infamous-recomp/spu/**/skin.h
+!infamous-recomp/spu/**/trail_loop.h
+!infamous-recomp/spu/**/walk.h
+!infamous-recomp/spu/**/walk_job.h
 
 # Build output, run output and caches
 infamous-recomp/build/

@@ -1,0 +1,858 @@
+//! Starting an installed game (`installer/launch.txt`) and its settings (`settings.ini`). No GUI code here;
+//! `src/bin/infamous-launch.rs` draws the pages.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn resolve(root: &Path, p: &str) -> PathBuf {
+    let pb = PathBuf::from(p);
+    if pb.is_absolute() {
+        pb
+    } else {
+        p.split('/')
+            .filter(|s| !s.is_empty())
+            .fold(root.to_path_buf(), |a, s| a.join(s))
+    }
+}
+
+pub struct Launch {
+    pub root: PathBuf,
+    pub exe: PathBuf,
+    pub cwd: PathBuf,
+    args: Vec<PathBuf>,
+    env: Vec<(String, String)>,
+    out: Option<String>,
+    err: Option<String>,
+    /// `--settings-only`: Play just saves and returns to the calling script.
+    pub settings_only: bool,
+}
+
+impl Launch {
+    /// The install in `root` (`installer/launch.txt`).
+    pub fn load(root: &Path) -> Result<Self, String> {
+        let root = root.to_path_buf();
+        let cfg = root.join("installer").join("launch.txt");
+        let txt = std::fs::read_to_string(&cfg)
+            .map_err(|_| "The game has not been built yet. Install it first.".to_string())?;
+        let (mut exe, mut cwd, mut out, mut err) = (None, None, None, None);
+        let mut args = Vec::new();
+        let mut env = Vec::new();
+        for line in txt.lines() {
+            let line = line.trim_end();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k {
+                "exe" => exe = Some(resolve(&root, v)),
+                "cwd" => cwd = Some(resolve(&root, v)),
+                "arg" => args.push(resolve(&root, v)),
+                "stdout" => out = Some(v.to_string()),
+                "stderr" => err = Some(v.to_string()),
+                "env" => {
+                    if let Some((a, b)) = v.split_once('=') {
+                        env.push((a.to_string(), b.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let exe = exe.ok_or("launch.txt names no game executable")?;
+        let cwd = cwd.unwrap_or_else(|| root.clone());
+        Ok(Self {
+            root,
+            exe,
+            cwd,
+            args,
+            env,
+            out,
+            err,
+            settings_only: false,
+        })
+    }
+
+    /// `--settings-only --cwd <dir> --exe <exe>` (dev scripts).
+    pub fn from_args(args: &[String]) -> Result<Self, String> {
+        let get = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .map(|v| PathBuf::from(v.trim_end_matches(['\\', '/'])))
+        };
+        let cwd = match get("--cwd") {
+            Some(d) => d,
+            None => std::env::current_dir().map_err(|e| e.to_string())?,
+        };
+        let exe = get("--exe").unwrap_or_default();
+        let root = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| cwd.clone());
+        Ok(Self {
+            root,
+            exe,
+            cwd,
+            args: Vec::new(),
+            env: Vec::new(),
+            out: None,
+            err: None,
+            settings_only: true,
+        })
+    }
+
+    /// Where the exe-feature cache goes: the installer folder of an install, else next to the game's settings.
+    pub fn cache_path(&self) -> PathBuf {
+        if self.settings_only {
+            self.cwd.join("launcher-features.txt")
+        } else {
+            self.root.join("installer").join("launcher-features.txt")
+        }
+    }
+
+    fn env_value(&self, key: &str) -> Option<String> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var(key).ok())
+    }
+
+    /// `settings.ini` lives in the game's working folder (the in-game menu writes it there too).
+    pub fn settings_path(&self) -> PathBuf {
+        self.cwd.join("settings.ini")
+    }
+
+    pub fn start(&self) -> Result<(), String> {
+        if !self.exe.is_file() {
+            return Err(format!(
+                "{} is missing. Use Repair to build the game again.",
+                self.exe.display()
+            ));
+        }
+        let mut c = Command::new(&self.exe);
+        c.args(&self.args)
+            .current_dir(&self.cwd)
+            .envs(self.env.iter().cloned())
+            .stdin(Stdio::null());
+        // The previous run's log is kept as <name>.prev.log (play.err.prev.log): a player who hits a problem
+        // usually restarts the game before sending the log, and File::create would have emptied it.
+        let open = |name: &Option<String>| -> Stdio {
+            match name
+                .as_deref()
+                .map(|n| resolve(&self.cwd, n))
+                .and_then(|p| {
+                    if p.is_file() {
+                        let prev = p.with_extension("prev.log");
+                        let _ = std::fs::remove_file(&prev);
+                        let _ = std::fs::rename(&p, &prev);
+                    }
+                    std::fs::File::create(p).ok()
+                }) {
+                Some(f) => Stdio::from(f),
+                None => Stdio::null(),
+            }
+        };
+        c.stdout(open(&self.out)).stderr(open(&self.err));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        c.spawn()
+            .map_err(|e| format!("Could not start {}: {e}", self.exe.display()))?;
+        Ok(())
+    }
+}
+
+// ---- the settings (same table as the in-game menu: ps3recomp/libs/video/rsx_ui_overlay.c) -----
+
+pub struct Row {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// Tooltip.
+    pub hint: &'static str,
+    pub vals: &'static [&'static str],
+    pub names: &'static [&'static str],
+    /// Shown when neither settings.ini nor the launcher sets the key (menu_init's built-in default).
+    pub fallback: usize,
+}
+
+const DISPLAY: &[Row] = &[
+    Row {
+        key: "FULLSCREEN",
+        label: "Display Mode",
+        hint: "Also switchable in game with F11.",
+        vals: &["0", "1"],
+        names: &["Windowed", "Fullscreen"],
+        fallback: 1,
+    },
+    Row {
+        key: "RES_SCALE",
+        label: "Resolution",
+        hint: "Internal rendering resolution.",
+        vals: &["1", "1.5", "2", "2.5", "3"],
+        names: &["720p", "1080p", "1440p", "1800p", "2160p (4K)"],
+        fallback: 0,
+    },
+    Row {
+        key: "PRESENT_VSYNC",
+        label: "V-Sync",
+        hint: "Synchronise frames with the monitor's refresh rate.",
+        vals: &["0", "1"],
+        names: &["Off", "On"],
+        fallback: 0,
+    },
+    Row {
+        key: "UI_FPS_CAP",
+        label: "Frame Rate Limit",
+        hint: "Upper limit for the frame rate.",
+        vals: &[
+            "0", "240", "200", "180", "165", "144", "120", "100", "90", "82", "72", "60", "50",
+            "45", "40", "30",
+        ],
+        names: &[
+            "Off", "240 FPS", "200 FPS", "180 FPS", "165 FPS", "144 FPS", "120 FPS", "100 FPS",
+            "90 FPS", "82 FPS", "72 FPS", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS",
+        ],
+        fallback: 0,
+    },
+];
+
+const UPSCALER_BOTH: Row = Row {
+    key: "UPSCALER",
+    label: "Upscaling",
+    hint: "NVIDIA DLSS needs an RTX graphics card; AMD FSR works on any modern GPU.",
+    vals: &[
+        "off",
+        "dlaa",
+        "dlss_quality",
+        "dlss_balanced",
+        "dlss_performance",
+        "fsr_native",
+        "fsr_quality",
+        "fsr_balanced",
+        "fsr_performance",
+        "fsr1_ultra",
+        "fsr1_quality",
+        "fsr1_balanced",
+        "fsr1_performance",
+    ],
+    names: &[
+        "Off",
+        "NVIDIA DLAA",
+        "DLSS Quality",
+        "DLSS Balanced",
+        "DLSS Performance",
+        "FSR Native AA",
+        "FSR Quality",
+        "FSR Balanced",
+        "FSR Performance",
+        "FSR 1.0 Ultra Quality",
+        "FSR 1.0 Quality",
+        "FSR 1.0 Balanced",
+        "FSR 1.0 Performance",
+    ],
+    fallback: 0,
+};
+const UPSCALER_DLSS: Row = Row {
+    key: "UPSCALER",
+    label: "Upscaling",
+    hint: "NVIDIA DLSS needs an RTX graphics card.",
+    vals: &[
+        "off",
+        "dlaa",
+        "dlss_quality",
+        "dlss_balanced",
+        "dlss_performance",
+        "fsr1_ultra",
+        "fsr1_quality",
+        "fsr1_balanced",
+        "fsr1_performance",
+    ],
+    names: &[
+        "Off",
+        "NVIDIA DLAA",
+        "DLSS Quality",
+        "DLSS Balanced",
+        "DLSS Performance",
+        "FSR 1.0 Ultra Quality",
+        "FSR 1.0 Quality",
+        "FSR 1.0 Balanced",
+        "FSR 1.0 Performance",
+    ],
+    fallback: 0,
+};
+const UPSCALER_FSR: Row = Row {
+    key: "UPSCALER",
+    label: "Upscaling",
+    hint: "AMD FidelityFX Super Resolution.",
+    vals: &[
+        "off",
+        "fsr_native",
+        "fsr_quality",
+        "fsr_balanced",
+        "fsr_performance",
+        "fsr1_ultra",
+        "fsr1_quality",
+        "fsr1_balanced",
+        "fsr1_performance",
+    ],
+    names: &[
+        "Off",
+        "FSR Native AA",
+        "FSR Quality",
+        "FSR Balanced",
+        "FSR Performance",
+        "FSR 1.0 Ultra Quality",
+        "FSR 1.0 Quality",
+        "FSR 1.0 Balanced",
+        "FSR 1.0 Performance",
+    ],
+    fallback: 0,
+};
+/// FSR 1.0 is built in: it needs no SDK.
+const UPSCALER_FSR1: Row = Row {
+    key: "UPSCALER",
+    label: "Upscaling",
+    hint: "AMD FSR 1.0 works on any graphics card. DLSS and FSR 3 rows appear in a build made with those SDKs.",
+    vals: &["off","fsr1_ultra","fsr1_quality","fsr1_balanced","fsr1_performance",],
+    names: &["Off","FSR 1.0 Ultra Quality","FSR 1.0 Quality","FSR 1.0 Balanced","FSR 1.0 Performance",],
+    fallback: 0,
+};
+const FRAME_GEN: Row = Row {
+    key: "FSR_FG",
+    label: "Frame Generation",
+    hint: "AMD FSR frame generation.",
+    vals: &["0", "1"],
+    names: &["Off", "On (FSR)"],
+    fallback: 0,
+};
+
+const QUALITY: &[Row] = &[
+    Row {
+        key: "SHADOWS",
+        label: "Shadows",
+        hint: "",
+        vals: &["1", "0"],
+        names: &["On", "Off"],
+        fallback: 0,
+    },
+    Row {
+        key: "TEX_ANISO",
+        label: "Texture Filter",
+        hint: "",
+        vals: &["-1", "0", "4", "8", "16"],
+        names: &[
+            "Game Default",
+            "Bilinear",
+            "Anisotropic 4x",
+            "Anisotropic 8x",
+            "Anisotropic 16x",
+        ],
+        fallback: 0,
+    },
+    Row {
+        key: "TEX_MIPS",
+        label: "Mipmaps",
+        hint: "",
+        vals: &["1", "0"],
+        names: &["On", "Off"],
+        fallback: 0,
+    },
+];
+
+const CONTROLS: &[Row] = &[
+    Row {
+        key: "KBM_GLYPHS",
+        label: "Button Prompts",
+        hint: "Automatic follows whichever device you used last.",
+        vals: &["1", "0", "2"],
+        names: &["Automatic", "Controller", "Keyboard & Mouse"],
+        fallback: 0,
+    },
+    Row {
+        key: "PAD_MOUSE_SPEED",
+        label: "Mouse Speed",
+        hint: "",
+        vals: &["900", "650", "450", "325", "225"],
+        names: &["1 (Slow)", "2", "3", "4", "5 (Fast)"],
+        fallback: 2,
+    },
+    Row {
+        key: "PAD_DZ_RIGHT",
+        label: "Camera Stick Dead Zone",
+        hint: "How far the camera stick moves before the game reacts.",
+        vals: PERCENT,
+        names: DEAD_ZONE,
+        fallback: 7,
+    },
+    Row {
+        key: "PAD_DZ_LEFT",
+        label: "Move Stick Dead Zone",
+        hint: "How far the movement stick moves before the game reacts.",
+        vals: PERCENT,
+        names: DEAD_ZONE,
+        fallback: 7,
+    },
+    Row {
+        key: "PAD_CAM_ACCEL",
+        label: "Camera Acceleration",
+        hint: "How much the camera speeds up while you hold the stick.",
+        vals: PERCENT,
+        names: ACCEL,
+        fallback: 0,
+    },
+    Row {
+        key: "PAD_PORT_DZ",
+        label: "Extra Dead Zone",
+        hint: "The original port's own 24% dead zone on top of the game's.",
+        vals: &["0", "1"],
+        names: &["Off", "On (24%)"],
+        fallback: 0,
+    },
+];
+
+const PERCENT: &[&str] = &[
+    "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75",
+    "80", "85", "90", "95", "100",
+];
+const DEAD_ZONE: &[&str] = &[
+    "0% (none)",
+    "5%",
+    "10%",
+    "15%",
+    "20%",
+    "25%",
+    "30%",
+    "35% (original)",
+    "40%",
+    "45%",
+    "50%",
+    "55%",
+    "60%",
+    "65%",
+    "70%",
+    "75%",
+    "80%",
+    "85%",
+    "90%",
+    "95%",
+    "100%",
+];
+const ACCEL: &[&str] = &[
+    "Off",
+    "5%",
+    "10%",
+    "15%",
+    "20%",
+    "25%",
+    "30%",
+    "35%",
+    "40%",
+    "45%",
+    "50%",
+    "55%",
+    "60%",
+    "65%",
+    "70%",
+    "75%",
+    "80%",
+    "85%",
+    "90%",
+    "95%",
+    "100% (original)",
+];
+
+const GAME: &[Row] = &[
+    Row {
+        key: "PS3_LANG",
+        label: "Language",
+        hint: "Dialogue, subtitles and HUD. Korean and Chinese are text only.",
+        vals: &[
+            "english",
+            "british",
+            "french",
+            "german",
+            "italian",
+            "spanish",
+            "dutch",
+            "polish",
+            "portuguese",
+            "russian",
+            "korean",
+            "chinese_t",
+        ],
+        names: &[
+            "English (US)",
+            "English (UK)",
+            "French",
+            "German",
+            "Italian",
+            "Spanish",
+            "Dutch",
+            "Polish",
+            "Portuguese",
+            "Russian",
+            "Korean (text)",
+            "Chinese (text)",
+        ],
+        fallback: 0,
+    },
+    Row {
+        key: "SKIP_INTRO",
+        label: "Skip Intro",
+        hint: "Skips the logo movies and the autosave notice.",
+        vals: &["0", "1"],
+        names: &["Off", "On"],
+        fallback: 0,
+    },
+];
+
+/// Order the in-game menu writes the keys in.
+const INI_ORDER: &[&str] = &[
+    "FULLSCREEN",
+    "PRESENT_VSYNC",
+    "UI_FPS_CAP",
+    "KBM_GLYPHS",
+    "PAD_MOUSE_SPEED",
+    "PAD_PORT_DZ",
+    "PAD_DZ_RIGHT",
+    "PAD_DZ_LEFT",
+    "PAD_CAM_ACCEL",
+    "RES_SCALE",
+    "SHADOWS",
+    "TEX_ANISO",
+    "TEX_MIPS",
+    "UPSCALER",
+    "FSR_FG",
+    "SKIP_INTRO",
+    "PS3_LANG",
+];
+
+impl Row {
+    fn find(&self, v: &str) -> Option<usize> {
+        let v = v.trim();
+        if v.is_empty() {
+            return None;
+        }
+        self.vals.iter().position(|x| *x == v).or_else(|| {
+            if self.key == "RES_SCALE" {
+                let f: f64 = v.parse().ok()?;
+                self.vals
+                    .iter()
+                    .position(|x| (x.parse::<f64>().unwrap_or(-9.0) - f).abs() < 0.01)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+// ---- which upscaler rows this build has --------------------------------------------------------
+
+/// The DLSS / FSR rows only exist in a game built with those SDKs; their menu labels are then
+/// compiled into the exe, so look for them. Cached per exe (size + modified time).
+#[derive(Clone, Copy, Default)]
+pub struct Features {
+    pub dlss: bool,
+    pub fsr: bool,
+}
+
+fn exe_stamp(exe: &Path) -> Option<String> {
+    let m = std::fs::metadata(exe).ok()?;
+    let t = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(format!("{} {}", m.len(), t))
+}
+
+pub fn scan_features(exe: &Path, cache: &Path) -> Features {
+    let stamp = exe_stamp(exe);
+    if let (Some(stamp), Ok(txt)) = (&stamp, std::fs::read_to_string(cache)) {
+        let mut it = txt.lines();
+        if it.next() == Some(stamp.as_str()) {
+            let mut f = Features::default();
+            for l in it {
+                match l.trim() {
+                    "dlss" => f.dlss = true,
+                    "fsr" => f.fsr = true,
+                    _ => {}
+                }
+            }
+            return f;
+        }
+    }
+    let mut f = Features::default();
+    let needles: [&[u8]; 2] = [b"DLSS Quality\0", b"FSR Quality\0"];
+    if let Ok(mut file) = std::fs::File::open(exe) {
+        use std::io::Read;
+        let keep = 16usize;
+        let mut buf = vec![0u8; 8 << 20];
+        let mut have = 0usize;
+        loop {
+            let n = match file.read(&mut buf[have..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let end = have + n;
+            let hay = &buf[..end];
+            for (i, nd) in needles.iter().enumerate() {
+                let hit = if i == 0 { &mut f.dlss } else { &mut f.fsr };
+                if !*hit {
+                    *hit = hay.windows(nd.len()).any(|w| w == *nd);
+                }
+            }
+            if f.dlss && f.fsr {
+                break;
+            }
+            let tail = end.min(keep);
+            buf.copy_within(end - tail..end, 0);
+            have = tail;
+        }
+        if let Some(stamp) = stamp {
+            let mut t = stamp;
+            if f.dlss {
+                t.push_str("\ndlss");
+            }
+            if f.fsr {
+                t.push_str("\nfsr");
+            }
+            t.push('\n');
+            let _ = std::fs::write(cache, t);
+        }
+    }
+    f
+}
+
+// ---- settings model (shared by the window and the tests) ----------------------------------------
+
+/// The cached exe scan, if it matches the exe (instant); `None` means a scan is needed.
+fn cached_features(exe: &Path, cache: &Path) -> Option<Features> {
+    let stamp = exe_stamp(exe)?;
+    let txt = std::fs::read_to_string(cache).ok()?;
+    let mut it = txt.lines();
+    if it.next() != Some(stamp.as_str()) {
+        return None;
+    }
+    let mut f = Features::default();
+    for l in it {
+        match l.trim() {
+            "dlss" => f.dlss = true,
+            "fsr" => f.fsr = true,
+            _ => {}
+        }
+    }
+    Some(f)
+}
+
+pub struct State {
+    pub launch: Launch,
+    /// Values on disk in settings.ini (all keys, incl. ones the window doesn't show).
+    ini: BTreeMap<String, String>,
+    /// What the game would use right now for each shown key (index into the row's values).
+    effective: BTreeMap<&'static str, usize>,
+    cur: BTreeMap<&'static str, usize>,
+    pub features: Option<Features>,
+}
+
+impl State {
+    pub fn new(launch: Launch) -> Self {
+        let ini = std::fs::read_to_string(launch.settings_path())
+            .map(|t| {
+                t.lines()
+                    .filter(|l| !l.starts_with(';') && !l.starts_with('#'))
+                    .filter_map(|l| l.split_once('='))
+                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let features = cached_features(&launch.exe, &launch.cache_path());
+        let mut s = Self {
+            launch,
+            ini,
+            effective: BTreeMap::new(),
+            cur: BTreeMap::new(),
+            features,
+        };
+        s.sync_rows();
+        s
+    }
+
+    pub fn set_features(&mut self, f: Features) {
+        self.features = Some(f);
+        self.sync_rows();
+    }
+
+    /// Groups of rows, in display order, with their headings.
+    pub fn groups(&self) -> Vec<(&'static str, Vec<&'static Row>)> {
+        let mut gfx: Vec<&'static Row> = Vec::new();
+        if let Some(f) = self.features {
+            match (f.dlss, f.fsr) {
+                (true, true) => gfx.push(&UPSCALER_BOTH),
+                (true, false) => gfx.push(&UPSCALER_DLSS),
+                (false, true) => gfx.push(&UPSCALER_FSR),
+                _ => gfx.push(&UPSCALER_FSR1),
+            }
+            if f.fsr {
+                gfx.push(&FRAME_GEN);
+            }
+        }
+        gfx.extend(QUALITY.iter());
+        vec![
+            ("Display", DISPLAY.iter().collect()),
+            ("Graphics", gfx),
+            ("Controls", CONTROLS.iter().collect()),
+            ("Game", GAME.iter().collect()),
+        ]
+    }
+
+    fn rows(&self) -> Vec<&'static Row> {
+        self.groups().into_iter().flat_map(|(_, r)| r).collect()
+    }
+
+    /// Choose value `i` of a row and write settings.ini.
+    pub fn set(&mut self, r: &Row, i: usize) -> Result<(), String> {
+        self.cur.insert(r.key, i);
+        self.save()
+    }
+
+    fn default_index(&self, r: &Row) -> usize {
+        self.launch
+            .env_value(r.key)
+            .and_then(|v| r.find(&v))
+            .unwrap_or(r.fallback)
+    }
+
+    fn sync_rows(&mut self) {
+        for r in self.rows() {
+            if self.effective.contains_key(r.key) {
+                continue;
+            }
+            let k = self
+                .ini
+                .get(r.key)
+                .and_then(|v| r.find(v))
+                .unwrap_or_else(|| self.default_index(r));
+            self.effective.insert(r.key, k);
+            self.cur.insert(r.key, k);
+        }
+    }
+
+    pub fn get(&self, r: &Row) -> usize {
+        self.cur
+            .get(r.key)
+            .copied()
+            .unwrap_or(r.fallback)
+            .min(r.vals.len() - 1)
+    }
+
+    fn dirty(&self) -> bool {
+        self.cur
+            .iter()
+            .any(|(k, v)| self.effective.get(k) != Some(v))
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        let rows: Vec<&'static Row> = self.rows();
+        let mut vals = self.ini.clone();
+        for (k, &i) in &self.cur {
+            if let Some(r) = rows.iter().find(|r| r.key == *k) {
+                vals.insert(k.to_string(), r.vals[i.min(r.vals.len() - 1)].to_string());
+            }
+        }
+        let mut t = String::from(
+            "; inFamous recomp settings (written by the in-game Settings menu, F10). Loaded at startup; overrides the launcher.\n",
+        );
+        for k in INI_ORDER {
+            if let Some(v) = vals.get(*k) {
+                t.push_str(&format!("{k}={v}\n"));
+            }
+        }
+        for (k, v) in &vals {
+            if !INI_ORDER.contains(&k.as_str()) {
+                t.push_str(&format!("{k}={v}\n"));
+            }
+        }
+        std::fs::write(self.launch.settings_path(), t)
+            .map_err(|e| format!("Could not save settings.ini: {e}"))?;
+        self.ini = vals;
+        self.effective = self.cur.clone();
+        Ok(())
+    }
+
+    pub fn restore_defaults(&mut self) {
+        for r in self.rows() {
+            let d = self.default_index(r);
+            self.cur.insert(r.key, d);
+        }
+    }
+
+    /// Play: save if needed, then start the game (or, `--settings-only`, just report success).
+    pub fn play(&mut self) -> Result<(), String> {
+        if self.dirty() {
+            self.save()?;
+        }
+        if self.launch.settings_only {
+            Ok(())
+        } else {
+            self.launch.start()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The launcher and the in-game menu write the same settings.ini: every row must exist on both sides.
+    #[test]
+    fn rows_match_the_in_game_menu() {
+        let c =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ps3recomp/libs/video/rsx_ui_overlay.c");
+        let c = String::from_utf8_lossy(&std::fs::read(c).unwrap()).into_owned();
+        let a = c.find("static MItem s_mi[] = {").unwrap();
+        let menu = &c[a..a + c[a..].find("\n};").unwrap()];
+        let macro_at = c.find("#define PCT21").unwrap();
+        let known = format!("{}{menu}", &c[macro_at..a]);
+        let upscalers = [
+            &UPSCALER_BOTH,
+            &UPSCALER_DLSS,
+            &UPSCALER_FSR,
+            &UPSCALER_FSR1,
+        ];
+        let mut rows: Vec<&Row> = DISPLAY
+            .iter()
+            .chain(QUALITY)
+            .chain(CONTROLS)
+            .chain(GAME)
+            .collect();
+        rows.extend(upscalers);
+        rows.push(&FRAME_GEN);
+        for r in &rows {
+            assert!(menu.contains(&format!("{{ \"{}\"", r.key)), "{}", r.key);
+            assert_eq!(r.vals.len(), r.names.len(), "{}", r.key);
+            assert!(r.fallback < r.vals.len(), "{}", r.key);
+            assert!(INI_ORDER.contains(&r.key), "{}", r.key);
+            for v in r.vals {
+                assert!(known.contains(&format!("\"{v}\"")), "{} {v}", r.key);
+            }
+        }
+        for line in menu.lines() {
+            let Some(rest) = line.strip_prefix("    { \"") else {
+                continue;
+            };
+            let key = rest.split('"').next().unwrap();
+            // Only in test builds of the game.
+            if key != "CUTSCENE_SKIP" {
+                assert!(rows.iter().any(|r| r.key == key), "{key}");
+            }
+        }
+    }
+}

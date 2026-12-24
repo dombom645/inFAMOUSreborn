@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #endif
 #include "ppu_recomp.h"
+#include "ps3emu/ps3_ftrace.h"   /* write a session trace on quit */
 
 /* The Win32 names -- Sleep, GetTickCount64, CreateThread, InterlockedIncrement,
  * VirtualAlloc, the scalar typedefs -- from one place. On Windows this is a
@@ -84,7 +85,7 @@ extern int     g_sys_process_exit_called;
 extern int32_t g_sys_process_exit_code;
 
 /* Host-provided symbols the runtime and the HLE libraries link against. */
-uint8_t* vm_base = nullptr;
+__attribute__((section(".hotro"))) uint8_t* vm_base = nullptr;
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
 
 /* Guest-callback dispatch. g_ps3_guest_caller is the hook the HLE runtime
@@ -187,6 +188,9 @@ static void present_guest_frame(void)
 
 #ifdef PORT_PGO_GEN
 extern "C" int __llvm_profile_write_file(void);   /* v189c: also used by the window-close exit */
+#define PGO_SAVE() __llvm_profile_write_file()   /* offline replays end with ExitProcess */
+#else
+#define PGO_SAVE() ((void)0)
 #endif
 extern "C" volatile int g_abx;   /* v198: ppu_loader.cpp (in-run A/B bits) */
 static DWORD WINAPI frame_clock(LPVOID)
@@ -276,6 +280,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                  * destructors racing the guest threads; the PGO profile is written explicitly first. */
                 if (!getenv("CLOSE_KEEPS_RUNNING")) {
                     fprintf(stderr, "[boot] window closed -> exiting\n");
+                    if (g_ps3_ft.buf) ps3_ft_dump();   /* PS3_FTRACE: TerminateProcess skips atexit; waits for a background write */
 #ifdef PORT_PGO_GEN
                     __llvm_profile_write_file();
 #endif
@@ -476,7 +481,8 @@ static bool alloc_guest_vm(void)
     /* v219 VC_WW=1: write-watched reservation (GetWriteWatch = which pages anybody wrote; hardware dirty bits,
      * no cost on ordinary writes) so the RSX vertex cache can skip re-hashing unchanged meshes. */
     { const char* ww = getenv("VC_WW");
-      const DWORD wwf = (ww && *ww == '1') ? MEM_WRITE_WATCH : 0;
+      const char* tw = getenv("TEX_WW");   /* local: texture revalidation by write watch (rsx_d3d12_backend.c) */
+      const DWORD wwf = ((ww && *ww == '1') || (tw && *tw == '1') || getenv("JOBOV")) ? MEM_WRITE_WATCH : 0;   /* JOBOV: cellSpurs.c */
       { const char* lpe = getenv("PS3_LARGE_PAGES");   /* v221B (default off) */
         if (lpe && !strcmp(lpe, "grant")) lp_grant();
         else if (lpe && *lpe && *lpe != '0') {
@@ -573,11 +579,12 @@ static DWORD WINAPI pgo_dump_thread(LPVOID)
  * Overrides the launcher's values. Only the menu's keys are accepted. */
 static void load_settings_ini(void)
 {
-    FILE* f = fopen("settings.ini", "r");
+    const char* sf = getenv("SETTINGS_FILE");   /* benches: their own settings, never the player's */
+    FILE* f = fopen(sf && *sf ? sf : "settings.ini", "r");
     if (!f) return;
     static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "UI_FPS_CAP", "KBM_GLYPHS", "PAD_MOUSE_SPEED",
                                   "RES_SCALE", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
-                                  "UPSCALER", "FSR_FG", "PS3_LANG" };   /* v243K menu rows (were silently dropped) */
+                                  "UPSCALER", "FSR_FG", "PS3_LANG", "CUTSCENE_SKIP", "SKIP_INTRO" };   /* local: SKIP_INTRO is read at boot */   /* v243K menu rows (were silently dropped) */
     char line[256]; int n = 0;
     while (fgets(line, sizeof line, f)) {
         char* eq = strchr(line, '='); if (!eq || line[0] == ';' || line[0] == '#') continue;
@@ -888,6 +895,9 @@ static void configure_stdout_buffering(void)
         setvbuf(stdout, stdout_buffer, _IOFBF, sizeof stdout_buffer);
     }
 }
+extern "C" int ps3_jobrec_replay_main(void);
+extern "C" int ppu_replay_main(void);
+extern "C" int gcm_walk_replay_main(void);
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
@@ -994,6 +1004,7 @@ int main(int argc, char** argv)
         fprintf(stderr, "ERROR: could not allocate the guest address space\n");
         return 1;
     }
+    { const int r = ps3_jobrec_replay_main(); if (r) return r - 1; }   /* SPU_JOBREPLAY: offline job test */
 
     uint32_t entry = ppu_load_elf(argv[1]);
     if (!entry) {
@@ -1010,6 +1021,10 @@ int main(int argc, char** argv)
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
     lv2_init_syscalls();     /* the lv2 syscall table */
+
+    { const int r = ppu_replay_main(); if (r) { fflush(stdout); PGO_SAVE(); ExitProcess((UINT)(r - 1)); } }   /* PPU_REPLAY: offline test of rewritten game functions */
+
+    { const int r = gcm_walk_replay_main(); if (r) { fflush(stdout); PGO_SAVE(); ExitProcess((UINT)(r - 1)); } }   /* WALK_REPLAY: recorded frames through the command walk */
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */

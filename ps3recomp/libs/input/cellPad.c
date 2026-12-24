@@ -20,6 +20,8 @@
 #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX */
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
 #ifdef PS3RECOMP_SDL3
+#include "../../include/ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: kind 30 marks each frame the rail counts */
+#include "../../include/ps3emu/ps3_lab.h"      /* LIVE_AB: settings switched while the route runs */
 #include "pad_sdl3.h"           /* PlayStation / Steam controllers through SDL3 (pad_sdl3.c) */
 #endif
 
@@ -118,6 +120,18 @@ static int s_sdl_inited = 0;
 /* Deadzone for analog sticks (same as XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) */
 #define PAD_STICK_DEADZONE  7849
 #define PAD_TRIGGER_THRESHOLD 30
+/* local: the port's own stick dead zone (above, 24 % of the travel, rescaled) came on top of the game's own (35 %,
+ * func_001523C0), so the camera only moved past ~51 % of the stick. Settings menu "Extra Stick Dead Zone"
+ * (PAD_PORT_DZ, default 0 = off): off keeps a 1 % guard so a resting stick still reads exactly 128. */
+volatile int g_ui_pad_port_dz = -1;   /* settings menu (rsx_ui_overlay.c), -1 = not set there */
+static short pad_port_dz(void)
+{
+    static int env = -2;
+    if (env == -2) { const char* e = getenv("PAD_PORT_DZ"); env = (e && *e) ? (*e != '0') : 0;
+                     printf("[cellPad] port stick dead zone %s (PAD_PORT_DZ)\n", env ? "ON (24%)" : "off (1% guard)"); fflush(stdout); }
+    const int on = g_ui_pad_port_dz >= 0 ? g_ui_pad_port_dz : env;
+    return on ? PAD_STICK_DEADZONE : 328;
+}
 
 static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
 {
@@ -377,12 +391,70 @@ int ps3_pad_mouse_raw_turn(void)
     if (!on || !g_pad_mouse_captured || !pad_kbm_on() || !pad_mouse_direct()) return 0;
     return (GetTickCount64() - s_mouse_active_ms) < 400;
 }
+/* local: CONTROLLER STICK SETTINGS (settings menu; -1 in g_ui_* = not set there, then the environment / settings.ini).
+ * Game dead zone: func_001523C0 turns a stick into a magnitude m (0..1, octagonal gate) and then 2 * (m - 0.35)
+ * clamped to 0..1, i.e. nothing below 35 % and full speed at 85 %. Its lifted code (tools/pad_hooks.py) asks
+ * ps3_pad_game_dz first: for another dead zone d it returns half of (m - d) / (F - d), F = 0.85 (1.0 once d >= 0.85),
+ * because the game doubles the value next. 35 = the game's own instructions (bit-exact). Left stick = call site
+ * lr 0x15390C (PAD_DZ_LEFT), right stick = lr 0x153968 (PAD_DZ_RIGHT). 100 % = that stick does nothing.
+ * Camera acceleration: the third-person camera moves its turn speed toward stick * rate by at most a fixed step per
+ * frame (func_00382AE8 from func_00073AB8, see v153). ps3_pad_cam_accel_k() is what that step is multiplied by:
+ * 100 % = 1 (the game), p % = 100 / p (reaches the stick's speed sooner), 0 = Off = no step limit at all (turns at
+ * the stick's speed at once and stops with it). PAD_CAM_ACCEL, default 0 = Off. */
+volatile int g_ui_pad_dz_l = -1, g_ui_pad_dz_r = -1, g_ui_pad_cam_accel = -1;
+static volatile unsigned long long s_rstick_active_ms = 0;
+static int pad_set_pct(volatile int* ui, const char* env, int dflt, int* cache)
+{
+    if (*cache == -2) { const char* e = getenv(env); *cache = (e && *e) ? atoi(e) : dflt;
+                        if (*cache < 0) *cache = 0; if (*cache > 100) *cache = 100;
+                        printf("[cellPad] %s = %d%%\n", env, *cache); fflush(stdout); }
+    const int v = *ui;
+    return v >= 0 ? (v > 100 ? 100 : v) : *cache;
+}
+int ps3_pad_game_dz(uint32_t site, double m, double* out)
+{
+    static int cl = -2, cr = -2;
+    int pct;
+    if (site == 0x153968u) pct = pad_set_pct(&g_ui_pad_dz_r, "PAD_DZ_RIGHT", 35, &cr);
+    else if (site == 0x15390Cu) pct = pad_set_pct(&g_ui_pad_dz_l, "PAD_DZ_LEFT", 35, &cl);
+    else return 0;
+    if (site == 0x153968u && m > (pct >= 100 ? 2.0 : pct * 0.01)) s_rstick_active_ms = GetTickCount64();
+    if (pct == 35) return 0;                                   /* the game's own code */
+    if (pct >= 100) { *out = -1.0; return 1; }                 /* clamped to 0 by the game */
+    const float d = (float)pct * 0.01f, f = d < 0.85f ? 0.85f : 1.0f;
+    *out = (double)(float)(((float)m - d) / (f - d) * 0.5f);
+    return 1;
+}
+static float pad_cam_accel_set(void)
+{
+    static int c = -2;
+    const int p = pad_set_pct(&g_ui_pad_cam_accel, "PAD_CAM_ACCEL", 0, &c);
+    return p >= 100 ? 1.0f : p <= 0 ? 0.0f : 100.0f / (float)p;
+}
+/* local: the game lets a stick's magnitude fall by at most 0.2 per frame after a release (func_001523C0, pool -0x7F54),
+ * so the camera keeps turning a few frames after the stick is let go. With Camera Acceleration Off the right stick
+ * skips that (tools/pad_hooks.py makes the decayed value negative, so the new one wins). */
+int ps3_pad_no_decay(uint32_t site)
+{
+    return site == 0x153968u && pad_cam_accel_set() == 0.0f;
+}
+/* only while the right stick turns the camera (as the mouse's v153): the game's own camera moves (turning back
+ * behind Cole, scripted turns) keep their acceleration */
+float ps3_pad_cam_accel_k(void)
+{
+    return GetTickCount64() - s_rstick_active_ms < 400 ? pad_cam_accel_set() : 1.0f;
+}
 void ps3_pad_mouse_cam_spring(u32 cam)
 {
     static int on = -1;
     if (on < 0) on = pad_envi("PAD_MOUSE_NOSPRING", 1);
-    if (!on || !cam || !pad_kbm_on() || !pad_mouse_direct()) return;
-    if (GetTickCount64() - s_mouse_active_ms > 120) return;    /* only while the mouse is turning the camera */
+    if (!cam) return;
+    const unsigned long long now = GetTickCount64();
+    /* local: not for the right stick. This spring (cam+0x250) is the camera's POSITION ease, seeded when the camera
+     * changes spot (aim zoom in / out, func_00073AB8 loc_00075418); turning does not feed it, so clearing it while
+     * the stick turned made the view jump to the end of the aim zoom-out. */
+    const int mouse = on && pad_kbm_on() && pad_mouse_direct() && now - s_mouse_active_ms <= 120;   /* the mouse is turning the camera */
+    if (!mouse) return;
     for (u32 o = 0; o < 0x30; o += 4) vm_write32(cam + 0x240 + o, 0);   /* v153: + the 0x240 spring */
 }
 static int pad_kbm_on(void)
@@ -740,10 +812,11 @@ static void pad_poll_xinput(void)
          * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
          * (via sagemono, PR #42) */
-        s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
-        s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
+        { const short dz = pad_port_dz();   /* local: settings menu "Extra Stick Dead Zone" */
+        s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, dz);
+        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, dz));
+        s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, dz);
+        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, dz)); }
 
         /* Triggers */
         s_host_state[i].trigger_l2 = gp->bLeftTrigger;
@@ -1143,6 +1216,10 @@ static u32*  s_mc_addr = NULL; static float* s_mc_val = NULL; static size_t s_mc
 static u32   s_mc_hold_addr[256]; static float s_mc_hold_v[256][3]; static int s_mc_hold_n = 0, s_mc_hold_frames = 0;
 static u32   s_mc_hf_addr = 0; static float s_mc_hf_v = 0; static int s_mc_hf_polls = 0;   /* trainer hunt: holdf */
 static FILE* s_mc_out = NULL;
+volatile float* volatile g_pad_live_hyst = NULL;
+volatile int g_zone_live_opt = -1;                  /* local: zone_load.cpp, MEMCMD zopt */
+void (*g_zone_dump)(void) = NULL;                   /* local: zone_load.cpp, MEMCMD zstate */   /* local: lodx_v233.h points it at its margin */
+extern volatile int g_lodx_f5_off;                  /* rsx_d3d12_backend.c, F5 */
 static void mc_log(const char* fmt, ...)
 {
     char b[512]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
@@ -1187,15 +1264,17 @@ static void mc_init_fn(u32 lo, u32 hi, void* c)
         if (v == v && v >= x->lo && v <= x->hi && fabsf(v) >= 0.5f) mc_push((u32)a, v);
     }
 }
-typedef struct { float x, y, z, eps; u32 hits[256]; int n; } mc_find_ctx;
+typedef struct { float x, y, z, eps, ez; int wide; u32 hits[256]; int n; } mc_find_ctx;   /* local: ez/wide for tpdz */
 static void mc_find_fn(u32 lo, u32 hi, void* c)
 {
     mc_find_ctx* x = (mc_find_ctx*)c;
     for (unsigned long long a = lo; a + 11 <= hi; a += 4) {
         float v = mc_rd((u32)a);
         if (!(fabsf(v - x->x) <= x->eps)) continue;   /* NaN-safe: NaN never matches */
-        if (!(fabsf(mc_rd((u32)a + 4) - x->y) <= x->eps) || !(fabsf(mc_rd((u32)a + 8) - x->z) <= x->eps)) continue;
-        if (x->n < 256) x->hits[x->n++] = (u32)a;
+        const float ez = x->wide ? x->ez : x->eps;
+        if (fabsf(mc_rd((u32)a + 4) - x->y) <= x->eps && fabsf(mc_rd((u32)a + 8) - x->z) <= ez) { if (x->n < 256) x->hits[x->n++] = (u32)a; continue; }
+        /* local (tpdz): a 3x4 matrix column, x y z 16 bytes apart; bit 0 of the hit marks the stride */
+        if (x->wide && a + 35 <= hi && fabsf(mc_rd((u32)a + 16) - x->y) <= x->eps && fabsf(mc_rd((u32)a + 32) - x->z) <= ez && x->n < 256) x->hits[x->n++] = (u32)a | 1u;
     }
 }
 /* Research: "joints <radius>" lists blocks of bone matrices (orthonormal 3x3 + translation within
@@ -1294,6 +1373,179 @@ static void mc_goto_tick(void)
     if (now - s_gt_log >= 1000) { s_gt_log = now;
         mc_log("[goto] pos %.0f %.0f %.0f dist %.0f theta %.0f stick %d %d\n", x, y, z, dist, s_gt_theta * 57.2958f, lx, ly); }
 }
+/* local: rail bench. "rail <cx> <cy> <kp> <timeout_s> <file>": Cole follows the polyline in <file> ("x y key" lines, cm; key -1 =
+ * approach, lap*16+segment otherwise) closed-loop on his position, the left stick made camera-relative with the camera's
+ * real yaw (forward row of the camera matrix at 0x008F8ED0), while the right stick keeps the camera aimed at (cx, cy).
+ * "x y key yaw" lines (radians; make_street.py) keep the camera on each point's yaw instead, and the progress search
+ * looks only 15 m ahead so a there-and-back path cannot be skipped.
+ * BENCH_SPIN=<point>:<seconds>:<ms>: at that point Cole stands still that long; every <ms> the right stick changes between
+ * full right (key 0x70, "lap 7 seg 0") and released (0x71, "lap 7 seg 1"): the cost of a turning camera by itself.
+ * Every pad poll (= every game frame) is timed; at the end, per segment and per lap: avg fps, 1% low, worst frame,
+ * hitches. "[rail] DONE" when the end of the path is reached (or "[rail] TIMEOUT"). */
+#define RL_MAXP 60000
+#define RL_MAXK 160
+#define RL_HB   800              /* histogram bins of 0.25 ms (0..200 ms) */
+static float* s_rl_x; static float* s_rl_y; static float* s_rl_yaw; static int s_rl_has_yaw = 0; static short* s_rl_k; static int s_rl_n = 0, s_rl_i = 0, s_rl_on = 0;
+static float  s_rl_cx, s_rl_cy, s_rl_kp = 4.0f;
+static u32    s_rl_cam = 0x008F8ED0u;
+static unsigned long long s_rl_end, s_rl_log, s_rl_stall, s_rl_ts, s_rl_btn_until, s_rl_t0;
+static float  s_rl_px, s_rl_py; static int s_rl_nstall;
+static int s_rl_pi, s_rl_npush; static unsigned long long s_rl_pt, s_rl_push_until;   /* no progress along the route: sidestep + jump */
+static LARGE_INTEGER s_rl_qf, s_rl_q0;
+typedef struct { unsigned n, h33, h50; double sum, worst; unsigned hist[RL_HB + 1]; unsigned long long t_first, t_last; } RlSt;
+static RlSt* s_rl_st;            /* [RL_MAXK] per key, [RL_MAXK + lap] per lap (laps 0..15), [RL_MAXK*2-1] all laps */
+static int rl_key_index(int key) { return key < 0 ? 0 : 1 + ((key >> 4) & 15) * 8 + (key & 7); }
+static void rl_add(RlSt* t, double ms, unsigned long long now)
+{
+    if (!t->n) t->t_first = now;
+    t->n++; t->sum += ms; if (ms > t->worst) t->worst = ms; if (ms > 33.4) t->h33++; if (ms > 50.0) t->h50++;
+    int b = (int)(ms * 4.0); if (b > RL_HB) b = RL_HB; t->hist[b]++; t->t_last = now;
+}
+static double rl_low1(const RlSt* t)   /* fps of the 99th-percentile frame time */
+{
+    if (!t->n) return 0; unsigned need = t->n / 100u + 1u, c = 0;
+    for (int b = RL_HB; b >= 0; b--) { c += t->hist[b]; if (c >= need) return 1000.0 / ((b + 0.5) / 4.0); }
+    return 0;
+}
+static void rl_print(const char* name, const RlSt* t)
+{
+    if (!t->n) return;
+    mc_log("[rail] %-10s %6u frames %6.1f s  avg %6.1f fps  1%% low %6.1f  worst %6.1f ms  >33ms %4u  >50ms %4u\n", name, t->n,
+           t->sum / 1000.0, t->n * 1000.0 / t->sum, rl_low1(t), t->worst, t->h33, t->h50);
+}
+static void rl_report(const char* why)
+{
+    char nm[32];
+    mc_log("[rail] %s after %.1f s at point %d/%d\n", why, (GetTickCount64() - s_rl_t0) / 1000.0, s_rl_i, s_rl_n);
+    rl_print("approach", &s_rl_st[0]);
+    for (int g = 0; g < 8; g++) {   /* each segment, all laps together */
+        RlSt a; memset(&a, 0, sizeof a);
+        for (int l = 0; l < 16; l++) { const RlSt* t = &s_rl_st[1 + l * 8 + g]; if (!t->n) continue;
+            a.n += t->n; a.sum += t->sum; a.h33 += t->h33; a.h50 += t->h50; if (t->worst > a.worst) a.worst = t->worst;
+            for (int b = 0; b <= RL_HB; b++) a.hist[b] += t->hist[b]; }
+        snprintf(nm, sizeof nm, "seg %d", g); rl_print(nm, &a);
+    }
+    for (int l = 0; l < 16; l++) { snprintf(nm, sizeof nm, "lap %d", l); rl_print(nm, &s_rl_st[RL_MAXK + l]); }
+    rl_print("all laps", &s_rl_st[RL_MAXK * 2 - 1]);
+    mc_log("[rail] DONE\n");
+}
+static void rl_stop(void)
+{
+    ps3_lab_stop();
+    if (getenv("PS3_FTRACE_RAIL") && g_ps3_ft.buf) ps3_ft_dump_bg();   /* the trace ends with the route (bench_drive.ps1 waits for the file) */
+    s_rl_on = 0; s_mc_btn = 0;
+    g_pf_stick[0] = g_pf_stick[1] = g_pf_stick[2] = g_pf_stick[3] = 128; g_pf_stick_on = 0;
+}
+static int s_sp_at = -2, s_sp_s, s_sp_ms; static unsigned long long s_sp_t0;   /* BENCH_SPIN */
+static int rl_spin_key(int key, unsigned long long now)
+{
+    if (s_sp_at == -2) { const char* e = getenv("BENCH_SPIN"); if (!e || sscanf(e, "%d:%d:%d", &s_sp_at, &s_sp_s, &s_sp_ms) != 3 || s_sp_ms < 50) s_sp_at = -1; }
+    if (s_sp_at < 0 || s_rl_i < s_sp_at) return key;
+    if (!s_sp_t0) { s_sp_t0 = now; s_rl_end += (unsigned long long)s_sp_s * 1000u; mc_log("[rail] spin: %d s at point %d\n", s_sp_s, s_rl_i); }
+    if (now - s_sp_t0 >= (unsigned long long)s_sp_s * 1000u) { s_sp_at = -1; return key; }
+    return 0x70 | (int)((now - s_sp_t0) / (unsigned)s_sp_ms & 1u);
+}
+static void mc_rail_tick(void)
+{
+    if (!s_rl_on) return;
+    const unsigned long long now = GetTickCount64();
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    const double ms = (double)(q.QuadPart - s_rl_q0.QuadPart) * 1000.0 / (double)s_rl_qf.QuadPart; s_rl_q0 = q;
+    const float x = mc_rd(s_gt_pos), y = mc_rd(s_gt_pos + 4), z = mc_rd(s_gt_pos + 8);
+    if (now >= s_rl_end || !(x == x)) { rl_report("TIMEOUT"); rl_stop(); return; }
+    /* progress: nearest point from a little behind to 100 m ahead */
+    int best = s_rl_i; float bd = 1e30f;
+    const int ahead = s_rl_has_yaw ? 30 : 200;
+    const int lo = s_rl_has_yaw ? s_rl_i : s_rl_i > 10 ? s_rl_i - 10 : 0, hi = s_rl_i + ahead < s_rl_n ? s_rl_i + ahead : s_rl_n;
+    for (int j = lo; j < hi; j++) { const float ex = s_rl_x[j] - x, ey = s_rl_y[j] - y, d = ex * ex + ey * ey; if (d < bd) { bd = d; best = j; } }
+    if (best > s_rl_i) s_rl_i = best;
+    const int key = rl_spin_key(s_rl_k[s_rl_i], now), spin = s_sp_at >= 0 && s_sp_t0;
+    if (ms > 0.0 && ms < 2000.0 && now - s_rl_t0 > 500) {   /* this frame's time */
+        rl_add(&s_rl_st[rl_key_index(key)], ms, now);
+        const uint32_t lab_arm = (uint32_t)g_lab_arm;
+        ps3_lab_frame(ms, key, s_rl_i);
+        if (key >= 0) { rl_add(&s_rl_st[RL_MAXK + ((key >> 4) & 15)], ms, now); rl_add(&s_rl_st[RL_MAXK * 2 - 1], ms, now);
+                        if (PS3_FT_ON()) { const uint64_t ft = ps3_ft_now(); ps3_ft_span(30, lab_arm, (uint32_t)key, (uint32_t)s_rl_i, ft, ft); ps3_lab_threads(); } }
+    }
+    if (s_rl_i >= s_rl_n - 8) { rl_report("END"); rl_stop(); return; }
+    if (spin) {
+        g_pf_stick[0] = g_pf_stick[1] = g_pf_stick[3] = 128; g_pf_stick[2] = key & 1 ? 128 : 255; g_pf_stick_on = 1;
+        s_mc_btn = 0; s_rl_stall = s_rl_ts = now; s_rl_px = x; s_rl_py = y;
+        return;
+    }
+    /* camera yaw from its forward row */
+    const float fx = mc_rd(s_rl_cam), fy = mc_rd(s_rl_cam + 4);
+    const float cyaw = atan2f(fy, fx);
+    /* left stick: toward the point 3 m ahead on the path, camera-relative (stick up = camera forward) */
+    static int s_la = 0; if (!s_la) { const char* e = getenv("RAIL_AHEAD"); s_la = e && atoi(e) > 0 ? atoi(e) : 6; }   /* points to aim ahead; more when Cole is sped up */
+    const int ti = s_rl_i + s_la < s_rl_n ? s_rl_i + s_la : s_rl_n - 1;
+    const float wang = atan2f(s_rl_y[ti] - y, s_rl_x[ti] - x);
+    if (s_rl_i > s_rl_pi + 3) { s_rl_pi = s_rl_i; s_rl_pt = now; s_rl_npush = 0; }
+    float side = 0.0f;
+    if (now - s_rl_pt > 2500 && now >= s_rl_push_until + 900) {
+        s_rl_npush++; s_rl_push_until = now + 900; s_mc_btn = s_rl_npush % 4 == 0 ? 0x2000u : 0x4000u; s_rl_btn_until = now + 200;
+        mc_log("[rail] no progress at %.0f %.0f %.0f (point %d) -> sidestep %d\n", x, y, z, s_rl_i, s_rl_npush);
+        if (s_rl_npush >= 8 && s_rl_i + 40 < s_rl_n) { s_rl_i += 20; s_rl_pi = s_rl_i; s_rl_pt = now; s_rl_npush = 0; mc_log("[rail] skipping 10 m\n"); }
+    }
+    if (now < s_rl_push_until) side = (s_rl_npush & 1) ? 1.3f : -1.3f;
+    const float phis = mc_wrap(wang - cyaw + 1.5707963f + side);
+    int lx = 128 + (int)(127.0f * cosf(phis)), ly = 128 - (int)(127.0f * sinf(phis));
+    /* right stick: aim at the centre (rx > 128 turns the camera counter-clockwise = yaw up) */
+    /* RAIL_SWEEP="<degrees>:<seconds>": swing the camera that far to both sides of the route direction, once per period (keys >= 0 only) */
+    static int s_sw = -1; static double s_swa, s_swt;
+    if (s_sw < 0) { const char* e = getenv("RAIL_SWEEP"); s_sw = e && sscanf(e, "%lf:%lf", &s_swa, &s_swt) == 2 && s_swt > 0.2; }
+    const float sweep = s_sw && key >= 0 ? (float)(s_swa / 57.2958 * sin(6.2831853 * (double)(now - s_rl_t0) / 1000.0 / s_swt)) : 0.0f;
+    const float want = sweep + (s_rl_has_yaw ? s_rl_yaw[s_rl_i] : atan2f(s_rl_cy - y, s_rl_cx - x)), err = mc_wrap(want - cyaw) * 57.2958f;
+    float rxf = 128.0f + s_rl_kp * err; if (rxf < 0) rxf = 0; if (rxf > 255) rxf = 255;
+    g_pf_stick[0] = (unsigned char)(lx < 0 ? 0 : lx > 255 ? 255 : lx);
+    g_pf_stick[1] = (unsigned char)(ly < 0 ? 0 : ly > 255 ? 255 : ly);
+    g_pf_stick[2] = (unsigned char)rxf; g_pf_stick[3] = 128; g_pf_stick_on = 1;
+    /* stalls: jump (every 3rd: let go) */
+    s_mc_btn = now < s_rl_btn_until ? s_mc_btn : 0;
+    if (now - s_rl_ts >= 250) {
+        const float dt = (float)(now - s_rl_ts) / 1000.0f, sp = sqrtf((x - s_rl_px) * (x - s_rl_px) + (y - s_rl_py) * (y - s_rl_py)) / dt;
+        if (sp > 60.0f) s_rl_stall = now;
+        else if (now - s_rl_stall > 1000) {
+            s_rl_nstall++; s_rl_stall = now;
+            s_mc_btn = (s_rl_nstall % 3 == 0) ? 0x2000u : 0x4000u; s_rl_btn_until = now + 200;
+            mc_log("[rail] stalled at %.0f %.0f %.0f (point %d) -> %s\n", x, y, z, s_rl_i, s_mc_btn == 0x2000u ? "CIRCLE" : "CROSS");
+        }
+        s_rl_ts = now; s_rl_px = x; s_rl_py = y;
+    }
+    /* RAIL_JUMP=<ms>: a jump that often */
+    static int s_jm = -1; static unsigned long long s_jt; if (s_jm < 0) { const char* e = getenv("RAIL_JUMP"); s_jm = e ? atoi(e) : 0; }
+    if (s_jm > 0 && now - s_jt >= (unsigned)s_jm && now >= s_rl_btn_until + 200) { s_jt = now; s_mc_btn = 0x4000u; s_rl_btn_until = now + 200; }
+    if (now - s_rl_log >= 2000) { s_rl_log = now;
+        mc_log("[rail] t %.1f point %d/%d key %d pos %.0f %.0f %.0f off %.0f cam err %.0f deg\n", (now - s_rl_t0) / 1000.0, s_rl_i, s_rl_n, key,
+               x, y, z, sqrtf(bd), err); }
+}
+static void mc_rail_start(const char* line)
+{
+    char fn[400] = {0}; double cx = 0, cy = 0, kp = 4.0, tmo = 900; int used = 0;
+    if (sscanf(line, "%*s %lf %lf %lf %lf %n", &cx, &cy, &kp, &tmo, &used) < 4 || !used) { mc_log("[rail] usage: rail <cx> <cy> <kp> <timeout_s> <file>\n"); return; }
+    snprintf(fn, sizeof fn, "%s", line + used);
+    for (int k = (int)strlen(fn) - 1; k >= 0 && (fn[k] == '\n' || fn[k] == '\r' || fn[k] == ' '); k--) fn[k] = 0;
+    if (!s_rl_x) { s_rl_x = (float*)malloc(RL_MAXP * 4); s_rl_y = (float*)malloc(RL_MAXP * 4); s_rl_yaw = (float*)malloc(RL_MAXP * 4); s_rl_k = (short*)malloc(RL_MAXP * 2);
+                   s_rl_st = (RlSt*)malloc(sizeof(RlSt) * RL_MAXK * 2); }
+    if (!s_rl_x || !s_rl_y || !s_rl_yaw || !s_rl_k || !s_rl_st) { mc_log("[rail] out of memory\n"); return; }
+    FILE* f = fopen(fn, "rb"); if (!f) { mc_log("[rail] cannot open %s\n", fn); return; }
+    char b[128]; int n = 0, ny = 0;
+    while (n < RL_MAXP && fgets(b, sizeof b, f)) { float px, py, yw = 0; int k; if (b[0] == '#') continue;
+        const int g = sscanf(b, "%f %f %d %f", &px, &py, &k, &yw);
+        if (g >= 3) { ny += g == 4; s_rl_yaw[n] = yw; s_rl_x[n] = px; s_rl_y[n] = py; s_rl_k[n] = (short)k; n++; } }
+    fclose(f);
+    if (n < 16) { mc_log("[rail] %s: only %d points\n", fn, n); return; }
+    memset(s_rl_st, 0, sizeof(RlSt) * RL_MAXK * 2);
+    s_rl_has_yaw = ny == n;
+    s_rl_n = n; s_rl_i = 0; s_rl_cx = (float)cx; s_rl_cy = (float)cy; s_rl_kp = (float)kp; s_rl_nstall = 0; s_rl_pi = 0; s_rl_npush = 0; s_rl_pt = GetTickCount64(); s_rl_push_until = 0;
+    s_gt_on = 0;
+    s_rl_t0 = s_rl_ts = s_rl_stall = s_rl_log = GetTickCount64(); s_rl_end = s_rl_t0 + (unsigned long long)(tmo * 1000.0);
+    s_rl_px = mc_rd(s_gt_pos); s_rl_py = mc_rd(s_gt_pos + 4);
+    QueryPerformanceFrequency(&s_rl_qf); QueryPerformanceCounter(&s_rl_q0);
+    ps3_lab_start();
+    s_rl_on = 1;
+    mc_log("[rail] %d points from %s, aiming at %.0f %.0f (kp %.1f), start %.0f %.0f\n", n, fn, cx, cy, kp, s_rl_px, s_rl_py);
+}
 static void mc_exec(char* line)
 {
     char cmd[16] = {0}; double p[8] = {0}; unsigned addr = 0;
@@ -1320,6 +1572,9 @@ static void mc_exec(char* line)
         int cnt = 32; sscanf(line, "%*s %d", &cnt);
         mc_log("[memcmd] %zu candidates\n", s_mc_n);
         for (size_t i = 0; i < s_mc_n && (int)i < cnt; i++) mc_log("[memcmd]   0x%08X %.4f\n", s_mc_addr[i], mc_rd(s_mc_addr[i]));
+    } else if (!strcmp(cmd, "rec")) {   /* rec 1 | rec 0: SPU_JOBREC on / off from here (LIVE_AB's "rec" needs the bench route) */
+        int on = 0; void ps3_jobrec_arm(int on);
+        sscanf(line, "%*s %d", &on); ps3_jobrec_arm(on); g_lab_on = on; mc_log("[memcmd] rec %d\n", on);
     } else if (!strcmp(cmd, "nbr")) {
         int cnt = 16; sscanf(line, "%*s %x %d", (int*)&addr, &cnt);
         addr &= ~3u;
@@ -1337,23 +1592,26 @@ static void mc_exec(char* line)
         sscanf(line, "%*s %x %lf %lf %lf", (int*)&addr, &p[0], &p[1], &p[2]);
         for (int k = 0; k < 3; k++) mc_wr(addr + 4 * k, (float)p[k]);
         mc_log("[memcmd] poke3 0x%08X = %.3f %.3f %.3f\n", addr, mc_rd(addr), mc_rd(addr + 4), mc_rd(addr + 8));
-    } else if (!strcmp(cmd, "find3") || !strcmp(cmd, "tp") || !strcmp(cmd, "tpd")) {
-        int frames = 1;
-        int got = sscanf(line, "%*s %lf %lf %lf %lf %lf %lf %lf %d", &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &frames);
+    } else if (!strcmp(cmd, "find3") || !strcmp(cmd, "tp") || !strcmp(cmd, "tpd") || !strcmp(cmd, "tpdz")) {
+        /* local: tpdz = tpd, but z may differ by up to <zeps> (9th arg, default 300) and 3x4 matrix columns count too */
+        int frames = 1; double zeps = 300;
+        int got = sscanf(line, "%*s %lf %lf %lf %lf %lf %lf %lf %d %lf", &p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &frames, &zeps);
         static mc_find_ctx c; memset(&c, 0, sizeof c);
+        c.wide = cmd[3] == 'z'; c.ez = (float)zeps;
         c.x = (float)p[0]; c.y = (float)p[1]; c.z = (float)p[2]; c.eps = got >= 4 ? (float)p[3] : 0.01f;
         mc_ranges(mc_find_fn, &c);
         mc_log("[memcmd] find3 %.3f %.3f %.3f eps %.3f: %d hits\n", c.x, c.y, c.z, c.eps, c.n);
         s_mc_hold_n = 0;
         for (int i = 0; i < c.n; i++) {
-            const u32 a = c.hits[i];
-            float v[3] = { mc_rd(a), mc_rd(a + 4), mc_rd(a + 8) };
+            const u32 a = c.hits[i] & ~1u, st = (c.hits[i] & 1u) ? 16u : 4u;
+            if (cmd[0] == 't' && a < 0x41000000u) continue;   /* the draw command lists: held values there ended up in packet headers and froze the walker (2026-12-24) */
+            float v[3] = { mc_rd(a), mc_rd(a + st), mc_rd(a + 2 * st) };
             mc_log("[memcmd]   0x%08X %.3f %.3f %.3f\n", a, v[0], v[1], v[2]);
             if (cmd[0] == 't' && got >= 7) {
                 float t[3];
                 for (int k = 0; k < 3; k++) t[k] = cmd[2] == 'd' ? v[k] + (float)p[4 + k] : (float)p[4 + k];
-                for (int k = 0; k < 3; k++) mc_wr(a + 4 * k, t[k]);
-                s_mc_hold_addr[s_mc_hold_n] = a; memcpy(s_mc_hold_v[s_mc_hold_n], t, sizeof t); s_mc_hold_n++;
+                for (int k = 0; k < 3; k++) mc_wr(a + st * k, t[k]);
+                s_mc_hold_addr[s_mc_hold_n] = c.hits[i]; memcpy(s_mc_hold_v[s_mc_hold_n], t, sizeof t); s_mc_hold_n++;
             }
         }
         s_mc_hold_frames = cmd[0] == 't' ? (frames > 0 ? frames : 1) - 1 : 0;
@@ -1426,27 +1684,95 @@ static void mc_exec(char* line)
         s_gt_tx = (float)t[0]; s_gt_ty = (float)t[1]; s_gt_tol = (float)t[2];
         s_gt_end = GetTickCount64() + (unsigned long long)(t[3] * 1000.0); s_gt_ts = 0; s_gt_nstall = 0; s_gt_on = 1;
         mc_log("[goto] -> %.0f %.0f (tol %.0f, %.0f s) from %.0f %.0f %.0f\n", s_gt_tx, s_gt_ty, s_gt_tol, t[3], mc_rd(s_gt_pos), mc_rd(s_gt_pos + 4), mc_rd(s_gt_pos + 8));
+    } else if (!strcmp(cmd, "rail")) {
+        mc_rail_start(line);
     } else if (!strcmp(cmd, "theta")) {
         double t = 0; sscanf(line, "%*s %lf", &t); s_gt_theta = (float)(t / 57.2958); mc_log("[goto] theta = %.0f deg\n", t);
     } else if (!strcmp(cmd, "stop")) {
         s_gt_on = 0; s_mc_btn = 0; g_pf_stick[0] = g_pf_stick[1] = 128; g_pf_stick_on = 0; mc_log("[goto] stopped, sticks released\n");
+        if (s_rl_on) { rl_report("STOPPED"); rl_stop(); }
     } else if (!strcmp(cmd, "posaddr")) {
         sscanf(line, "%*s %x", &s_gt_pos); mc_log("[goto] position at 0x%08X\n", s_gt_pos);
+    } else if (!strcmp(cmd, "arm")) {   /* local: live check, LIVE_AB setting <i> in force now (ps3_lab.c) */
+        int i = -1; sscanf(line, "%*s %d", &i); ps3_lab_live(i);
+        mc_log("[memcmd] arm %d\n", i);
+    } else if (!strcmp(cmd, "hyst")) {  /* local: LOD switch margin now (lodx_v233.h; 0 = off) */
+        double v = -1; sscanf(line, "%*s %lf", &v);
+        if (g_pad_live_hyst && v >= 0 && v <= 1) { *g_pad_live_hyst = (float)v; mc_log("[memcmd] LOD margin %.2f\n", v); }
+        else mc_log("[memcmd] hyst: not available\n");
+    } else if (!strcmp(cmd, "zopt")) {    /* local: the split loading switches live (zone_load.cpp, 511 = all, -1 = back to the setting) */
+        int m = -1; sscanf(line, "%*s %i", &m); g_zone_live_opt = m; mc_log("[memcmd] zopt %d\n", m);
+    } else if (!strcmp(cmd, "zstate")) {
+        if (g_zone_dump) g_zone_dump(); mc_log("[memcmd] zstate written to the game log\n");
+    } else if (!strcmp(cmd, "rsxoff")) {   /* local: renderer switches off live (rsx_commands.c g_rsx_live_off) */
+        extern volatile int g_rsx_live_off; int m = 0; sscanf(line, "%*s %i", &m); g_rsx_live_off = m;
+        mc_log("[memcmd] rsxoff 0x%X (1 base index, 2 tiny textures, 4 vertex cache, 8 draw replay)\n", m);
+    } else if (!strcmp(cmd, "f5")) {    /* local: draw-distance scale off (1) / on (0), as the F5 key */
+        int v = -1; sscanf(line, "%*s %d", &v);
+        if (v == 0 || v == 1) { g_lodx_f5_off = v; mc_log("[memcmd] draw-distance scale %s\n", v ? "OFF" : "ON"); }
+    } else if (!strcmp(cmd, "occ")) {   /* local: occlusion of the world-cull job live (spu_channels.c g_occ_live): 0 normal, 2 nothing is hidden by occluders, 1 everything */
+        extern volatile int g_occ_live; int v = 0; sscanf(line, "%*s %d", &v); if (v >= 0 && v <= 2) g_occ_live = v; mc_log("[memcmd] occ %d\n", v);
+    } else if (!strcmp(cmd, "grp")) {   /* local test: force the detail bit of a city block (walk.h): grp <block> <0 off | 1 on | -1 normal>; grp -1 = all normal */
+        extern volatile uint32_t g_wk_grp_off[4], g_wk_grp_on[4]; int b = -1, v = -1; sscanf(line, "%*s %d %d", &b, &v);
+        if (b < 0) { for (int i = 0; i < 4; i++) g_wk_grp_off[i] = g_wk_grp_on[i] = 0; }
+        else if (b < 128) { const uint32_t q = 1u << (b & 31); b >>= 5; g_wk_grp_off[b] &= ~q; g_wk_grp_on[b] &= ~q; if (v == 0) g_wk_grp_off[b] |= q; if (v == 1) g_wk_grp_on[b] |= q; }
+        mc_log("[memcmd] grp ok\n");
+    } else if (!strcmp(cmd, "treefix")) {   /* local test: zone_load.cpp entry_end */
+        extern volatile int g_tree_fix; int v = 1; sscanf(line, "%*s %d", &v); g_tree_fix = v; mc_log("[memcmd] treefix %d\n", v);
+    } else if (!strcmp(cmd, "tree")) {   /* local test: zone_load.cpp */
+        extern volatile int g_tree_test; int v = -1; sscanf(line, "%*s %d", &v); g_tree_test = v; mc_log("[memcmd] tree %d\n", v);
     } else if (!strcmp(cmd, "pos")) {
         mc_log("[memcmd] pos %.1f %.1f %.1f\n", mc_rd(s_gt_pos), mc_rd(s_gt_pos + 4), mc_rd(s_gt_pos + 8));
     } else mc_log("[memcmd] unknown command\n");
 }
+/* local: ROUTE_REC=<file> records Cole's position (the goto autopilot's position global) 10 times a second as
+ * "<ms> <x> <y> <z>" lines -- a route walked by hand becomes the bench's rail path. */
+static void pad_route_rec(void)
+{
+    static int on = -1; static FILE* f = NULL; static unsigned long long next = 0, t0 = 0;
+    if (on < 0) { const char* e = getenv("ROUTE_REC"); on = 0;
+                  if (e && *e && (f = fopen(e, "ab")) != NULL) { on = 1; fprintf(f, "# route recording (ms x y z)\n"); fflush(f); } }
+    if (!on) return;
+    const unsigned long long now = GetTickCount64();
+    if (now < next) return;
+    next = now + 100;
+    if (!mc_still_readable(s_gt_pos)) return;
+    const float x = mc_rd(s_gt_pos), y = mc_rd(s_gt_pos + 4), z = mc_rd(s_gt_pos + 8);
+    if (!(x == x) || (x == 0.0f && y == 0.0f)) return;
+    if (!t0) t0 = now;
+    fprintf(f, "%llu %.1f %.1f %.1f\n", now - t0, x, y, z);
+    if (((now - t0) / 100) % 20 == 0) fflush(f);
+}
+/* local: ROUTE_INPUT=<file> records what the game receives on port 0, one "<ms> <mask> <lx> <ly> <rx> <ry> <x> <y> <z>" line
+ * per button change, and at most every 50 ms while a stick moves. */
+static void pad_input_rec(unsigned mask, unsigned lx, unsigned ly, unsigned rx, unsigned ry)
+{
+    static int on = -1; static FILE* f = NULL; static unsigned long long t0 = 0, last = 0, fl = 0; static unsigned pm = 0, ps = 0x80808080u;
+    if (on < 0) { const char* e = getenv("ROUTE_INPUT"); on = (e && *e && (f = fopen(e, "ab")) != NULL); t0 = GetTickCount64(); }
+    if (!on) return;
+    const unsigned long long now = GetTickCount64(); const unsigned st = lx << 24 | ly << 16 | rx << 8 | ry;
+    if (mask == pm && (st == ps || now - last < 50)) return;
+    pm = mask; ps = st; last = now;
+    const int ok = mc_still_readable(s_gt_pos);
+    fprintf(f, "%llu %04X %u %u %u %u %.1f %.1f %.1f\n", now - t0, mask, lx, ly, rx, ry, ok ? mc_rd(s_gt_pos) : 0.0f, ok ? mc_rd(s_gt_pos + 4) : 0.0f, ok ? mc_rd(s_gt_pos + 8) : 0.0f);
+    if (now - fl > 1000) { fl = now; fflush(f); }
+}
 static void pad_memcmd_poll(void)
 {
+    pad_route_rec();
     static int on = -1; static char path[512]; static unsigned long long next = 0;
     if (on < 0) { const char* e = getenv("MEMCMD"); on = (e && *e) ? 1 : 0;
                   if (on) { snprintf(path, sizeof path, "%s", e); char op[520]; snprintf(op, sizeof op, "%s.out", e); s_mc_out = fopen(op, "ab");
-                            printf("[memcmd] v219 memory tool on (%s)\n", path); fflush(stdout); } }
+                            printf("[memcmd] v219 memory tool on (%s)\n", path); fflush(stdout);
+                            /* local: LIVE_ARM=<i> = LIVE_AB setting i in force from the first pad poll (live check launcher) */
+                            const char* la = getenv("LIVE_ARM");
+                            if (la && *la) { g_lab_on = 1; ps3_lab_live(atoi(la)); mc_log("[memcmd] LIVE_ARM %d from the start\n", atoi(la)); } } }
     if (!on) return;
     if (s_mc_hf_polls > 0) { s_mc_hf_polls--; mc_wr(s_mc_hf_addr, s_mc_hf_v); }
     if (s_mc_hold_frames > 0) { s_mc_hold_frames--;
-        for (int i = 0; i < s_mc_hold_n; i++) for (int k = 0; k < 3; k++) mc_wr(s_mc_hold_addr[i] + 4 * k, s_mc_hold_v[i][k]); }
+        for (int i = 0; i < s_mc_hold_n; i++) for (int k = 0; k < 3; k++) mc_wr((s_mc_hold_addr[i] & ~1u) + ((s_mc_hold_addr[i] & 1u) ? 16u : 4u) * k, s_mc_hold_v[i][k]); }
     mc_goto_tick();
+    mc_rail_tick();
     const unsigned long long now = GetTickCount64();
     if (now < next) return;
     next = now + 100;
@@ -1462,6 +1788,7 @@ static void pad_memcmd_poll(void)
 }
 #else
 static void pad_memcmd_poll(void) {}
+static void pad_input_rec(unsigned m, unsigned a, unsigned b, unsigned c, unsigned d) { (void)m; (void)a; (void)b; (void)c; (void)d; }
 static unsigned s_mc_btn = 0;
 #endif
 
@@ -1470,6 +1797,8 @@ void (*volatile g_pad_title_tick_fn)(void) = 0;
 /* rsx_ui_trainer.h: port 0 as the game last received it (left stick x,y 0..255; digital DIGITAL2<<8 | DIGITAL1). */
 volatile unsigned char g_pad_title_lstick[2] = {128, 128};
 volatile unsigned g_pad_title_digital = 0;
+/* local: buttons hidden from the game until they are let go (a comic was skipped with them, cutscene_skip.cpp) */
+volatile unsigned g_pad_eat = 0;
 
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
@@ -1649,6 +1978,27 @@ skip_inject: ;
               }
           }
       } }
+    /* local: PAD_REPEAT="<period_s>:<mask>[,<period_s>:<mask>...]" -- while the rail bench runs, press each mask
+     * (PAD_SCRIPT encoding) for 12 polls every period (4 when the period is under 0.4 s). inFamous powers: L1+CROSS shockwave 0x4400, L3 scan 0x0002. */
+    { static int s_rp = -1; static struct { double per; unsigned mask; unsigned long long next; int held; } rp[8]; static int n_rp = 0;
+      if (s_rp < 0) { s_rp = 0; const char* e = getenv("PAD_REPEAT");
+          if (e && *e) { const char* p = e;
+              while (*p && n_rp < 8) { double t = strtod(p, (char**)&p); if (*p == ':') p++;
+                  rp[n_rp].per = t > 0.2 ? t : 0.2; rp[n_rp].mask = (unsigned)strtoul(p, (char**)&p, 0); rp[n_rp].next = 0; rp[n_rp].held = 0; n_rp++;
+                  while (*p == ',' || *p == ' ') p++; }
+              s_rp = n_rp > 0; printf("[cellPad] PAD_REPEAT: %d button(s), pressed while the rail runs%s\n", n_rp, getenv("PAD_REPEAT_FROM") ? " (from PAD_REPEAT_FROM)" : ""); } }
+      static int s_rp_from = -2;   /* PAD_REPEAT_FROM=<route point>: start pressing only from there (2026-12-20) */
+      if (s_rp_from == -2) { const char* f = getenv("PAD_REPEAT_FROM"); s_rp_from = f ? atoi(f) : 0; }
+      if (s_rp && port_no == 0 && s_rl_t0 && s_rl_i >= s_rp_from) {
+          const unsigned long long now = GetTickCount64();
+          for (int i = 0; i < n_rp; i++) {
+              if (!rp[i].next) rp[i].next = now + (unsigned long long)(rp[i].per * 500.0) + (unsigned long long)i * 700ull;
+              if (!rp[i].held && now >= rp[i].next) { rp[i].held = rp[i].per < 0.4 ? 4 : 12; rp[i].next = now + (unsigned long long)(rp[i].per * 1000.0); }
+              if (rp[i].held > 0) { rp[i].held--;
+                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(rp[i].mask & 0xFF);
+                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((rp[i].mask >> 8) & 0xFF); }
+          }
+      } }
 
     /* PAD_FILE=<path> -- closed-loop input. Each poll, if the file holds a
      * button mask (same encoding as PAD_SCRIPT), press it for a fixed number
@@ -1770,6 +2120,14 @@ skip_inject: ;
         g_pad_title_lstick[1] = (unsigned char)data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
         g_pad_title_digital = (((unsigned)data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFFu) << 8) |
                               ((unsigned)data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFFu);
+        if (g_pad_eat) {
+            g_pad_eat &= g_pad_title_digital;
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(g_pad_eat & 0xFF);
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((g_pad_eat >> 8) & 0xFF);
+            if (g_pad_eat & 0x4000) data->button[CELL_PAD_BTN_OFFSET_PRESS_CROSS] = 0;
+        }
+        pad_input_rec(g_pad_title_digital, g_pad_title_lstick[0], g_pad_title_lstick[1],
+                      data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] & 0xFFu, data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] & 0xFFu);
     }
 
     /* Pressure-sensitive buttons (only meaningful if PRESS_ON) */
