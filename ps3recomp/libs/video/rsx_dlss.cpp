@@ -639,9 +639,20 @@ const char* kCSBlit =
     "  o[id.xy] = float4(c, 1);\n"
     "}\n";
 
+/* FSR 1.0's two shaders: made when it is first used -- the menu can switch to it long after the rest was built */
+int build_fsr1()
+{
+    if (s_pso_easu && s_pso_rcas) return 1;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = s_rs;
+    pd.CS.pShaderBytecode = kFsr1Easu; pd.CS.BytecodeLength = sizeof kFsr1Easu;
+    if (!s_pso_easu && FAILED(s_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&s_pso_easu)))) return 0;
+    pd.CS.pShaderBytecode = kFsr1Rcas; pd.CS.BytecodeLength = sizeof kFsr1Rcas;
+    if (!s_pso_rcas && FAILED(s_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&s_pso_rcas)))) return 0;
+    return 1;
+}
 int build_pipeline()
 {
-    if (s_pso_mv) return 1;
+    if (s_pso_mv && s_heap) return g.backend != 2 || build_fsr1();
     /* root: [0] 44 constants b0, [1] SRV t0, [2] UAVs u0..u2, [3] SRVs t1..t4 */
     D3D12_DESCRIPTOR_RANGE r0 = {}; r0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r0.NumDescriptors = 1;
     D3D12_DESCRIPTOR_RANGE r1 = {}; r1.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r1.NumDescriptors = 3;
@@ -684,13 +695,7 @@ int build_pipeline()
         cs->Release();
         if (FAILED(hr)) return 0;
     }
-    if (g.backend == 2) {
-        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = s_rs;
-        pd.CS.pShaderBytecode = kFsr1Easu; pd.CS.BytecodeLength = sizeof kFsr1Easu;
-        if (FAILED(s_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&s_pso_easu)))) return 0;
-        pd.CS.pShaderBytecode = kFsr1Rcas; pd.CS.BytecodeLength = sizeof kFsr1Rcas;
-        if (FAILED(s_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&s_pso_rcas)))) return 0;
-    }
+    if (g.backend == 2 && !build_fsr1()) return 0;
     D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 15 + 7 * RSX_DLSS_OVL_MAX;   /* 8.. FSR 1.0, 15.. overlays */
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(s_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s_heap)))) return 0;
@@ -999,6 +1004,15 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
     NVSDK_NGX_FeatureCommonInfo fi = {};
     fi.PathListInfo.Path = paths; fi.PathListInfo.Length = 2;
     fi.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_OFF;
+    static int up = 0;   /* 1 running, -1 not to be had: the menu can come back to DLSS later */
+    if (up < 0) { s_failed = 1; return; }
+    if (up > 0) {
+        s_ngx_ok = 1;
+        fprintf(stderr, "[DLSS] again: %s, render %ux%u -> output %ux%u, mip bias %+.2f%c", kModeName[upscaling() ? (g.up ? g.up : 1) : 0],
+                s_render_w, s_render_h, s_out_w, s_out_h, g.mipbias, 10);
+        return;
+    }
+    up = -1;
     NVSDK_NGX_Result r = NVSDK_NGX_D3D12_Init_with_ProjectID("7c3a1e52-2f4b-4d6e-9a8c-1b5d0f2e6a93",
         NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", data_dir, dev, &fi, NVSDK_NGX_Version_API);
     if (NVSDK_NGX_FAILED(r)) { fail("NGX init", r); return; }
@@ -1014,7 +1028,7 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
                 need_drv ? ": the graphics driver is too old" : "", drv_maj, drv_min, 10);
         s_failed = 1; return;
     }
-    s_ngx_ok = 1;
+    s_ngx_ok = 1; up = 1;
     fprintf(stderr, "[DLSS] NGX ready: %s, render %ux%u -> output %ux%u, jitter %s (%u phases), motion vectors %s, mip bias %+.2f%c",
             kModeName[upscaling() ? (g.up ? g.up : 1) : 0], s_render_w, s_render_h, s_out_w, s_out_h,
             g.jitter ? "on" : "off", s_jphases, g.mv ? "on" : "off", g.mipbias, 10);
@@ -1203,12 +1217,13 @@ void rsx_dlss_capture_finished(ID3D12GraphicsCommandList* cl, ID3D12Resource* sr
     s_fsnap = 1;
 }
 
+static ID3D12Resource* s_srv_for = nullptr;   /* the surface heap slot 0 describes; a new one can get the address of the one just released */
 void rsx_dlss_capture_depth(ID3D12GraphicsCommandList* cl, ID3D12Resource* z, uint32_t* zstate)
 {
     if (!rsx_dlss_active() || !cl || !z || !zstate) return;
     const D3D12_RESOURCE_DESC d = z->GetDesc();
     if (!s_zcopy || s_zc_w != (uint32_t)d.Width || s_zc_h != d.Height) {
-        release(s_zcopy);
+        release(s_zcopy); s_srv_for = nullptr;
         s_zcopy = make_tex(DXGI_FORMAT_R24G8_TYPELESS, (uint32_t)d.Width, d.Height, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                            D3D12_RESOURCE_STATE_DEPTH_WRITE);
         if (!s_zcopy) { fail("depth snapshot buffer", 0); return; }
@@ -1361,7 +1376,6 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     barrier(cl, s_mv, s_mv_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     barrier(cl, s_dz, s_dz_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {   /* the previous frame's command list may still read this descriptor: rewrite it only for a new surface */
-        static ID3D12Resource* s_srv_for = nullptr;
         if (s_srv_for != zs) {
             D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
             sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1651,4 +1665,37 @@ extern "C" void rsx_dlss_frame_end(ID3D12GraphicsCommandList* cl, ID3D12Resource
 #ifdef PS3RECOMP_FFX
     fg_frame(cl, ran);
 #endif
+}
+
+/* A live change of the upscaler or of the sizes (see rsx_dlss.h). */
+extern "C" int rsx_dlss_fg_on(void)
+{
+#ifdef PS3RECOMP_FFX
+    return s_fg_swap != nullptr;
+#else
+    return 0;
+#endif
+}
+extern "C" void rsx_dlss_reload(void)
+{
+#ifdef PS3RECOMP_NGX
+    if (s_feature) { NVSDK_NGX_D3D12_ReleaseFeature(s_feature); s_feature = nullptr; }
+#endif
+#ifdef PS3RECOMP_FFX
+    if (s_ffx && p_ffxDestroy) { p_ffxDestroy(&s_ffx, nullptr); s_ffx = nullptr; }
+#endif
+    s_feat_w = s_feat_h = 0; s_feat_mode = 0;
+    release(s_zcopy); s_srv_for = nullptr; s_zc_w = s_zc_h = 0;
+    release(s_in); s_res_w = s_res_h = 0;                    /* ensure_resources makes every buffer again (FSR 1.0 needs one more) */
+    s_ngx_ok = s_ffx_ok = s_fsr1_ok = s_failed = 0;
+    s_csnap = s_zsnap = s_fsnap = 0; s_hist_ok = 0; s_prev_cam_valid = 0; s_obj_prev_valid = 0;
+    for (int& h : s_ov_have) h = 0;
+    s_rec = Batch(); s_exec = Batch();
+    for (RecT* R : s_recs) { R->qualifying = R->last_q = 0; R->comp.clear(); R->ovl.clear(); R->zeta.clear(); R->cams.clear(); R->cam_last = 0; R->objs.clear(); }
+    /* what UPSCALER had been turned into, or the launcher's own choice: the menu's word counts now */
+    static const char* const k[] = { "DLSS", "DLSS_MODE", "FSR", "FSR_MODE", "FSR1" };
+    for (const char* e : k) _putenv_s(e, "");
+    const int probe = g.probe;
+    g = Cfg(); g_cfg_loaded = 0; cfg_load();
+    g.probe = probe; g.fg = rsx_dlss_fg_on();
 }

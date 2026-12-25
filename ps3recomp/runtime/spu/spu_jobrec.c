@@ -272,10 +272,20 @@ static void jr_fail(spu_jobrec_run* r, const char* why, const jr_ev* e, uint32_t
     r->bad++;
     spu_halt(r->ctx);   /* what follows would run on wrong data, maybe for ever */
 }
+extern int (*g_spu_irq_native)(spu_context* ctx);
+static long s_irq_skip;
+static void jr_skip_irq(spu_jobrec_run* r, uint32_t kind, uint32_t cmd)   /* the handwritten notification handler looks at the event state itself; the recording has the original's reads and acknowledgements of it */
+{
+    if (!g_spu_irq_native) return;
+    for (;;) { const jr_ev* e = (const jr_ev*)r->p; if (r->p >= r->pe || (e->kind == kind && e->cmd == cmd)) return;
+        if (!((e->kind == JR_RD || e->kind == JR_CNT) && (e->cmd == SPU_RdEventStat || e->cmd == MFC_RdListStallStat || (e->kind == JR_CNT && e->cmd == MFC_WrTagUpdate))) && !(e->kind == JR_OTHER && (e->cmd == 0x1000u + SPU_WrEventMask || e->cmd == 0x1000u + SPU_WrEventAck))) return;
+        r->p += (sizeof(jr_ev) + e->n + 15) & ~(size_t)15; r->i++; s_irq_skip++; }
+}
 static const jr_ev* jr_next(spu_jobrec_run* r, uint32_t kind, uint32_t cmd, const uint8_t** data)
 {
     static const jr_ev none;
     if (g_spu_jobrec_mem) jr_skip(r, kind);
+    jr_skip_irq(r, kind, cmd);
     const jr_ev* e = r->p < r->pe ? (const jr_ev*)r->p : NULL;
     if (!e && r->h.how) { spu_halt(r->ctx); return &none; }   /* a job that never returned: up to its last recorded event */
     if (!e || e->kind != kind || e->cmd != cmd) { jr_fail(r, e ? "another event" : "events used up", e, kind, cmd); if (!e) return &none; }
@@ -326,7 +336,7 @@ static int jr_replay_wr(spu_jobrec_run* r, spu_context* ctx, uint32_t ch, uint32
     const jr_ev* e = jr_next(r, w.kind, w.cmd, &d);
     if (!d) return 1;
     if (w.kind != e->kind) return 1;
-    if (ch == MFC_Cmd && (w.ea != e->ea || w.size != e->size || w.lsa != e->lsa)) jr_fail(r, "other address or size", e, w.ea, w.lsa);
+    if (ch == MFC_Cmd && (w.ea != e->ea || (w.size != e->size && w.kind != JR_ATOM) || w.lsa != e->lsa)) jr_fail(r, "other address or size", e, w.ea, w.lsa);
     if (w.kind == JR_GET) { if (g_spu_jobrec_mem && jr_in_mem(e)) { memcpy(ls + e->lsa, vm_base + e->ea, e->n); if (!memcmp(ls + e->lsa, d, e->n)) d = NULL; }
                             if (d) memcpy(ls + e->lsa, d, e->n); }
     else if (w.kind == JR_PUT) { if (memcmp(ls + e->lsa, d, e->n)) jr_fail(r, "PUT data", e, w.ea, w.size); }
@@ -443,6 +453,7 @@ static int jr_replay_one(const uint8_t* q, spu_context* ctx, double* us)
     if (halted && !R.bad && R.h.how == 0) { R.bad++; fprintf(stderr, "[JOBREPLAY]   halted at pc %05X\n", (unsigned)ctx->pc); }
     if (s_loose) return R.bad != 0;
     if (g_spu_jobrec_mem && !R.bad) jr_skip(&R, 0);
+    if (!R.bad) jr_skip_irq(&R, 0, 0);
     if (!R.bad && R.p != R.pe) { R.bad++; fprintf(stderr, "[JOBREPLAY]   ended after %d of %u events\n", R.i, R.h.n_ev); }
     const char* nols = getenv("SPU_JOBREPLAY_LS");   /* 0: a rewrite may leave other scratch data behind; 2: compare all but the dead stack */
     const uint32_t sp = ctx->gpr[1]._u32[0] & SPU_LS_MASK, dead = nols && *nols == '2' ? (sp > 0x2000 ? sp - 0x2000 : 0) : sp;
@@ -610,8 +621,10 @@ static void jr_prof_stop(const char* fn)
     for (uint32_t i = 0; i < s_prof_size; i++) if (s_prof_hit[i]) fprintf(f, "%x %u\n", i, s_prof_hit[i]);
     fclose(f);
 }
+int (*g_spu_pmsim)(const char* a);   /* SPU_PMSIM: the job dispatcher's offline test (spu/pm_wwsjob/pm_sim.h sets it) */
 int ps3_jobrec_replay_main(void)
 {
+    { const char* m = getenv("SPU_PMSIM"); if (m && *m) return g_spu_pmsim ? 1 + g_spu_pmsim(m) : 2; }
     { const char* m = getenv("SPU_JOBSIM203"); if (m && *m) return jr_sim203(m); }
     { const char* m = getenv("SPU_JOBSIM204"); if (m && *m) return jr_sim204(m); }
     { const char* m = getenv("SPU_JOBSIM"); if (m && *m) return jr_sim_main(m); }

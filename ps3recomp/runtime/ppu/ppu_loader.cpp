@@ -4057,6 +4057,8 @@ static int s_mc_ab = 2;
 static volatile LONG s_mc_thread_up = 0;
 extern "C" volatile int g_ab_mask;
 extern "C" volatile int g_abx;
+extern "C" volatile int g_lab_mc, g_lab_on;   /* LIVE_AB mc:<mask> */
+static int mc_lab_bit(const char* who) { return strstr(who, "main guest") ? 1 : strstr(who, "FIFO") ? 2 : strstr(who, "render") ? 4 : 8; }
 static DWORD WINAPI main_core_thread(LPVOID)
 {
     enum { NT = 4096 };
@@ -4071,7 +4073,8 @@ static DWORD WINAPI main_core_thread(LPVOID)
         DWORD_PTR active = 0; int changed = 0;
         const int n = s_mc_n;
         for (int i = 0; i < n; i++) {
-            const int want = (g_ab_mask != s_mc_abph[i]) && !(s_mc_abx[i] && (g_abx & s_mc_abx[i])) &&
+            const int lab = g_lab_mc ? g_lab_mc : g_lab_on ? 1 : 0;   /* a setting without mc: = none reserved */
+            const int want = !(lab && !((lab - 1) & mc_lab_bit(s_mc_who[i]))) && (g_ab_mask != s_mc_abph[i]) && !(s_mc_abx[i] && (g_abx & s_mc_abx[i])) &&
                              !(s_mc_par[i] >= 0 && (g_ab_phase & 1) != s_mc_par[i]);   /* v233C RF_CORE_PHASE */
             if (want != applied[i]) {
                 DWORD_PTR prev = SetThreadAffinityMask(s_mc_h[i], want ? s_mc_rmask[i] : (sorig[i] ? sorig[i] : s_mc_proc));
@@ -4154,7 +4157,7 @@ static DWORD WINAPI main_core_thread(LPVOID)
                 last_active = active;
             }
         }
-        Sleep(100);
+        Sleep(g_lab_on ? 5 : 100);
     }
     return 0;
 }

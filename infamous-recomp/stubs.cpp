@@ -536,7 +536,8 @@ static bool al_is_player(uint32_t obj, unsigned* off_out)
 static int al_max(void) { static int v = -1; if (v < 0) { const char* e = std::getenv("ANIM_LOD_MAX"); v = e ? (int)std::strtol(e, 0, 0) : 0x30; } return v; }
 static int al_env(void) { static int v = -1; if (v < 0) { const char* e = std::getenv("ANIM_LOD"); v = (e && *e == '1') ? 1 : 0;
     std::fprintf(stderr, "[ANIMLOD] v216 animation LOD: %s (ANIM_LOD=1 always, ABX 0x800000 in-run A/B), small jobs <= 0x%X units\n", v ? "ON" : "A/B bit only", al_max()); } return v; }
-static bool al_enabled(void) { return al_env() || (g_abx & 0x800000); }
+extern "C" volatile int g_set_anim_lod;   /* rsx_ui_overlay.c: the settings menu, -1 = as started */
+static bool al_enabled(void) { const int m = g_set_anim_lod; return (m >= 0 ? m : al_env()) || (g_abx & 0x800000); }
 static AlEnt* al_find(uint32_t obj, bool add)
 {
     uint32_t h = (obj * 2654435761u) >> 19;

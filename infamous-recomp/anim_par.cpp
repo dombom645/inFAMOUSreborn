@@ -43,6 +43,7 @@ struct Slot { volatile LONG st; uint32_t handle; unsigned csr; ppu_context c; };
 static Helper s_h[MAXH + 1];   /* the last one is the main thread's, for builds nobody has started yet when it asks */
 static Slot s_s[SLOTS];
 static uint8_t s_obj[OBJ_SZ], s_nodes[NODE_SZ]; static uint32_t s_obj_at, s_nodes_at, s_tab[8]; static volatile unsigned s_gen; static bool s_fresh;   /* the main thread's idle builder, copied once per frame */
+extern "C" int ps3_spin_short(void);   /* rsx_d3d12_backend.c */
 static volatile LONG s_wr, s_rd, s_sleep; static int s_q[256];
 static volatile LONG s_pending;            /* builds that a helper may still be working on; only the main thread adds */
 static int s_live;                         /* slots in use, main thread only */
@@ -146,13 +147,13 @@ static void build(Helper* h, Slot* s)
 /* ---- helper threads ---- */
 static DWORD WINAPI helper_main(LPVOID p)
 {
-    Helper* h = (Helper*)p; uint64_t idle = __rdtsc();
+    Helper* h = (Helper*)p; uint64_t idle = __rdtsc(); const uint64_t look = ps3_spin_short() ? 12000 : 400000;   /* ~3 us or ~0.1 ms */
     for (;;) {
         const LONG r = s_rd, w = s_wr;
         if (r != w) { const int i = s_q[r & 255]; if (_InterlockedCompareExchange(&s_rd, r + 1, r) != r) continue;
             if (_InterlockedCompareExchange(&s_s[i].st, ST_RUN, ST_QUEUED) != ST_QUEUED) continue;   /* the main thread took it */
             build(h, &s_s[i]); _InterlockedDecrement(&s_pending); _InterlockedExchange(&s_s[i].st, ST_DONE); idle = __rdtsc(); continue; }
-        if (__rdtsc() - idle < 400000) { _mm_pause(); continue; }   /* ~0.1 ms */
+        if (__rdtsc() - idle < ((g_lab_sw & 64) ? 400000 : look)) { _mm_pause(); continue; }
         _InterlockedIncrement(&s_sleep); LONG seen = w; if (s_wr == w) WaitOnAddress(&s_wr, &seen, sizeof seen, INFINITE); _InterlockedDecrement(&s_sleep); idle = __rdtsc();
     }
 }

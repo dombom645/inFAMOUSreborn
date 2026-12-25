@@ -143,6 +143,7 @@ paced:
 // ADAPT_LOD_PHASE=0|1: active only on that parity of the PS3_AB phase (in-run A/B). F5 still forces the original table.
 // g_v237_lodf == 1 is exactly the pre-v237 path. Log: [LODADAPT] every 10 s.
 extern "C" volatile float g_v237_lodf;
+extern "C" volatile int g_set_adapt_lod; extern "C" volatile float g_set_lod_class;   /* rsx_ui_overlay.c */
 extern "C" volatile int g_ab_phase;
 namespace lodadapt {
 static int on = -1, phase = -1;
@@ -154,10 +155,10 @@ static double envd(const char* n, double d) { const char* e = std::getenv(n); re
 static void init()
 {
     const char* e = std::getenv("ADAPT_LOD");
-    on = (e && *e == '1') ? 1 : 0;
+    on = g_set_adapt_lod >= 0 ? g_set_adapt_lod : (e && *e == '1') ? 1 : 0;
     if (!on) return;
     const char* k = std::getenv("LOD_CLASS_SCALE");
-    kscale = k ? (float)std::atof(k) : 1.f;
+    kscale = g_set_lod_class > 0.f ? g_set_lod_class : k ? (float)std::atof(k) : 1.f;
     if (!(kscale >= 0.25f && kscale <= 20.f)) kscale = 1.f;
     const double mins = envd("ADAPT_LOD_MIN", 1.0);
     fmin = (float)(mins / kscale);
@@ -172,6 +173,8 @@ static void init()
 }
 static void begin()
 {
+    { static int m0 = -1; static float k0 = 0.f; const int m = g_set_adapt_lod; const float k = g_set_lod_class;   /* the settings menu */
+      if (m != m0 || k != k0) { m0 = m; k0 = k; on = -1; cur = 1.f; g_v237_lodf = 1.f; ema = 0; } }
     if (on < 0) init();
     if (!on) return;
     const Clock::time_point now = Clock::now();

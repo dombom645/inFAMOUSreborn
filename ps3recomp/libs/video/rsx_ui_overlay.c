@@ -20,6 +20,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 
 #include "rsx_ui_trainer.h"
@@ -544,6 +545,11 @@ volatile int g_ui_fps_cap = -2;      /* -2 not set (launcher F7 behaviour), 0 of
 volatile int g_ui_kbm_glyphs = -1;   /* -1 env, 0 controller, 1 auto, 2 keyboard/mouse -- rsx_d3d12_backend.c */
 volatile int g_ui_mouse_speed = 0;   /* 0 env, else px/s for a full stick -- cellPad.c */
 volatile int g_set_vsync = -1;       /* -1 env, 0/1 -- rsx_d3d12_backend.c present_sync_interval */
+/* local: detail distances, live (0 / -1 = as started): rsx_d3d12_backend.c lodtab_tick; lodx_v231.h; car_v233.h; infamous_clock_probe.h; stubs.cpp */
+volatile float g_set_lod_class = 0.0f, g_set_car_park = 0.0f;
+volatile int g_set_lod_shadow = -1, g_set_adapt_lod = -1, g_set_anim_lod = -1;
+void rsx_gfxset(const char* key, const char* v, int boot);   /* rsx_gfxset.h: graphics settings while the game runs */
+int rsx_gfxset_fixed(void);
 extern volatile int g_win_fullscreen;   /* rsx_d3d12_backend.c window proc (F11) */
 extern volatile int g_fs_cutscene_open; /* runtime/ppu/ppu_fs.cpp: story-cutscene movies open right now */
 int (*volatile g_uiov_paused_fn)(void) = 0;
@@ -560,6 +566,25 @@ extern volatile int g_ui_pad_port_dz, g_ui_pad_dz_l, g_ui_pad_dz_r, g_ui_pad_cam
     { a, "5%", "10%", "15%", "20%", "25%", "30%", "35%" b, "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100%" }
 static MItem s_mi[] = {
     { "FULLSCREEN",      "Display Mode",       0, 2, { "0", "1" }, { "Windowed", "Fullscreen" } },
+    { "RES_SCALE",       "Resolution",         0, 5, { "1", "1.5", "2", "2.5", "3" }, { "720p", "1080p", "1440p", "1800p", "2160p (4K)" } },
+    /* v243K (from PR #25): DLSS / FSR upscaling and FSR frame generation -- rows exist only in a build made with the
+     * NVIDIA DLSS SDK (PS3RECOMP_NGX) and/or the AMD FSR SDK (PS3RECOMP_FFX); rsx_dlss.cpp reads UPSCALER / FSR_FG. */
+#if defined(PS3RECOMP_NGX) && defined(PS3RECOMP_FFX)
+    { "UPSCALER",        "Upscaling",          0, 13, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
+                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
+#elif defined(PS3RECOMP_NGX)
+    { "UPSCALER",        "Upscaling",          0, 9, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
+                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
+#elif defined(PS3RECOMP_FFX)
+    { "UPSCALER",        "Upscaling",          0, 9, { "off", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
+                                                     { "Off", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
+#elif defined(PS3RECOMP_DLSS)   /* FSR 1.0 needs no SDK */
+    { "UPSCALER",        "Upscaling",          0, 5, { "off", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
+                                                     { "Off", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
+#endif
+#ifdef PS3RECOMP_FFX
+    { "FSR_FG",          "Frame Generation",   1, 2, { "0", "1" }, { "Off", "On (FSR)" } },
+#endif
     { "PRESENT_VSYNC",   "VSync",              0, 2, { "0", "1" }, { "Off", "On" } },
     { "UI_FPS_CAP",      "Frame Rate Limit",   0, 16, { "0", "240", "200", "180", "165", "144", "120", "100", "90", "82", "72", "60", "50", "45", "40", "30" },
                                                      { "Off", "240 FPS", "200 FPS", "180 FPS", "165 FPS", "144 FPS", "120 FPS", "100 FPS", "90 FPS", "82 FPS", "72 FPS", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS" } },   /* v209b: Auto removed; local: 72..240 added, stays a < > row (mi_slider) */
@@ -571,28 +596,18 @@ static MItem s_mi[] = {
     { "PAD_DZ_LEFT",     "Move Stick Dead Zone",   0, 21, PCT21("0% (none)", " (original)") },
     { "PAD_CAM_ACCEL",   "Camera Acceleration",    0, 21, { "0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95", "100" },
                                                            { "Off", "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%", "100% (original)" } },
-    { "RES_SCALE",       "Resolution",         1, 5, { "1", "1.5", "2", "2.5", "3" }, { "720p", "1080p", "1440p", "1800p", "2160p (4K)" } },
-    { "SHADOWS",         "Shadows",            1, 2, { "1", "0" }, { "On", "Off" } },
-    { "TEX_ANISO",       "Texture Filtering",  1, 5, { "-1", "0", "4", "8", "16" }, { "Game Default", "Bilinear", "4x Anisotropic", "8x Anisotropic", "16x Anisotropic" } },
-    { "TEX_MIPS",        "Mipmaps",            1, 2, { "1", "0" }, { "On", "Off" } },
-    /* v243K (from PR #25): DLSS / FSR upscaling and FSR frame generation -- rows exist only in a build made with the
-     * NVIDIA DLSS SDK (PS3RECOMP_NGX) and/or the AMD FSR SDK (PS3RECOMP_FFX); rsx_dlss.cpp reads UPSCALER / FSR_FG. */
-#if defined(PS3RECOMP_NGX) && defined(PS3RECOMP_FFX)
-    { "UPSCALER",        "Upscaling",          1, 13, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
-                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
-#elif defined(PS3RECOMP_NGX)
-    { "UPSCALER",        "Upscaling",          1, 9, { "off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
-                                                     { "Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
-#elif defined(PS3RECOMP_FFX)
-    { "UPSCALER",        "Upscaling",          1, 9, { "off", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
-                                                     { "Off", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
-#elif defined(PS3RECOMP_DLSS)   /* FSR 1.0 needs no SDK */
-    { "UPSCALER",        "Upscaling",          1, 5, { "off", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
-                                                     { "Off", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
-#endif
-#ifdef PS3RECOMP_FFX
-    { "FSR_FG",          "Frame Generation",   1, 2, { "0", "1" }, { "Off", "On (FSR)" } },
-#endif
+    { "SHADOWS",         "Shadows",            0, 2, { "1", "0" }, { "On", "Off" } },
+    { "SHADOW_RES",      "Shadow Quality",     0, 3, { "1024", "2048", "4096" }, { "Original", "High", "Very High" } },
+    { "SHADOW_DIST",     "Shadow Distance",    0, 4, { "1", "1.5", "2", "3" }, { "Original", "1.5x", "2x", "3x" } },
+    { "DIST_BLUR",       "Distance Blur",      0, 3, { "game", "nohaze", "off" }, { "Original", "No Haze", "Off" } },
+    { "TEX_ANISO",       "Texture Filtering",  0, 5, { "-1", "0", "4", "8", "16" }, { "Game Default", "Bilinear", "4x Anisotropic", "8x Anisotropic", "16x Anisotropic" } },
+    { "TEX_MIPS",        "Mipmaps",            0, 2, { "1", "0" }, { "On", "Off" } },
+    /* the port's detail distances, so far only launcher variables */
+    { "LOD_CLASS_SCALE", "Detail Distance",    0, 6, { "1", "1.25", "1.5", "2", "2.5", "3" }, { "Original", "1.25x", "1.5x (default)", "2x", "2.5x", "3x" } },
+    { "LOD_SHADOW_ORIG", "Detail Distance in Shadows", 0, 2, { "1", "0" }, { "Original", "Same as Picture" } },
+    { "CAR_PARK_SCALE",  "Parked Car Distance", 0, 4, { "1", "1.5", "2", "3" }, { "Original", "1.5x", "2x", "3x" } },
+    { "ANIM_LOD",        "Crowd Animation",    0, 2, { "0", "1" }, { "Every Frame", "Every 2nd Frame" } },
+    { "ADAPT_LOD",       "Dynamic Detail",     0, 2, { "0", "1" }, { "Off", "Below 60 FPS" } },
 #ifdef COMIC_SKIP_TEST
     { "CUTSCENE_SKIP",   "Skip Comics",        0, 2, { "1", "0" }, { "Hold Cross", "Off" } },   /* local: cutscene_skip.cpp */
 #endif
@@ -611,18 +626,57 @@ static float s_row_y0[MR_N], s_row_y1[MR_N], s_row_x0, s_row_x1, s_hint_r[4];
 static int s_hint_on, s_menu_quitonly;
 static int s_wm_on; static ULONGLONG s_wm_last;   /* v238 pause watermark */
 static float s_cbtn[2][4];   /* v195: confirm buttons (mouse) */
-/* local: tabs (Q / E, L1 / R1, or click). General = display + language, Graphics = the restart settings, Controls = PAD_*. */
-static const char* const s_tab_name[] = { "General", "Graphics", "Controls" };
-#define TAB_N 3
+/* local: tabs (Q / E, L1 / R1, or click). Video = display and picture size, Graphics = what is drawn and how, Controls = PAD_*. */
+static const char* const s_tab_name[] = { "General", "Video", "Graphics", "Controls" };
+#define TAB_N 4
+enum { TAB_GENERAL, TAB_VIDEO, TAB_GRAPHICS, TAB_CONTROLS };
 static int s_menu_tab;
 static float s_tab_r[TAB_N][4];
 static float s_trk_x0[MR_N], s_trk_x1[MR_N];   /* slider tracks of the last layout (0 = not a slider) */
+static int mi_live_gfx(const char* k)   /* the graphics settings rsx_gfxset.h switches while the game runs */
+{
+    static const char* const g[] = { "RES_SCALE", "UPSCALER", "SHADOWS", "SHADOW_RES", "SHADOW_DIST", "DIST_BLUR", "TEX_ANISO", "TEX_MIPS" };
+    for (int i = 0; i < (int)(sizeof g / sizeof g[0]); i++) if (!strcmp(k, g[i])) return 1;
+    return 0;
+}
 static int mi_tab(int i)
 {
     const char* k = s_mi[i].key;
-    if (!strncmp(k, "PAD_", 4)) return 2;
-    if (s_mi[i].restart && strcmp(k, "PS3_LANG")) return 1;
-    return 0;
+    static const char* const video[] = { "FULLSCREEN", "RES_SCALE", "UPSCALER", "FSR_FG", "PRESENT_VSYNC", "UI_FPS_CAP" };
+    if (!strncmp(k, "PAD_", 4)) return TAB_CONTROLS;
+    for (int v = 0; v < (int)(sizeof video / sizeof video[0]); v++) if (!strcmp(k, video[v])) return TAB_VIDEO;
+    if (mi_live_gfx(k) || strstr(k, "LOD") || !strcmp(k, "CAR_PARK_SCALE")) return TAB_GRAPHICS;
+    return TAB_GENERAL;
+}
+static int tab_side(int t) { return t == TAB_VIDEO || t == TAB_GRAPHICS; }
+static int mi_restart(int i)   /* resolution and upscaler wait for the next start while FSR frame generation runs */
+{
+    return s_mi[i].restart || ((!strcmp(s_mi[i].key, "RES_SCALE") || !strcmp(s_mi[i].key, "UPSCALER")) && rsx_gfxset_fixed());
+}
+/* a few lines under the rows of the Video and Graphics tabs, for the selected one */
+static const char* mi_help(int i)
+{
+    static const char* const h[][2] = {
+        { "RES_SCALE",       "Output size of the picture. Costs GPU time only." },
+        { "UPSCALER",        "Renders smaller and rebuilds the full picture. DLAA, Native AA and DLSS / FSR also smooth edges." },
+        { "PRESENT_VSYNC",   "Waits for the screen: no torn pictures, but never faster than its refresh rate." },
+        { "UI_FPS_CAP",      "Highest frame rate. A limit saves power and heat." },
+        { "FSR_FG",          "AMD frame generation: one made-up frame between two real ones." },
+        { "SHADOWS",         "Off puts everything in full light. Only for comparing or very weak GPUs." },
+        { "SHADOW_RES",      "Finer shadows: thin things like power lines keep theirs. Costs GPU time." },
+        { "SHADOW_DIST",     "Sharper shadows reach further out. The nearer ones get coarser by the same factor, so raise Shadow Quality too. Costs CPU time." },
+        { "DIST_BLUR",       "No Haze keeps the far blur but not the glow it puts around nearer things. Off shows the distance sharp, objects popping in too." },
+        { "TEX_ANISO",       "Sharper ground and walls seen at a flat angle." },
+        { "TEX_MIPS",        "Off = distant surfaces shimmer. Only for comparing." },
+        { "LOD_CLASS_SCALE", "How far away buildings, cars and people keep their full detail. Costs CPU time." },
+        { "LOD_SHADOW_ORIG", "Same as Picture: shadows are cast by the detailed models as far out as you see them. Costs CPU time." },
+        { "CAR_PARK_SCALE",  "How far away parked cars appear and vanish." },
+        { "ANIM_LOD",        "Every 2nd Frame: simple characters move at half the frame rate. Saves CPU time." },
+        { "ADAPT_LOD",       "Brings the detail distance down towards the original while the game runs below 60 FPS." },
+    };
+    if (i < 0 || i >= MI_N) return "";
+    for (int k = 0; k < (int)(sizeof h / sizeof h[0]); k++) if (!strcmp(s_mi[i].key, h[k][0])) return h[k][1];
+    return "";
 }
 static int mi_slider(int i) { return i < MI_N && s_mi[i].n >= 11 && strcmp(s_mi[i].key, "UI_FPS_CAP"); }
 /* the rows of the current tab: its settings, then Reset to Defaults, Back and Quit Game */
@@ -643,7 +697,7 @@ static int mi_match(const MItem* m, const char* v)
     if (!v || !*v) return -1;
     for (int i = 0; i < m->n; i++) {
         if (!strcmp(m->val[i], v)) return i;
-        if (!strcmp(m->key, "RES_SCALE") && fabs(atof(m->val[i]) - atof(v)) < 0.01) return i;
+        if ((strstr(m->key, "_SCALE") || !strcmp(m->key, "SHADOW_DIST")) && fabs(atof(m->val[i]) - atof(v)) < 0.01) return i;
     }
     return -1;
 }
@@ -665,14 +719,22 @@ static void menu_apply(int i, HWND hwnd)
     else if (!strcmp(m->key, "PAD_DZ_RIGHT")) g_ui_pad_dz_r = atoi(v);
     else if (!strcmp(m->key, "PAD_DZ_LEFT")) g_ui_pad_dz_l = atoi(v);
     else if (!strcmp(m->key, "PAD_CAM_ACCEL")) g_ui_pad_cam_accel = atoi(v);
+    else if (!strcmp(m->key, "LOD_CLASS_SCALE")) g_set_lod_class = (float)atof(v);
+    else if (!strcmp(m->key, "LOD_SHADOW_ORIG")) g_set_lod_shadow = atoi(v);
+    else if (!strcmp(m->key, "CAR_PARK_SCALE")) g_set_car_park = (float)atof(v);
+    else if (!strcmp(m->key, "ANIM_LOD")) g_set_anim_lod = atoi(v);
+    else if (!strcmp(m->key, "ADAPT_LOD")) g_set_adapt_lod = atoi(v);
+    else if (mi_live_gfx(m->key)) rsx_gfxset(m->key, v, 0);
 }
+static unsigned char s_mi_own[MI_N];   /* set to something the list does not have: shown as the default, left alone until changed */
 static const char* settings_path(void) { const char* e = getenv("SETTINGS_FILE"); return e && *e ? e : "settings.ini"; }   /* SETTINGS_FILE: benches */
 static void menu_save(void)
 {
     FILE* f = fopen(settings_path(), "w");
     if (!f) { fprintf(stderr, "[settings] could not write settings.ini\n"); return; }
     fprintf(f, "; inFamous recomp settings (written by the in-game Settings menu, pause menu > Settings). Loaded at startup; overrides the launcher.\n");
-    for (int i = 0; i < MI_N; i++) fprintf(f, "%s=%s\n", s_mi[i].key, s_mi[i].val[s_mi[i].cur]);
+    for (int i = 0; i < MI_N; i++) { const char* own = s_mi_own[i] ? getenv(s_mi[i].key) : NULL;
+        fprintf(f, "%s=%s\n", s_mi[i].key, own && *own ? own : s_mi[i].val[s_mi[i].cur]); }
     fclose(f);
     fprintf(stderr, "[settings] saved settings.ini\n");
 }
@@ -682,6 +744,7 @@ static int mi_default(int i)   /* the built-in default's index */
     if (!strcmp(k, "PAD_MOUSE_SPEED")) return 2;
     if (!strcmp(k, "FULLSCREEN")) return 1;   /* local: fullscreen by default */
     if (!strcmp(k, "PAD_DZ_RIGHT") || !strcmp(k, "PAD_DZ_LEFT")) return 7;   /* 35 %, the game's own */
+    if (!strcmp(k, "LOD_CLASS_SCALE")) return 2;   /* 1.5x, as the launcher sets it */
     return 0;
 }
 static void menu_init(HWND hwnd)
@@ -689,15 +752,28 @@ static void menu_init(HWND hwnd)
     s_menu_inited = 1;
     for (int i = 0; i < MI_N; i++) {
         MItem* m = &s_mi[i];
-        int k = mi_match(m, getenv(m->key));
+        const char* const ev = getenv(m->key);
+        int k = mi_match(m, ev);
+        s_mi_own[i] = k < 0 && ((ev && *ev) || mi_live_gfx(m->key) || mi_tab(i) == TAB_GRAPHICS);   /* also: not set at all -- the graphics start as they are */
         if (k < 0) k = mi_default(i);   /* not set: show the built-in default */
         m->cur = m->saved = k;
     }
     /* live settings from settings.ini take effect now (restart ones were read at startup) */
     { FILE* f = fopen(settings_path(), "r");
       if (f) { fclose(f);
-          for (int i = 0; i < MI_N; i++) if (!s_mi[i].restart) menu_apply(i, hwnd); }
+          for (int i = 0; i < MI_N; i++) if (!s_mi[i].restart && !(s_mi_own[i] && (mi_live_gfx(s_mi[i].key) || mi_tab(i) == TAB_GRAPHICS))) menu_apply(i, hwnd); }
       else for (int i = 0; i < MI_N; i++) if (!strcmp(s_mi[i].key, "FULLSCREEN")) menu_apply(i, hwnd); }   /* local: the default applies too */
+}
+/* The panel's place: 0 = centre (over a darkened picture), 1 = left, the picture beside it untouched. Graphics settings are
+ * chosen by eye, so their tab slides to the left; opened with F12 during play the whole menu stays there. */
+static float s_side = 0.0f; static int s_side_all = 0; static ULONGLONG s_side_ms;
+volatile char g_menu_cmd[96]; volatile int g_menu_cmd_req = 0;   /* MEMCMD "menu open|close|tab <n>|<KEY>=<value>" (cellPad.c): benches */
+static void side_tick(void)
+{
+    const ULONGLONG now = GetTickCount64(); const float to = s_side_all || tab_side(s_menu_tab) ? 1.0f : 0.0f;
+    const float dt = now - s_side_ms > 200 ? 0.016f : (float)(now - s_side_ms) / 1000.0f; s_side_ms = now;
+    s_side += (to - s_side) * (1.0f - expf(-dt / 0.07f));
+    if (fabsf(to - s_side) < 0.003f) s_side = to;
 }
 static void menu_open(void)
 {
@@ -707,7 +783,7 @@ static void menu_open(void)
 }
 static void menu_close(void)
 {
-    s_menu_open = 0; g_uiov_menu_open = 0; s_menu_close_ms = GetTickCount64(); s_menu_need_clear = 1; s_menu_quitonly = 0;
+    s_menu_open = 0; g_uiov_menu_open = 0; s_menu_close_ms = GetTickCount64(); s_menu_need_clear = 1; s_menu_quitonly = 0; s_side_all = 0;
     int dirty = 0; for (int i = 0; i < MI_N; i++) if (s_mi[i].cur != s_mi[i].saved) dirty = 1;
     if (dirty) { menu_save(); for (int i = 0; i < MI_N; i++) s_mi[i].saved = s_mi[i].cur; }
     fprintf(stderr, "[settings] menu closed\n");
@@ -729,9 +805,10 @@ static void menu_change(int i, int d, HWND hwnd)
     if (mi_slider(i)) { m->cur += d; if (m->cur < 0) m->cur = 0; if (m->cur >= m->n) m->cur = m->n - 1; }   /* local: sliders stop at the ends */
     else m->cur = (m->cur + d + m->n) % m->n;
     if (m->cur == was) return;
+    s_mi_own[i] = 0;
     menu_apply(i, hwnd);
-    if (m->restart) s_restart_note = 1;
-    fprintf(stderr, "[settings] %s = %s%s\n", m->key, m->val[m->cur], m->restart ? " (after restart)" : "");
+    if (mi_restart(i)) s_restart_note = 1;
+    fprintf(stderr, "[settings] %s = %s%s\n", m->key, m->val[m->cur], mi_restart(i) ? " (after restart)" : "");
 }
 /* virtual-px mouse position; 0 if the cursor is not over the game window */
 static int mouse_virt(HWND hwnd, unsigned bbw, unsigned bbh, float* vx, float* vy)
@@ -750,10 +827,23 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
     if (!s_menu_inited) menu_init(hwnd);
     const int fg = hwnd && GetForegroundWindow() == hwnd;
     static int f10_was, sel_was, lb_was, rb_was;
-    const int f10 = 0;   /* F10 = trainer page now; Settings opens from the pause menu (g_uiov_request) */
+    const int f10 = fg && (GetAsyncKeyState(VK_F12) & 0x8000);   /* local: F12 opens and closes it during play; otherwise from the pause menu (g_uiov_request). F10 = trainer page */
+    if (g_menu_cmd_req) {   /* benches */
+        char c[96]; memcpy(c, (const char*)g_menu_cmd, sizeof c); c[95] = 0; g_menu_cmd_req = 0;
+        if (!strcmp(c, "open")) { if (!s_menu_open && !D.active) { s_side_all = 1; s_side = 1.0f; s_menu_tab = TAB_GRAPHICS; menu_open(); } }
+        else if (!strcmp(c, "pause")) g_uiov_request = 1;
+        else if (!strcmp(c, "rec")) { extern volatile int g_rec_req; g_rec_req = 1; }
+        else if (!strcmp(c, "close")) { if (s_menu_open) menu_close(); }
+        else if (!strncmp(c, "tab ", 4)) menu_set_tab(atoi(c + 4));
+        else if (!strncmp(c, "fps ", 4)) { extern volatile int g_uiov_show_fps; g_uiov_show_fps = atoi(c + 4) % 3; }
+        else if (strchr(c, '=')) { char* v = strchr(c, '='); *v++ = 0;
+            for (int i = 0; i < MI_N; i++) if (!strcmp(s_mi[i].key, c)) { const int k = mi_match(&s_mi[i], v);
+                if (k >= 0) { s_menu_sel = i; if (k != s_mi[i].cur) menu_change(i, k - s_mi[i].cur, hwnd); } } }
+        fprintf(stderr, "[settings] bench: %s\n", c);
+    }
     const int paused = g_uiov_paused_fn ? g_uiov_paused_fn() : 0;
     if (!s_menu_open) {
-        int open = f10 && !f10_was;
+        int open = f10 && !f10_was && !s_tr_open;
         /* v195: the pause menu's own "Settings" / "Quit Game" entries (native, stubs.cpp) ask for us */
         const int req = g_uiov_request;
         if (req) { g_uiov_request = 0; if (!D.active) open = req; }
@@ -780,6 +870,7 @@ static int menu_tick(HWND hwnd, unsigned bbw, unsigned bbh)
         } else sel_was = 0;
         f10_was = f10;
         if (open && !D.active) {
+            if (f10) { s_side_all = 1; s_side = 1.0f; if (!tab_side(s_menu_tab)) s_menu_tab = TAB_GRAPHICS; } else s_side = 0.0f;
             menu_open();
             if (open == 2) { s_menu_quitonly = 1; s_menu_confirm = 1; s_menu_csel = 1; }
         }
@@ -903,6 +994,19 @@ static void build_hint(void)
     text_draw(t, (int)strlen(t), x0 + 16.0f, y0 + 20.0f - sz * 0.62f, sz, wt);
     s_hint_r[0] = x0; s_hint_r[1] = y0; s_hint_r[2] = x1; s_hint_r[3] = y1;
 }
+/* text broken into lines no wider than w; returns the height used */
+static float text_wrap(const char* t, float x, float y, float w, float sz, const float col[4])
+{
+    const float y0 = y;
+    while (*t) {
+        int n = 0, ok = 0;
+        while (t[n]) { while (t[n] && t[n] != ' ') n++; if (ok && text_width(t, n, sz) > w) break; ok = n; while (t[n] == ' ') n++; }
+        text_draw(t, ok, x, y, sz, col); y += sz * 1.25f;
+        t += ok; while (*t == ' ') t++;
+    }
+    return y - y0;
+}
+static float mix(float a, float b, float t) { return a + (b - a) * t; }
 static void build_menu(void)
 {
     static const float BLUE[3] = { 0.36f, 0.72f, 1.0f };
@@ -910,60 +1014,64 @@ static void build_menu(void)
     /* local: no 30-unit floor any more (17 rows with the stick settings): rows end above the footer lines */
     /* local: tabs -- only the current tab's rows; 40-unit rows, smaller only when a tab would run into the footer */
     int rows[MR_N]; const int nrow = menu_rows(rows);
-    const float rh = (nrow + 0.4f) * 40.0f <= 398.0f ? 40.0f : 398.0f / (nrow + 0.4f);
-    const float cx = s_vw * 0.5f, lsz = rh * 0.65f;
+    side_tick();
+    const float sd = s_side, sl = sd * sd * (3.0f - 2.0f * sd);   /* 0 centre .. 1 left */
+    const float half = mix(400.0f, 246.0f, sl), px0 = mix(0.0f, 14.0f, sl), px1 = mix(s_vw, 14.0f + 2.0f * 270.0f, sl);
+    const float top = mix(92.0f, 40.0f, sl), bot = mix(UIOV_VW_H - 70.0f, UIOV_VW_H - 26.0f, sl), fade = 30.0f;
+    const float rows_h = mix(398.0f, 440.0f, sl), rmax = mix(40.0f, 32.0f, sl);
+    const float rh = (nrow + 0.4f) * rmax <= rows_h ? rmax : rows_h / (nrow + 0.4f);
+    const float cx = (px0 + px1) * 0.5f, lsz = rh * mix(0.65f, 0.60f, sl);
     float c0[4], c1[4], wt[4], gr[4], bl[4];
     if (s_menu_quitonly) {   /* v195: "Quit Game" from the pause menu: only the confirmation */
         rgba(wt, 0.97f, 0.97f, 0.97f, 1); rgba(gr, 0.60f, 0.60f, 0.60f, 1); rgba(bl, BLUE[0], BLUE[1], BLUE[2], 1);
         goto confirm;
     }
-    rgba(c0, 0, 0, 0, 0.55f); rect(0, 0, s_vw, UIOV_VW_H, c0, c0, 0);
-    const float top = 92.0f, bot = UIOV_VW_H - 70.0f, fade = 30.0f;
+    if (sl < 1.0f) { rgba(c0, 0, 0, 0, 0.55f * (1.0f - sl)); rect(0, 0, s_vw, UIOV_VW_H, c0, c0, 0); }
     rgba(c0, 0, 0, 0, 0); rgba(c1, 0, 0, 0, 0.86f);
-    rect(0, top - fade, s_vw, top, c0, c1, 0); rect(0, top, s_vw, bot, c1, c1, 0); rect(0, bot, s_vw, bot + fade, c1, c0, 0);
-    float lx0 = cx - 520.0f, lx1 = cx + 520.0f, ys[2] = { top, bot - 2.0f };
+    rect(px0, top - fade, px1, top, c0, c1, 0); rect(px0, top, px1, bot, c1, c1, 0); rect(px0, bot, px1, bot + mix(fade, 20.0f, sl), c1, c0, 0);
+    const float lh = mix(520.0f, 262.0f, sl), lx0 = cx - lh, lx1 = cx + lh, ys[2] = { top, bot - 2.0f };
     for (int i = 0; i < 2; i++) {
         rgba(c0, BLUE[0], BLUE[1], BLUE[2], 0); rgba(c1, BLUE[0], BLUE[1], BLUE[2], 0.95f);
         rect(lx0, ys[i], cx, ys[i] + 2, c0, c1, 1); rect(cx, ys[i], lx1, ys[i] + 2, c1, c0, 1);
     }
-    rgba(wt, 0.97f, 0.97f, 0.97f, 1); rgba(gr, 0.60f, 0.60f, 0.60f, 1); rgba(bl, BLUE[0], BLUE[1], BLUE[2], 1);
-    const char* title = "SETTINGS";
-    text_draw(title, 8, cx - text_width(title, 8, 38.0f) * 0.5f, top + 10.0f, 38.0f, wt);
+    rgba(wt, 0.97f, 0.97f, 0.97f, 1); rgba(gr, mix(0.60f, 0.72f, sl), mix(0.60f, 0.72f, sl), mix(0.60f, 0.72f, sl), 1); rgba(bl, BLUE[0], BLUE[1], BLUE[2], 1);
+    const char* title = "SETTINGS"; const float hsz0 = mix(38.0f, 26.0f, sl);
+    text_draw(title, 8, cx - text_width(title, 8, hsz0) * 0.5f, top + 10.0f, hsz0, wt);
     {   /* local: tab bar */
-        const float tsz = 24.0f, gap = 56.0f, ty = top + 62.0f;
+        const float tsz = mix(24.0f, 19.0f, sl), gap = mix(52.0f, 26.0f, sl), ty = top + mix(62.0f, 48.0f, sl), hx = mix(40.0f, 20.0f, sl);
         float tw = 0; for (int t = 0; t < TAB_N; t++) tw += text_width(s_tab_name[t], (int)strlen(s_tab_name[t]), tsz) + (t ? gap : 0);
         float tx = cx - tw * 0.5f;
-        const char* hl = "Q / L1", * hr = "E / R1"; const float hsz = 17.0f;
-        text_draw(hl, 6, tx - 40.0f - text_width(hl, 6, hsz), ty + 4.0f, hsz, gr);
+        const char* hl = "Q / L1", * hr = "E / R1"; const float hsz = mix(17.0f, 13.0f, sl);
+        text_draw(hl, 6, tx - hx - text_width(hl, 6, hsz), ty + 4.0f, hsz, gr);
         for (int t = 0; t < TAB_N; t++) {
             const float w = text_width(s_tab_name[t], (int)strlen(s_tab_name[t]), tsz);
             text_draw(s_tab_name[t], (int)strlen(s_tab_name[t]), tx, ty, tsz, t == s_menu_tab ? wt : gr);
             if (t == s_menu_tab) rect(tx - 6.0f, ty + tsz + 6.0f, tx + w + 6.0f, ty + tsz + 9.0f, bl, bl, 0);
-            s_tab_r[t][0] = tx - 14.0f; s_tab_r[t][1] = ty - 8.0f; s_tab_r[t][2] = tx + w + 14.0f; s_tab_r[t][3] = ty + tsz + 12.0f;
+            s_tab_r[t][0] = tx - gap * 0.25f; s_tab_r[t][1] = ty - 8.0f; s_tab_r[t][2] = tx + w + gap * 0.25f; s_tab_r[t][3] = ty + tsz + 12.0f;
             tx += w + gap;
         }
-        text_draw(hr, 6, tx - gap + 40.0f, ty + 4.0f, hsz, gr);
+        text_draw(hr, 6, tx - gap + hx, ty + 4.0f, hsz, gr);
     }
-    const float x0 = cx - 400.0f, x1 = cx + 400.0f;
-    s_row_x0 = x0 - 20.0f; s_row_x1 = x1 + 20.0f;
+    const float x0 = cx - half, x1 = cx + half, ov = mix(20.0f, 12.0f, sl);
+    s_row_x0 = x0 - ov; s_row_x1 = x1 + ov;
     for (int r = 0; r < MR_N; r++) { s_row_y0[r] = s_row_y1[r] = -1.0f; s_trk_x0[r] = s_trk_x1[r] = 0.0f; }
-    float y = top + 116.0f;
+    float y = top + mix(116.0f, 92.0f, sl);
     for (int ri = 0; ri < nrow; ri++) {
         const int r = rows[ri];
         if (r == MR_RESET) y += rh * 0.4f;
         const int on = (r == s_menu_sel) && !s_menu_confirm;
         s_row_y0[r] = y - 4.0f; s_row_y1[r] = y + rh - 4.0f;
         if (on) { rgba(c0, BLUE[0], BLUE[1], BLUE[2], 0.0f); rgba(c1, BLUE[0], BLUE[1], BLUE[2], 0.22f);
-                  rect(x0 - 20.0f, y - 4.0f, cx, y + rh - 6.0f, c0, c1, 1); rect(cx, y - 4.0f, x1 + 20.0f, y + rh - 6.0f, c1, c0, 1);
-                  rect(x0 - 20.0f, y + rh - 6.0f, x1 + 20.0f, y + rh - 4.0f, bl, bl, 0); }
+                  rect(x0 - ov, y - 4.0f, cx, y + rh - 6.0f, c0, c1, 1); rect(cx, y - 4.0f, x1 + ov, y + rh - 6.0f, c1, c0, 1);
+                  rect(x0 - ov, y + rh - 6.0f, x1 + ov, y + rh - 4.0f, bl, bl, 0); }
         const float* col = on ? wt : gr;
         if (r < MI_N) {
             const MItem* m = &s_mi[r];
             text_draw(m->label, (int)strlen(m->label), x0, y, lsz, col);
-            if (m->restart) { const char* rs = "(restart)"; float lw = text_width(m->label, (int)strlen(m->label), lsz);
+            if (mi_restart(r)) { const char* rs = "(restart)"; float lw = text_width(m->label, (int)strlen(m->label), lsz);
                               float g2[4]; rgba(g2, 0.45f, 0.45f, 0.45f, 1); text_draw(rs, 9, x0 + lw + 12.0f, y + rh * 0.15f, lsz * 0.7f, g2); }   /* v243K: scales with the row */
             if (mi_slider(r)) {   /* local: slider -- track, fill, knob, value on the right */
-                const float tx0 = cx - 30.0f, tx1 = cx + 170.0f, tyc = y + lsz * 0.55f, f = (float)m->cur / (float)(m->n - 1), kx = tx0 + (tx1 - tx0) * f;
+                const float tx0 = cx - 0.075f * half, tx1 = cx + 0.425f * half, tyc = y + lsz * 0.55f, f = (float)m->cur / (float)(m->n - 1), kx = tx0 + (tx1 - tx0) * f;
                 float tr[4]; rgba(tr, 1, 1, 1, on ? 0.30f : 0.18f);
                 rect(tx0, tyc - 2.0f, tx1, tyc + 2.0f, tr, tr, 0);
                 float fl[4]; rgba(fl, BLUE[0], BLUE[1], BLUE[2], on ? 1.0f : 0.6f);
@@ -973,7 +1081,7 @@ static void build_menu(void)
                 const char* nm = m->name[m->cur];
                 text_draw(nm, (int)strlen(nm), x1 - text_width(nm, (int)strlen(nm), lsz), y, lsz, on ? wt : gr);
             } else {
-            char v[96]; snprintf(v, sizeof v, "%s   %s   %s", on ? "<" : " ", m->name[m->cur], on ? ">" : " ");
+            char v[96]; snprintf(v, sizeof v, "%s   %s   %s", on ? "<" : " ", s_mi_own[r] && getenv(m->key) && *getenv(m->key) ? getenv(m->key) : m->name[m->cur], on ? ">" : " ");
             text_draw(v, (int)strlen(v), x1 - text_width(v, (int)strlen(v), lsz), y, lsz, on ? wt : gr);
             }
         } else {
@@ -982,23 +1090,29 @@ static void build_menu(void)
         }
         y += rh;
     }
-    const char* foot = s_menu_confirm ? "" : "Up/Down select    Left/Right, click or drag change    Q/E or L1/R1 tabs    Esc / B close";
-    if (*foot) text_draw(foot, (int)strlen(foot), cx - text_width(foot, (int)strlen(foot), 19.0f) * 0.5f, bot - 34.0f, 19.0f, gr);
-    int tab_rs = 0; for (int i = 0; i < MI_N; i++) if (mi_tab(i) == s_menu_tab && s_mi[i].restart) tab_rs = 1;   /* local: tabs */
-    if (s_restart_note && tab_rs) { const char* n = "Settings marked (restart) apply the next time the game starts.";
-        float y2[4]; rgba(y2, 1.0f, 0.82f, 0.35f, 1); text_draw(n, (int)strlen(n), cx - text_width(n, (int)strlen(n), 19.0f) * 0.5f, bot - 62.0f, 19.0f, y2); }
+    const float fsz = mix(19.0f, 14.5f, sl);
+    const char* foot = s_menu_confirm ? "" : sl > 0.5f ? "Left/Right change    Q/E or L1/R1 tabs    F12, Esc or B close" : "Up/Down select    Left/Right, click or drag change    Q/E or L1/R1 tabs    Esc / B close";
+    if (*foot) text_draw(foot, (int)strlen(foot), cx - text_width(foot, (int)strlen(foot), fsz) * 0.5f, bot - mix(34.0f, 26.0f, sl), fsz, gr);
+    int tab_rs = 0; for (int i = 0; i < MI_N; i++) if (mi_tab(i) == s_menu_tab && mi_restart(i)) tab_rs = 1;   /* local: tabs */
+    const int note = s_restart_note && tab_rs;
+    if (note) { const char* n = "Settings marked (restart) apply the next time the game starts.";
+        float y2[4]; rgba(y2, 1.0f, 0.82f, 0.35f, 1); text_draw(n, (int)strlen(n), cx - text_width(n, (int)strlen(n), fsz) * 0.5f, bot - mix(62.0f, 48.0f, sl), fsz, y2); }
+    if (sl > 0.5f && !s_menu_confirm && !(note && s_menu_sel < MI_N && mi_restart(s_menu_sel))) {   /* what the selected setting does */
+        const char* t = mi_help(s_menu_sel); float hc[4]; rgba(hc, 0.85f, 0.88f, 0.92f, (sl - 0.5f) * 2.0f);
+        if (*t) text_wrap(t, x0, y + 10.0f, x1 - x0, 15.5f, hc);
+    }
 confirm:
     if (s_menu_confirm) {
-        const float lx0 = cx - 520.0f, lx1 = cx + 520.0f;
+        const float qx = s_vw * 0.5f, lx0 = qx - 520.0f, lx1 = qx + 520.0f;
         rgba(c0, 0, 0, 0, 0.6f); rect(0, 0, s_vw, UIOV_VW_H, c0, c0, 0);
         const float by0 = UIOV_VW_H * 0.5f - 80.0f, by1 = UIOV_VW_H * 0.5f + 80.0f;
         rgba(c1, 0.02f, 0.02f, 0.03f, 0.95f); rect(0, by0, s_vw, by1, c1, c1, 0);
         rect(lx0, by0, lx1, by0 + 2, bl, bl, 0); rect(lx0, by1 - 2, lx1, by1, bl, bl, 0);
         const char* q = "Quit the game? Unsaved progress will be lost.";
-        text_draw(q, (int)strlen(q), cx - text_width(q, (int)strlen(q), 28.0f) * 0.5f, by0 + 26.0f, 28.0f, wt);
+        text_draw(q, (int)strlen(q), qx - text_width(q, (int)strlen(q), 28.0f) * 0.5f, by0 + 26.0f, 28.0f, wt);
         const char* yn[2] = { "Quit", "Cancel" };
         for (int i = 0; i < 2; i++) {
-            float bx = cx + (i ? 60.0f : -60.0f - text_width(yn[0], 4, 28.0f));
+            float bx = qx + (i ? 60.0f : -60.0f - text_width(yn[0], 4, 28.0f));
             const float* cc = (i == s_menu_csel) ? wt : gr;
             text_draw(yn[i], (int)strlen(yn[i]), bx, by1 - 62.0f, 28.0f, cc);
             s_cbtn[i][0] = bx - 16; s_cbtn[i][1] = by1 - 70.0f; s_cbtn[i][2] = bx + text_width(yn[i], (int)strlen(yn[i]), 28.0f) + 16; s_cbtn[i][3] = by1 - 18.0f;
@@ -1217,8 +1331,49 @@ static void skip_build(void)
     if (s_skip_black > 0.0f) { float c[4]; rgba(c, 0, 0, 0, s_skip_black); rect(0, 0, s_vw, UIOV_VW_H, c, c, 0); }
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
-/* v212 F1 FPS counter: frames this overlay was drawn for (= presented guest frames), averaged over 0.5 s, top-left. */
+/* v212 F1 FPS counter: frames this overlay was drawn for (= presented guest frames), averaged over 0.5 s, top-left.
+ * F1 again: the detailed one -- frame time, 1 % and 0.1 % lows of the last minute, a graph of the last frames, GPU time
+ * (rsx_perfhud.h), processor use, video memory, sizes, and what holds the frame rate back. F1 once more: off. */
 volatile int g_uiov_show_fps = 0;
+#define HF_N 16384                       /* a minute at 270 FPS */
+static float s_hf[HF_N]; static unsigned s_hf_i = 0, s_hf_n = 0;   /* frame times in ms, newest at s_hf_i - 1 */
+static float s_hf_low1 = 0, s_hf_low01 = 0, s_hf_cpu = 0, s_hf_top = 20.0f;
+static int hf_cmp(const void* a, const void* b) { const float x = *(const float*)a, y = *(const float*)b; return x < y ? 1 : x > y ? -1 : 0; }
+/* lows: the mean of the slowest 1 % (0.1 %) of the frames of the last 60 seconds, as a frame rate */
+static void hf_lows(void)
+{
+    static float t[HF_N]; unsigned n = 0; double ms = 0;
+    while (n < s_hf_n && ms < 60000.0) { t[n] = s_hf[(s_hf_i - 1u - n) & (HF_N - 1)]; ms += t[n++]; }
+    s_hf_low1 = s_hf_low01 = 0;
+    if (n < 100) return;
+    /* only the slowest hundredth has to be in order: keep it at the front, everything faster goes behind it */
+    const unsigned k1 = (n + 99) / 100, k01 = (n + 999) / 1000; unsigned lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const float pv = t[(lo + hi) / 2]; unsigned i = lo, j = hi;
+        for (;;) { while (t[i] > pv) i++; while (t[j] < pv) j--; if (i >= j) break; const float q = t[i]; t[i++] = t[j]; t[j--] = q; }
+        if (k1 - 1 <= j) hi = j; else lo = j + 1;
+    }
+    qsort(t, k1, sizeof t[0], hf_cmp);
+    double s = 0; for (unsigned i = 0; i < k1; i++) { s += t[i]; if (i + 1 == k01) s_hf_low01 = (float)(1000.0 * k01 / s); }
+    s_hf_low1 = (float)(1000.0 * k1 / s);
+}
+static void hf_cpu(void)   /* processor use of the whole PC, as the Task Manager counts it */
+{
+    static ULONGLONG i0, a0; FILETIME i, k, u;
+    if (!GetSystemTimes(&i, &k, &u)) return;
+    const ULONGLONG in = ((ULONGLONG)i.dwHighDateTime << 32) | i.dwLowDateTime,
+                    al = (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);
+    if (a0 && al > a0) s_hf_cpu = (float)(100.0 * (1.0 - (double)(in - i0) / (double)(al - a0)));
+    i0 = in; a0 = al;
+}
+static void hf_frame(float ms)
+{
+    static int was = 0;
+    if (g_uiov_show_fps != 2) { was = 0; return; }
+    if (!was) { was = 1; s_hf_i = s_hf_n = 0; s_hf_low1 = s_hf_low01 = 0; hf_cpu(); return; }   /* starts counting when it is opened */
+    if (ms > 1000.0f) return;   /* loading, window moved */
+    s_hf[s_hf_i & (HF_N - 1)] = ms; s_hf_i++; if (s_hf_n < HF_N) s_hf_n++;
+}
 static double s_fps_val = 0.0;
 static void fps_tick(void)
 {
@@ -1226,8 +1381,9 @@ static void fps_tick(void)
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
     if (!f.QuadPart) { QueryPerformanceFrequency(&f); t0 = t; }
     n++;
+    { static LARGE_INTEGER tp; if (tp.QuadPart) hf_frame((float)((double)(t.QuadPart - tp.QuadPart) * 1000.0 / (double)f.QuadPart)); tp = t; }
     const double dt = (double)(t.QuadPart - t0.QuadPart) / (double)f.QuadPart;
-    if (dt >= 0.5) { s_fps_val = n / dt; n = 0; t0 = t; }
+    if (dt >= 0.5) { s_fps_val = n / dt; n = 0; t0 = t; if (g_uiov_show_fps == 2) { hf_lows(); hf_cpu(); } }
 }
 /* local (2026-12-20) REC key (F7, rsx_d3d12_backend.c WndProc): records the same profile as "Profile inFamous.cmd" -- the
  * frame/job timeline (ps3_ftrace.h) and the main thread's call chains every 1 ms (ppu_loader.cpp) -- into
@@ -1273,6 +1429,8 @@ static void rec_tick(void)
     if (s_rec == 2 && ps3_ft_live_state() == 0) { s_rec = 3; s_rec_until = now + 6000; return; }
     if (s_rec == 3 && (now > s_rec_until || req)) s_rec = 0;
 }
+#define HP_W 268.0f   /* the detailed counter's panel */
+#define HP_H 172.0f
 static void rec_build(void)
 {
     if (!s_rec) return;
@@ -1281,21 +1439,83 @@ static void rec_build(void)
         snprintf(t, sizeof t, "REC %u:%02u   F7 = stop", sec / 60, sec % 60); }
     else if (s_rec == 2) snprintf(t, sizeof t, "Saving profile...");
     else snprintf(t, sizeof t, "Profile saved");
-    const float sz = 22.0f, w = text_width(t, (int)strlen(t), sz), y = g_uiov_show_fps ? 64.0f : 16.0f;
+    const float sz = 22.0f, w = text_width(t, (int)strlen(t), sz), y = g_uiov_show_fps == 2 ? 16.0f + HP_H + 8.0f : g_uiov_show_fps ? 64.0f : 16.0f;
+    const float x = s_menu_open && s_side > 0.0f ? s_vw - 16.0f - w - 24.0f : 16.0f;   /* beside the menu, like the counter */
     float bg[4], fg[4];
-    rgba(bg, 0, 0, 0, 0.55f); rect(16.0f, y, 16.0f + w + 24.0f, y + 36.0f, bg, bg, 0);
+    rgba(bg, 0, 0, 0, 0.55f); rect(x, y, x + w + 24.0f, y + 36.0f, bg, bg, 0);
     if (s_rec == 1) rgba(fg, 1.0f, 0.42f, 0.38f, 1); else rgba(fg, 0.55f, 1.0f, 0.55f, 1);
-    text_draw(t, (int)strlen(t), 28.0f, y + 18.0f - sz * 0.62f, sz, fg);
+    text_draw(t, (int)strlen(t), x + 12.0f, y + 18.0f - sz * 0.62f, sz, fg);
+}
+static void fps_col(float fg[4])
+{
+    if (s_fps_val >= 58.0) rgba(fg, 0.55f, 1.0f, 0.55f, 1); else if (s_fps_val >= 45.0) rgba(fg, 1.0f, 0.9f, 0.4f, 1); else rgba(fg, 1.0f, 0.5f, 0.45f, 1);
+}
+static void hud_text(float x, float y, float sz, const float col[4], int right, const char* fmt, ...)
+{
+    char t[96]; va_list a; va_start(a, fmt); vsnprintf(t, sizeof t, fmt, a); va_end(a);
+    const int n = (int)strlen(t); text_draw(t, n, right ? x - text_width(t, n, sz) : x, y, sz, col);
+}
+static void hud_detail(void)
+{
+    extern volatile float g_hud_gpu_ms; extern volatile unsigned g_hud_vram_mb, g_hud_vram_max, g_hud_size[4];   /* rsx_perfhud.h */
+    const float x0 = s_menu_open && s_side > 0.0f ? s_vw - 16.0f - HP_W : 16.0f, y0 = 16.0f, x1 = x0 + HP_W, l = x0 + 12.0f, r = x1 - 12.0f;
+    float bg[4], fg[4], wt[4], gr[4], c[4];
+    rgba(bg, 0, 0, 0, 0.62f); rect(x0, y0, x1, y0 + HP_H, bg, bg, 0);
+    rgba(wt, 0.97f, 0.97f, 0.97f, 1); rgba(gr, 0.70f, 0.73f, 0.77f, 1); fps_col(fg);
+    const float ms = s_fps_val > 0.0 ? (float)(1000.0 / s_fps_val) : 0.0f;
+    hud_text(l, y0 + 6.0f, 25.0f, fg, 0, "%.0f FPS", s_fps_val);
+    hud_text(r, y0 + 11.0f, 18.0f, wt, 1, "%.1f ms", ms);
+    hud_text(l, y0 + 40.0f, 15.0f, gr, 0, "1%% low"); hud_text(x0 + HP_W * 0.47f, y0 + 40.0f, 15.0f, wt, 1, s_hf_low1 > 0 ? "%.0f" : "-", s_hf_low1);
+    hud_text(x0 + HP_W * 0.55f, y0 + 40.0f, 15.0f, gr, 0, "0.1%% low"); hud_text(r, y0 + 40.0f, 15.0f, wt, 1, s_hf_low01 > 0 ? "%.0f" : "-", s_hf_low01);
+    {   /* the last 244 frames, newest on the right; one bar = one frame, its height = its time */
+        const float gy0 = y0 + 62.0f, gy1 = gy0 + 48.0f, gh = gy1 - gy0; const int n = (int)(r - l);
+        float mx = 0; double sum = 0; int m = 0;
+        for (int i = 0; i < n && i < (int)s_hf_n; i++) { const float f = s_hf[(s_hf_i - 1u - (unsigned)i) & (HF_N - 1)]; if (f > mx) mx = f; sum += f; m++; }
+        const float mean = m ? (float)(sum / m) : 0; static const float tops[] = { 10.0f, 20.0f, 35.0f, 50.0f, 100.0f, 200.0f, 1000.0f };
+        int k = 0; while (k < 6 && tops[k] < mx * 1.05f) k++;
+        s_hf_top = tops[k];
+        rgba(c, 1, 1, 1, 0.07f); rect(l, gy0, r, gy1, c, c, 0);
+        for (int i = 0; i < m; i++) {
+            const float f = s_hf[(s_hf_i - 1u - (unsigned)i) & (HF_N - 1)], h = f >= s_hf_top ? gh : gh * f / s_hf_top;
+            if (f > mean * 2.5f && f > 12.0f) rgba(c, 1.0f, 0.42f, 0.38f, 1); else if (f > mean * 1.5f && f > 8.0f) rgba(c, 1.0f, 0.80f, 0.35f, 1); else rgba(c, 0.36f, 0.72f, 1.0f, 0.9f);
+            rect(r - 1.0f - (float)i, gy1 - h, r - (float)i, gy1, c, c, 0);
+        }
+        rgba(c, 1, 1, 1, 0.35f);
+        if (s_hf_top > 16.7f) { const float y = gy1 - gh * 16.667f / s_hf_top; rect(l, y - 0.35f, r, y + 0.35f, c, c, 0); if (s_hf_top < 60.0f) hud_text(l + 2.0f, y - 12.5f, 11.0f, gr, 0, "60 FPS"); }
+        hud_text(r - 2.0f, gy0, 11.0f, gr, 1, "%.0f ms", s_hf_top);
+    }
+    const float gpu = g_hud_gpu_ms;
+    if (gpu > 0) hud_text(l, y0 + 115.0f, 15.0f, wt, 0, "GPU %.1f ms", gpu); else hud_text(l, y0 + 115.0f, 15.0f, gr, 0, "GPU -");
+    hud_text(r, y0 + 115.0f, 15.0f, wt, 1, "CPU %.0f%%", s_hf_cpu);
+    if (g_hud_vram_max) hud_text(l, y0 + 133.0f, 15.0f, gr, 0, "VRAM %.1f / %.1f GB", g_hud_vram_mb / 1024.0f, g_hud_vram_max / 1024.0f);
+    if (g_hud_size[0] != g_hud_size[2]) hud_text(r, y0 + 134.5f, 13.0f, gr, 1, "%up to %up", g_hud_size[1], g_hud_size[3]);
+    else if (g_hud_size[1]) hud_text(r, y0 + 134.5f, 13.0f, gr, 1, "%up", g_hud_size[1]);
+    /* what a frame waits for: the GPU when its own work fills the frame, else the limit or the screen when one is reached */
+    const char* w = "CPU";
+    if (gpu > 0 && gpu > ms * 0.90f) w = "GPU";
+    else {
+        DEVMODEW dm; static float hz = 0; static ULONGLONG hz_t = 0; const ULONGLONG now = GetTickCount64();
+        if (now - hz_t > 5000) { hz_t = now; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm; hz = EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) ? (float)dm.dmDisplayFrequency : 0; }
+        if (g_ui_fps_cap > 1 && s_fps_val > g_ui_fps_cap * 0.985) w = "frame rate limit";
+        else if (g_set_vsync == 1 && hz > 1 && s_fps_val > hz * 0.985) w = "VSync";
+    }
+    if (ms > 0) hud_text(l, y0 + 151.0f, 15.0f, gr, 0, "Limited by: %s", w);
 }
 static void fps_build(void)
 {
     rec_build();
     if (!g_uiov_show_fps) return;
+    if (g_uiov_show_fps == 2) { hud_detail(); return; }
     char t[32]; snprintf(t, sizeof t, "%.0f FPS", s_fps_val);
     const float sz = 26.0f, w = text_width(t, (int)strlen(t), sz);
     float bg[4], fg[4];
+    if (s_menu_open && s_side > 0.0f) {   /* the settings panel is on the left: top right instead */
+        const float x = s_vw - 16.0f - w - 24.0f;
+        rgba(bg, 0, 0, 0, 0.55f); rect(x, 16.0f, x + w + 24.0f, 56.0f, bg, bg, 0); fps_col(fg);
+        text_draw(t, (int)strlen(t), x + 12.0f, 36.0f - sz * 0.62f, sz, fg); return;
+    }
     rgba(bg, 0, 0, 0, 0.55f); rect(16.0f, 16.0f, 16.0f + w + 24.0f, 16.0f + 40.0f, bg, bg, 0);
-    if (s_fps_val >= 58.0) rgba(fg, 0.55f, 1.0f, 0.55f, 1); else if (s_fps_val >= 45.0) rgba(fg, 1.0f, 0.9f, 0.4f, 1); else rgba(fg, 1.0f, 0.5f, 0.45f, 1);
+    fps_col(fg);
     text_draw(t, (int)strlen(t), 28.0f, 16.0f + 20.0f - sz * 0.62f, sz, fg);
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);

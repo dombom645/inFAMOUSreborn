@@ -222,6 +222,7 @@ extern "C" void car_pop_leave(void) { s_pop_cur = 0; }
  * scale 1.0; 0 = list [cfg+0x0], scale 1.25; 2 = list [cfg+0x40], scale 1.0, aimed by another input).
  * CAR_PARK_MODES (bitmask, default 7 = all) picks which regions follow CAR_PARK_SCALE; the regions only work together:
  * scaling modes 0+1 or 1 alone left almost no parked cars (tested 2026-10-30). */
+extern "C" volatile float g_set_car_park;   /* rsx_ui_overlay.c */
 extern "C" double car_park_scale_mode(int mode)
 {
     static double k = -1.0; static int mask = 7;
@@ -232,6 +233,7 @@ extern "C" double car_park_scale_mode(int mode)
         e = std::getenv("CAR_PARK_MODES"); if (e && *e) mask = std::atoi(e);
         std::fprintf(stderr, "[CARPARK] parked-car spawner regions x%.2f (CAR_PARK_SCALE; 1 = game), modes mask %d (CAR_PARK_MODES)\n", k, mask);
     }
+    { const double m = g_set_car_park; if (m > 0.0 && m != k) { k = m; std::fprintf(stderr, "[CARPARK] regions x%.2f\n", k); } }   /* the settings menu */
     const uint32_t cur = s_pop_cur;
     if (k == 1.0 || mode < 0 || mode > 7 || !((mask >> mode) & 1) || !cur || !car_pop_is_veh(cur)) return 1.0;
     { static int seen = 0; if (!((seen >> mode) & 1)) { seen |= 1 << mode;

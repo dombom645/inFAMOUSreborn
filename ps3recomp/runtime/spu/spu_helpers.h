@@ -283,7 +283,11 @@ static inline u128 spu_fi(u128 a, u128 b) {
         float step = ldexpf((float)step_frac, (int)exp - 127 - 13);
         if (base < 0.0f) step = -step;
         float y = ldexpf((float)(ra & 0x7FFFFu), -19);
+#ifdef PS3_COMPAT_SIMD_H
+        r._f32[i] = fmaf(-step, y, base);   /* what the compiler makes of the line below when it has FMA */
+#else
         r._f32[i] = base - step * y;
+#endif
     }
     return r;
 }

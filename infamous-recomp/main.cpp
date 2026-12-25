@@ -584,7 +584,9 @@ static void load_settings_ini(void)
     if (!f) return;
     static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "UI_FPS_CAP", "KBM_GLYPHS", "PAD_MOUSE_SPEED",
                                   "RES_SCALE", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
-                                  "UPSCALER", "FSR_FG", "PS3_LANG", "CUTSCENE_SKIP", "SKIP_INTRO" };   /* local: SKIP_INTRO is read at boot */   /* v243K menu rows (were silently dropped) */
+                                  "UPSCALER", "FSR_FG", "PS3_LANG", "CUTSCENE_SKIP", "SKIP_INTRO",
+                                  "SHADOW_RES", "SHADOW_DIST", "DIST_BLUR", "LOD_CLASS_SCALE", "LOD_SHADOW_ORIG",
+                                  "CAR_PARK_SCALE", "ANIM_LOD", "ADAPT_LOD" };   /* local: SKIP_INTRO is read at boot */   /* v243K menu rows (were silently dropped) */
     char line[256]; int n = 0;
     while (fgets(line, sizeof line, f)) {
         char* eq = strchr(line, '='); if (!eq || line[0] == ';' || line[0] == '#') continue;

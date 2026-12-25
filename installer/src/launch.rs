@@ -193,7 +193,7 @@ const DISPLAY: &[Row] = &[
     Row {
         key: "RES_SCALE",
         label: "Resolution",
-        hint: "Internal rendering resolution.",
+        hint: "Output size of the picture.",
         vals: &["1", "1.5", "2", "2.5", "3"],
         names: &["720p", "1080p", "1440p", "1800p", "2160p (4K)"],
         fallback: 0,
@@ -336,31 +336,89 @@ const QUALITY: &[Row] = &[
     Row {
         key: "SHADOWS",
         label: "Shadows",
-        hint: "",
+        hint: "Off puts everything in full light. Only for comparing or very weak graphics cards.",
         vals: &["1", "0"],
         names: &["On", "Off"],
+        fallback: 0,
+    },
+    Row {
+        key: "SHADOW_RES",
+        label: "Shadow Quality",
+        hint: "Finer shadows: thin things like power lines keep theirs. Costs graphics card time.",
+        vals: &["1024", "2048", "4096"],
+        names: &["Original", "High", "Very High"],
+        fallback: 0,
+    },
+    Row {
+        key: "SHADOW_DIST",
+        label: "Shadow Distance",
+        hint: "Sharper shadows reach further out. The nearer ones get coarser by the same factor, so raise Shadow Quality too. Costs CPU time.",
+        vals: &["1", "1.5", "2", "3"],
+        names: &["Original", "1.5x", "2x", "3x"],
+        fallback: 0,
+    },
+    Row {
+        key: "DIST_BLUR",
+        label: "Distance Blur",
+        hint: "No Haze keeps the far blur but not the glow it puts around nearer things. Off shows the distance sharp, objects popping in too.",
+        vals: &["game", "nohaze", "off"],
+        names: &["Original", "No Haze", "Off"],
         fallback: 0,
     },
     Row {
         key: "TEX_ANISO",
         label: "Texture Filter",
-        hint: "",
+        hint: "Sharper ground and walls seen at a flat angle.",
         vals: &["-1", "0", "4", "8", "16"],
-        names: &[
-            "Game Default",
-            "Bilinear",
-            "Anisotropic 4x",
-            "Anisotropic 8x",
-            "Anisotropic 16x",
-        ],
+        names: &["Game Default", "Bilinear", "Anisotropic 4x", "Anisotropic 8x", "Anisotropic 16x"],
         fallback: 0,
     },
     Row {
         key: "TEX_MIPS",
         label: "Mipmaps",
-        hint: "",
+        hint: "Off = distant surfaces shimmer. Only for comparing.",
         vals: &["1", "0"],
         names: &["On", "Off"],
+        fallback: 0,
+    },
+    Row {
+        key: "LOD_CLASS_SCALE",
+        label: "Detail Distance",
+        hint: "How far away buildings, cars and people keep their full detail. Costs CPU time.",
+        vals: &["1", "1.25", "1.5", "2", "2.5", "3"],
+        names: &["Original", "1.25x", "1.5x (default)", "2x", "2.5x", "3x"],
+        fallback: 2,
+    },
+    Row {
+        key: "LOD_SHADOW_ORIG",
+        label: "Detail Distance in Shadows",
+        hint: "Same as Picture: shadows are cast by the detailed models as far out as you see them. Costs CPU time.",
+        vals: &["1", "0"],
+        names: &["Original", "Same as Picture"],
+        fallback: 0,
+    },
+    Row {
+        key: "CAR_PARK_SCALE",
+        label: "Parked Car Distance",
+        hint: "How far away parked cars appear and vanish.",
+        vals: &["1", "1.5", "2", "3"],
+        names: &["Original", "1.5x", "2x", "3x"],
+        fallback: 0,
+    },
+    Row {
+        key: "ANIM_LOD",
+        label: "Crowd Animation",
+        hint: "Every 2nd Frame: simple characters move at half the frame rate. Saves CPU time.",
+        vals: &["0", "1"],
+        names: &["Every Frame", "Every 2nd Frame"],
+        fallback: 0,
+    },
+    Row {
+        key: "ADAPT_LOD",
+        label: "Dynamic Detail",
+        hint: "Brings the detail distance down towards the original while the game runs below 60 FPS.",
+        vals: &["0", "1"],
+        names: &["Off", "Below 60 FPS"],
         fallback: 0,
     },
 ];
@@ -515,6 +573,9 @@ const GAME: &[Row] = &[
 /// Order the in-game menu writes the keys in.
 const INI_ORDER: &[&str] = &[
     "FULLSCREEN",
+    "RES_SCALE",
+    "UPSCALER",
+    "FSR_FG",
     "PRESENT_VSYNC",
     "UI_FPS_CAP",
     "KBM_GLYPHS",
@@ -523,12 +584,17 @@ const INI_ORDER: &[&str] = &[
     "PAD_DZ_RIGHT",
     "PAD_DZ_LEFT",
     "PAD_CAM_ACCEL",
-    "RES_SCALE",
     "SHADOWS",
+    "SHADOW_RES",
+    "SHADOW_DIST",
+    "DIST_BLUR",
     "TEX_ANISO",
     "TEX_MIPS",
-    "UPSCALER",
-    "FSR_FG",
+    "LOD_CLASS_SCALE",
+    "LOD_SHADOW_ORIG",
+    "CAR_PARK_SCALE",
+    "ANIM_LOD",
+    "ADAPT_LOD",
     "SKIP_INTRO",
     "PS3_LANG",
 ];
@@ -692,22 +758,24 @@ impl State {
 
     /// Groups of rows, in display order, with their headings.
     pub fn groups(&self) -> Vec<(&'static str, Vec<&'static Row>)> {
-        let mut gfx: Vec<&'static Row> = Vec::new();
+        // The tabs of the in-game menu: Video = display and picture size, Graphics = what is drawn and how.
+        let (size, sync) = DISPLAY.split_at(2);
+        let mut video: Vec<&'static Row> = size.iter().collect();
         if let Some(f) = self.features {
             match (f.dlss, f.fsr) {
-                (true, true) => gfx.push(&UPSCALER_BOTH),
-                (true, false) => gfx.push(&UPSCALER_DLSS),
-                (false, true) => gfx.push(&UPSCALER_FSR),
-                _ => gfx.push(&UPSCALER_FSR1),
+                (true, true) => video.push(&UPSCALER_BOTH),
+                (true, false) => video.push(&UPSCALER_DLSS),
+                (false, true) => video.push(&UPSCALER_FSR),
+                _ => video.push(&UPSCALER_FSR1),
             }
             if f.fsr {
-                gfx.push(&FRAME_GEN);
+                video.push(&FRAME_GEN);
             }
         }
-        gfx.extend(QUALITY.iter());
+        video.extend(sync.iter());
         vec![
-            ("Display", DISPLAY.iter().collect()),
-            ("Graphics", gfx),
+            ("Video", video),
+            ("Graphics", QUALITY.iter().collect()),
             ("Controls", CONTROLS.iter().collect()),
             ("Game", GAME.iter().collect()),
         ]

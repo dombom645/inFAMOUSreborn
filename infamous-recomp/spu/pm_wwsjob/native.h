@@ -14,6 +14,14 @@
  * ATOMIC 0x00003688 nat_pm_xchg8 0
  * ATOMIC 0x000035E0 nat_pm_cas8 0
  * ATOMIC 0x00002418 nat_pm_claim 6
+ * The whole dispatcher (pm_main.h, 2026-12-24); the three above remain for the runs it declines:
+ * INJECT 0x00002BF0 PM_HOOK_MAIN
+ * INJECT 0x000017F0 PM_HOOK_NEXT
+ * INJECT 0x00001700 PM_HOOK_MORE
+ * INJECT 0x00001770 PM_HOOK_OUTLIST
+ * INJECT 0x00002F30 PM_HOOK_OUT
+ * INJECT 0x00001AE8 PM_HOOK_FREE
+ * INJECT 0x00001B08 PM_HOOK_FREELIST
  */
 #include "spu_native.h"
 
@@ -268,3 +276,5 @@ out:
 PM_LL_TIMED(nat_pm_xchg8, pm_xchg8_run, LLS_T_XCHG8, LLS_N_XCHG8)
 PM_LL_TIMED(nat_pm_cas8, pm_cas8_run, LLS_T_CAS8, LLS_N_CAS8)
 PM_LL_TIMED(nat_pm_claim, pm_claim_run, LLS_T_CLAIM, LLS_N_CLAIM)
+#include "pm_main.h"
+#include "pm_sim.h"   /* offline test */

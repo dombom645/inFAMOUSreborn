@@ -2387,11 +2387,12 @@ static DWORD WINAPI cp_worker(LPVOID p)
       ps3_thread_prefer_pcores("chunk worker", THREAD_PRIORITY_ABOVE_NORMAL); }
     { extern void ps3_prof_register_cp_thread(void); ps3_prof_register_cp_thread(); }
     rsx_cp_ctx_bind(W->bc);
+    extern int ps3_spin_short(void); const int spin = ps3_spin_short() ? 63 : 4000;
     for (;;) {
         LONG d = T->done;
         if (d == T->sub) {
             const long long i0 = cp_qpc(); int it = 0;
-            while (d == T->sub && ++it < 4000) YieldProcessor();
+            while (d == T->sub && ++it < ((g_lab_sw & 64) ? 4000 : spin)) YieldProcessor();
             if (d == T->sub) {
                 InterlockedExchange(&T->sleeping, 1);
                 if (d == T->sub) WaitForSingleObject(T->ev, 1);
@@ -2595,7 +2596,7 @@ static void cp_hand_over(rsx_state* wst, CpThr* T, u32 tgt, u32 base, u32 bound,
     if ((u32)(sub - T->done) >= CP_QN - 1u) { int it = 0; while ((u32)(sub - T->done) >= CP_QN - 1u) { if (++it < 2000) YieldProcessor(); else SwitchToThread(); } }
     T->q[(u32)sub & (CP_QN - 1u)] = j;
     _ReadWriteBarrier();
-    T->sub = sub + 1;                                /* x86: the job and the log are visible before this */
+    InterlockedExchange(&T->sub, sub + 1);           /* the job and the log are visible before this; a full fence, so that the flag is read after it (no lost wake-up) */
     if (T->sleeping) SetEvent(T->ev);
     s_cpst_wrep_ent += cp_sync(wst, a, s_cp_lend, &s_cp_wscr);   /* the walker's state catches up */
     rsx_cp_chunk_edge();

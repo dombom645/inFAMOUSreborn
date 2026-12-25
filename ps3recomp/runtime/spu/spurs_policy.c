@@ -545,6 +545,12 @@ SPU_PM_TLS volatile unsigned g_spurs_pm_exited = 0;  /* set when exitToKernel wa
  * found work). cellSpurs.c arms it for rotate-mode runs of SPURS_PAR_LANES workloads so
  * the other lanes start helping while this lane drains the batch. */
 SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void) = 0;
+/* local: the handwritten dispatcher (spu/pm_wwsjob/pm_main.h) asks this at the end of a run that found work: 1 = go
+ * round again inside the same run, with everything the kernel does between two runs already done. Set by the lane chain
+ * (cellSpurs.c); 0 = leave, as the original does. */
+SPU_PM_TLS int (*g_spurs_pm_again)(void) = 0;
+/* -1 = not decided yet, 0 = the translated dispatcher, 1 = the handwritten one */
+int g_pm_native = -1;
 volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0xC00) fetch count, spu_dma.h */
 
 /* v31d stall breaker: per (wid, lane) "start fresh on the next run" requests from the
@@ -608,6 +614,13 @@ void spurs_pm_lane_brief(uint32_t wid, char* b, int cap)
 #include <windows.h>
 /* PIPE (2026-12-16): per lane "policy module running" flag and exit count, for ps3_pipe_wait_wid. */
 static volatile long s_pm_busy[16][8], s_pm_gen[16][8];
+/* local: the end of a run and the start of the next in one go (g_spurs_pm_again). 0 = the next one has to start fresh. */
+int spurs_pm_run_boundary(uint32_t wid, uint32_t lane)
+{
+    if (wid >= 16 || lane >= 8 || s_pm_force_fresh[wid][lane]) return 0;
+    s_pm_gen[wid][lane]++;
+    return 1;
+}
 /* Wait until every lane of wid that is running now has left its policy module once (the job manager returns
  * when its queue is empty), so jobs started before the call are done. Gives up after max_ms. 1 = done, 0 = gave up. */
 int ps3_pipe_wait_wid(int wid, double max_ms)

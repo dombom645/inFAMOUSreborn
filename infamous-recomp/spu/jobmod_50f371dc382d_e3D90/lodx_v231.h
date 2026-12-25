@@ -10,6 +10,7 @@
 #ifndef LODX_V231
 #define LODX_V231
 extern volatile int g_lodx_f5_off;   /* rsx_d3d12_backend.c, F5 */
+extern volatile float g_set_lod_class; extern volatile int g_set_lod_shadow;   /* rsx_ui_overlay.c: the settings menu, live (0 / -1 = as started) */
 extern volatile float g_v237_lodf;   /* v237B ADAPT_LOD factor (stubs.cpp / infamous_clock_probe.h); 1 = exactly the old path */
 #include "lodx_v233.h"   /* v233B per-class job LOD + LOD_STATS */
 #include "walk_job.h"    /* hand-written walker: per-job planes */
@@ -43,6 +44,13 @@ static void lodx_v231_apply_inner(spu_context* ctx, uint32_t p)
         s_sho = (e && *e == '1' && kv > 1.f) ? 1 : 0;
         if (s_sho > 0) fprintf(stderr, "[LODX] v237B LOD_SHADOW_ORIG: non-main views x%.3f (original distances), phase %d\n", s_shof, s_shoph);
     }
+    { static volatile float s_mk = 0.f; static volatile int s_ms = -1;   /* changed in the menu: the factor and the switch again */
+      const float mk = g_set_lod_class; const int ms = g_set_lod_shadow;
+      if (mk != s_mk || ms != s_ms) {
+          if (mk > 0.f) s_shof = 1.f / mk;
+          const int want = ms >= 0 ? ms : s_ms >= 0 ? s_ms : s_sho;
+          if (ms >= 0) s_sho = want && s_shof < 1.f; else if (s_sho > 0 && s_shof >= 1.f) s_sho = 0;
+          s_mk = mk; s_ms = ms; } }
     float vf = 1.f;
     if (s_sho > 0 && (s_shoph < 0 || (g_ab_phase & 1) == s_shoph) && spu_ls_read32(ctx, p + 0x20) <= 8) vf = s_shof;
     const float sc = s_scale * g_v237_lodf * vf;   /* v237B: x adaptive factor x view factor (both 1.0f = unchanged) */

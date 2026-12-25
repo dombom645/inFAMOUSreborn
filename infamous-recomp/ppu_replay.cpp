@@ -141,6 +141,7 @@ static void compare(uint32_t fn, Fn f0, Fn f1, unsigned ret, ppu_context* c)
             if (!memcmp(w, q.res, 4096)) continue;
             for (int i = 0; i < 4096; i += 4) if (memcmp(w + i, q.res + i, 4)) { const uint32_t ad = base + i; if (ad - (sp - 0x80000u) < 0x80000u + 0x70u || both_nan(w + i, q.res + i)) continue; if (s_lend && ad - s_lend < 0x800u) { s_nlend++; continue; } bool dead = false; dead = gap(ad); for (auto& r : s_dead) dead = dead || ad - r.first < r.second; if (dead) continue;
                 good = false; dif.push_back({ ad, *(uint32_t*)(w + i) ^ *(uint32_t*)(q.res + i) }); if (nd++ < 8) { size_t l = strlen(msg); if (l < sizeof msg - 60) snprintf(msg + l, 60, " [%08X %08X/%08X was %08X]", ad, _byteswap_ulong(*(uint32_t*)(q.res + i)), _byteswap_ulong(*(uint32_t*)(w + i)), _byteswap_ulong(*(uint32_t*)(q.start + i))); } } }
+        { static const char* ff = getenv("FAR_LIST"); if (ff && nd) { static FILE* fo = fopen(ff, "a"); if (fo) { fprintf(fo, "%06X %08X %d", fn, (uint32_t)in.gpr[3], ok); for (auto& x : dif) fprintf(fo, " %08X", x.first); fputc(10, fo); } } }   /* main_far.h: everything that leaving a step out changes */
         if (!good && s_junk && regs && !dif.empty() && junk_only(f0, in, sp, dif)) good = true;
         if (!good && st.bad++ < (unsigned)s_show) fprintf(stderr, "[REPLAY] %06X %s call %d differs (old/new):%s%s\n", fn, s_what, s_idx, msg, nd > 8 ? " ..." : "");
     }

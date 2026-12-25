@@ -247,8 +247,8 @@ static inline void spu__v_ls_wr(uint8_t* ls, uint32_t lsa, u128 val) {
  * them against the references on edge-case sweeps and random inputs. Where a lane would need a corner case that
  * is awkward to vectorise exactly (NaN into a conversion, fi with a tiny exponent), the reference is called for
  * that register instead (same result by definition). Requires AVX2 + FMA (the lifted SPU TUs are built with
- * -mavx2 -mfma); otherwise the references stay in use. */
-#if defined(__AVX2__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD && !defined(SPU_HELPERS_V130_DISABLE)
+ * -mavx2 -mfma; without them compat_simd.h supplies the same operations); otherwise the references stay in use. */
+#if (defined(__AVX2__) || defined(PS3_COMPAT_SIMD_H)) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD && !defined(SPU_HELPERS_V130_DISABLE)
 #include <immintrin.h>
 static inline u128 spu__v_fcgt(u128 a, u128 b)  { return spu__fst(_mm_cmpgt_ps(spu__xfq(spu__fld(a)), spu__xfq(spu__fld(b)))); }
 static inline u128 spu__v_fceq(u128 a, u128 b)  { return spu__fst(_mm_cmpeq_ps(spu__xfq(spu__fld(a)), spu__xfq(spu__fld(b)))); }

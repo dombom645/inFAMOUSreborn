@@ -77,7 +77,7 @@ for n in range(5):
 # the same for functions that are only called through the table of all functions
 fn = 'recompiled/ppu_recomp_004.cpp'
 s = open(fn, encoding='latin1', newline='').read(); s0 = s
-for f in ['003305E0', '002BA8B0', '00323E40', '00258278', '0031E090', '0025B9C8', '0025CF00', '00260C10', '0025E418', '0014D858', '000C95C8', '000CB050', '000C7C90', '00261910', '004BBFA8', '004D1288', '00497638', '00280E28', '003546A0', '00355420', '00219BA8', '003559D0', '000C1620']:
+for f in ['003305E0', '002BA8B0', '00323E40', '00258278', '0031E090', '0025B9C8', '0025CF00', '00260C10', '0025E418', '0014D858', '000C95C8', '000CB050', '000C7C90', '00261910', '00284BC8', '004BBFA8', '004D1288', '00497638', '00280E28', '003546A0', '00355420', '00219BA8', '003559D0', '000C1620']:
     s = s.replace('{ 0x%sULL, func_%s, ' % (f, f), '{ 0x%sULL, func_%s_nat, ' % (f, f))
     if 'void func_%s_nat(ppu_context* ctx);' % f not in s: s = s.replace('#include "ppu_recomp.h"', '#include "ppu_recomp.h"\nvoid func_%s_nat(ppu_context* ctx);   /* main_native.cpp */' % f, 1)
 if s != s0: open(fn, 'w', encoding='latin1', newline='').write(s); print(fn, 'natives in the table')

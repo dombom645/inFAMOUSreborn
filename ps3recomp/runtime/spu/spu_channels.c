@@ -3923,6 +3923,26 @@ void spu_indirect_branch(spu_context* ctx)
     return;
 #  endif
 }
+/* local: the two kernel services of a policy module as plain calls, for the handwritten dispatcher
+ * (spu/pm_wwsjob/pm_main.h); the same as branching to LS 0x9C0 / 0x9D0 below. */
+void spu_pm_exit_to_kernel(spu_context* ctx)
+{
+    extern SPU_PM_TLS volatile unsigned g_spurs_pm_exited;
+    ctx->pc = SPURS_PM_EXIT_TO_KERNEL_LS;
+    g_spurs_pm_exited = 1;
+    ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+    spu_halt(ctx);
+}
+uint32_t spu_pm_select_workload(void)
+{
+    extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+    if (++g_spurs_pm_polls == 1) {
+        extern SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void);
+        void (*h)(void) = g_spurs_pm_poll_hook;
+        if (h) { g_spurs_pm_poll_hook = 0; h(); }
+    }
+    return 0;
+}
 static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
 {
 #endif

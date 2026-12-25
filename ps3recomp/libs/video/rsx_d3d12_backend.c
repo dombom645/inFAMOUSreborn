@@ -20,6 +20,7 @@
 #include "rsx_d3d12_backend.h"
 #include "rsx_primitives.h"
 extern volatile int g_rsx_live_off;   /* local: rsx_commands.c, MEMCMD rsxoff */
+float g_rsx_dist_blur = 0.0f;   /* DIST_BLUR (rsx_gfxset.h): 0 the game's distance blur, 1 without the haze, 2 off; read by one shader (b1[4].w) */
 #include "rsx_vertex_fetch.h"
 #include "rsx_texture_layout.h"
 #include <stdio.h>
@@ -30,7 +31,8 @@ extern volatile int g_rsx_live_off;   /* local: rsx_commands.c, MEMCMD rsxoff */
 #include "rsx_dlss.h"           /* optional NVIDIA DLAA (DLSS=1), rsx_dlss.cpp */
 /* v243K: per-draw DLSS bookkeeping only when DLSS / FSR (or its probe) is configured -> with it off the FIFO thread
  * runs exactly the pre-PR path (no qualify test, no draw-info fill, no zeta-vote map, VCB_DEDUP identity unchanged). */
-static int dlss_hooks_on(void) { static int on = -1; if (on < 0) on = rsx_dlss_hooks_on(); return on; }
+static int s_dlss_hk = -1;   /* rsx_gfxset.h: again after a live change of the upscaler */
+static int dlss_hooks_on(void) { if (s_dlss_hk < 0) s_dlss_hk = rsx_dlss_hooks_on(); return s_dlss_hk; }
 #endif
 #include "ps3emu/hz_stats.h"      /* v225A hitch attribution counters */
 #include "ps3emu/ps3_ftrace.h"     /* PS3_FTRACE */
@@ -985,8 +987,10 @@ static float s_out_scale = 1.0f;
 #define RBH (s_bbh ? s_bbh : s_d3d.height)
 #define BBW (s_outw ? s_outw : RBW)
 #define BBH (s_outh ? s_outh : RBH)
+static u32 s_shd_dim = 1024u;   /* SHADOW_RES (rsx_gfxset.h): only the shadow maps are 1024x1024 */
 static void res_scale_dims(u32* w, u32* h)
 {
+    if (*w == 1024u && *h == 1024u) { *w = *h = s_shd_dim; return; }
     if (s_res_scale > 1.0f && s_bbw && *w == s_d3d.width && *h == s_d3d.height) { *w = s_bbw; *h = s_bbh; }
 }
 #include "rsx_particle_resolution.h"
@@ -1333,6 +1337,8 @@ static D3D12_TEXTURE_ADDRESS_MODE samp_addr(u32 w)
 #ifdef PS3RECOMP_DLSS
 static __declspec(noinline) float dlss_lod_bias(int mip) { return mip ? rsx_dlss_mip_bias() : 0.0f; }   /* a function: see dlss_before */
 #endif
+static int s_samp_fa = -2;                       /* TEX_ANISO, -2 = not read yet */
+static float s_samp_maxlod = D3D12_FLOAT32_MAX;  /* 0 = TEX_MIPS off: the textures keep their smaller levels, nothing reads them */
 static int samp_table_get(const u32* keys)
 {
     BackendCtx* const bc_hot_ = t_bc;   /* stage 1: one TLS load per call */
@@ -1408,9 +1414,10 @@ static int samp_table_get(const u32* keys)
             sd.BorderColor[1] = (k >> 28) & 1u ? 1.0f : 0.0f;
             sd.BorderColor[2] = (k >> 29) & 1u ? 1.0f : 0.0f;
             sd.BorderColor[3] = (k >> 30) & 1u ? 1.0f : 0.0f;
-            sd.MaxLOD = mip ? D3D12_FLOAT32_MAX : 0.0f;
+            sd.MaxLOD = mip ? s_samp_maxlod : 0.0f;
             {   /* v148 guest anisotropy / LOD bias (samp_key_from_regs) */
-                static int fa = -2, lb = -1;
+                static int lb = -1;
+#define fa s_samp_fa
                 if (fa == -2) { const char* e = getenv("TEX_ANISO"); fa = (e && *e) ? atoi(e) : -1; if (fa > 16) fa = 16; }
                 if (lb < 0) { const char* e = getenv("TEX_LODBIAS"); lb = (e && *e == '0') ? 0 : 1; }
                 static const UINT amap[8] = { 1, 2, 4, 6, 8, 10, 12, 16 };
@@ -1424,6 +1431,7 @@ static int samp_table_get(const u32* keys)
                     sd.Filter = D3D12_FILTER_ANISOTROPIC;
                     sd.MaxAnisotropy = na;
                 }
+#undef fa
             }
         }
         if (sd.MaxAnisotropy < 1) sd.MaxAnisotropy = 1;
@@ -1649,21 +1657,20 @@ unsigned rsx_last_frame_draws(void) { return s_dbg_last_draws; }   /* PIPE gate 
  * reflection is not visible. */
 static ID3D12Resource* s_screen_copy = NULL;
 /* v28: shadow-map stand-in (see the [SHADOW] bind in the prepass). */
+static int s_shadows_v = -1, s_shadow_lit_v = -1;   /* rsx_gfxset.h changes them live */
 static int shadows_on(void)
 {
     /* v34 SHADOWS (default 1; 0 = old "everything lit"): a depth-format sampler on a
      * zeta surface is a shadow-map lookup -- bind the depth surface itself and do the
      * compare (+ 2x2 PCF, as the RSX does) in the fragment program. */
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("SHADOWS"); v = (e && *e == '0') ? 0 : 1;
-                 fprintf(stderr, "[SHADOW] real shadow maps %s (SHADOWS)%c", v ? "ON (v34)" : "off", 10); }
-    return v;
+    if (s_shadows_v < 0) { const char* e = getenv("SHADOWS"); s_shadows_v = (e && *e == '0') ? 0 : 1;
+                 fprintf(stderr, "[SHADOW] real shadow maps %s (SHADOWS)%c", s_shadows_v ? "ON (v34)" : "off", 10); }
+    return s_shadows_v;
 }
 static int shadow_lit_on(void)
 {
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("SHADOW_LIT"); v = (e && *e == '0') ? 0 : 1; }
-    return v;
+    if (s_shadow_lit_v < 0) { const char* e = getenv("SHADOW_LIT"); s_shadow_lit_v = (e && *e == '0') ? 0 : 1; }
+    return s_shadow_lit_v;
 }
 /* v30e SHADOW_SKIP (default on while SHADOW_LIT is on; =0 off): with shadow lookups
  * forced to "lit", the shadow-map passes are invisible work -- and they are most of
@@ -1723,6 +1730,10 @@ static int shadow_skip_draw(const rsx_state* st)
  * the frame limiter -- until the next vblank on every present (up to ~16 ms of a
  * ~110 ms frame). Flip-model windowed present with interval 0 does not tear (DWM). */
 volatile int g_win_fullscreen = 0;   /* v194: F11 state, for the settings menu */
+static int shared_depth_make(void);   /* rsx_gfxset.h */
+#ifdef PS3RECOMP_DLSS
+static void res_no_upscaler(void);
+#endif
 static int s_tearing_ok = 0;   /* v209 */
 static UINT present_sync_interval(void)
 {
@@ -1942,8 +1953,8 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == VK_ESCAPE) {
             const char* e = getenv("ESC_QUITS");
             if (e && *e == '1') { s_d3d.window_closed = 1; DestroyWindow(hwnd); }
-        } else if (wp == VK_F1 && !(lp & (1 << 30))) {   /* v212: F1 = FPS counter on/off (rsx_ui_overlay.c) */
-            extern volatile int g_uiov_show_fps; g_uiov_show_fps = !g_uiov_show_fps;
+        } else if (wp == VK_F1 && !(lp & (1 << 30))) {   /* F1 = FPS counter: simple, detailed (graph, lows, GPU / CPU), off (rsx_ui_overlay.c) */
+            extern volatile int g_uiov_show_fps; g_uiov_show_fps = (g_uiov_show_fps + 1) % 3;
         } else if (wp == VK_F7 && !(lp & (1 << 30))) {   /* local: F7 = record a profile / stop (rsx_ui_overlay.c rec_tick) */
             extern volatile int g_rec_req; g_rec_req = 1;
         } else if (wp == VK_F11 && !(lp & (1 << 30))) {   /* F11 = fullscreen (v212: F1 no longer) */
@@ -2136,10 +2147,7 @@ static int init_d3d12(u32 width, u32 height)
 
 #ifdef PS3RECOMP_DLSS
     rsx_dlss_device_init(s_d3d.device, RBW, RBH, BBW, BBH);   /* DLSS=1: start NGX (no-op otherwise) */
-    if (s_outw && !rsx_dlss_active()) {   /* upscaling asked for, but no DLSS here: render at the full size after all */
-        s_bbw = s_outw; s_bbh = s_outh; s_res_scale = s_out_scale; s_outw = s_outh = 0;
-        fprintf(stderr, "[RES] DLSS unavailable: rendering at the output size %ux%u%c", s_bbw, s_bbh, 10);
-    }
+    res_no_upscaler();
 #endif
 
     /* Create swap chain */
@@ -2236,47 +2244,12 @@ static int init_d3d12(u32 width, u32 height)
             return -1;
         }
 
-        D3D12_HEAP_PROPERTIES heap_props = {0};
-        heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
-
-        D3D12_RESOURCE_DESC depth_desc = {0};
-        depth_desc.Dimension          = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         /* Sized to cover the LARGEST render target, not just the window:
          * D3D12 clips rasterization to the smallest bound attachment, and
          * this DSV is shared by every pass -- with a window-sized depth
          * buffer, draws into larger offscreen RTs (wave's 1920x1080 input
          * image) were silently cropped to the window rect. */
-        depth_desc.Width              = BBW > 2048 ? BBW : 2048;   /* v154: >= the internal resolution */
-        depth_desc.Height             = BBW > 2048 ? BBW : 2048;
-        depth_desc.DepthOrArraySize   = 1;
-        depth_desc.MipLevels          = 1;
-        depth_desc.Format             = DXGI_FORMAT_D24_UNORM_S8_UINT;
-        depth_desc.SampleDesc.Count   = 1;
-        depth_desc.Layout             = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        depth_desc.Flags              = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-
-        D3D12_CLEAR_VALUE depth_clear = {0};
-        depth_clear.Format                       = DXGI_FORMAT_D24_UNORM_S8_UINT;
-        depth_clear.DepthStencil.Depth           = 1.0f;
-        depth_clear.DepthStencil.Stencil         = 0;
-
-        hr = s_d3d.device->lpVtbl->CreateCommittedResource(
-            s_d3d.device, &heap_props, D3D12_HEAP_FLAG_NONE,
-            &depth_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear,
-            &IID_ID3D12Resource, (void**)&s_d3d.depth_buffer);
-        if (FAILED(hr)) {
-            printf("[D3D12] Depth buffer creation failed (0x%08lX)\n", hr);
-            return -1;
-        }
-
-        D3D12_DEPTH_STENCIL_VIEW_DESC dsv_desc = {0};
-        dsv_desc.Format         = DXGI_FORMAT_D24_UNORM_S8_UINT;
-        dsv_desc.ViewDimension  = D3D12_DSV_DIMENSION_TEXTURE2D;
-
-        D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle;
-        RSX_D3D12_CPU_HEAP_START(s_d3d.dsv_heap)(s_d3d.dsv_heap, &dsv_handle);
-        s_d3d.device->lpVtbl->CreateDepthStencilView(
-            s_d3d.device, s_d3d.depth_buffer, &dsv_desc, dsv_handle);
+        if (shared_depth_make() < 0) return -1;
 
         printf("[D3D12] Depth buffer created (%ux%u D24S8)\n", width, height);
     }
@@ -5383,7 +5356,7 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vsk /* VSK(shader slot, verte
                     memmove(cb + newlen, ce, tail);
                     memcpy(cb, decl_use, newlen);
                     /* v154 RES_SCALE: WPOS in guest pixels ("input .position" so the scan does not re-match) */
-                    if (s_res_scale > 1.0f) hlsl_replace_all(hlsl, sizeof hlsl, "input.position", "(input .position * rsx_wscale)");
+                    hlsl_replace_all(hlsl, sizeof hlsl, "input.position", "(input .position * rsx_wscale)");   /* at every size: it can change live */
                     if (fade_on()) {   /* v252 FADE prologue: dithered discard (interleaved gradient noise, screen pixels) */
                         static const char pro[] =
                             "    if (rsx_fade.x >= 1.5) {\n"
@@ -5428,6 +5401,9 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vsk /* VSK(shader slot, verte
         static int mode = -1, smooth = -1;
         if (mode < 0) { const char* e = getenv("DEPTH_BLUR"); mode = (e && *e) ? atoi(e) : 1;
                         e = getenv("DEPTH_BLUR_SMOOTH"); smooth = (e && *e == '0') ? 0 : 1; }
+        /* a program with a cube map on any unit (also one it never reads) declares its textures one by one; those kept the
+         * game's own bilinear reads so far and still do */
+        const int named = !strstr(hlsl, "rsx_tex[16]");
         static const char helpers[] =
             "float4 rsx_dof_k(float4 k) {\n"
             "    if (k.y <= 0.0 || k.w <= 0.0) return k;\n"
@@ -5446,26 +5422,58 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vsk /* VSK(shader slot, verte
             "    float2 c0 = (i - 0.5 + w1 / g0) / ts, c1 = (i + 1.5 + w3 / g1) / ts;\n"
             "    return g0.y * (g0.x * t.Sample(s, float2(c0.x, c0.y)) + g1.x * t.Sample(s, float2(c1.x, c0.y)))\n"
             "         + g1.y * (g0.x * t.Sample(s, float2(c0.x, c1.y)) + g1.x * t.Sample(s, float2(c1.x, c1.y)));\n"
-            "}\n";
+            "}\n"
+            /* DIST_BLUR (rsx_b1_pre[4].w, live): 0 the game's step, 1 without the haze around nearer objects, 2 off.
+             * The haze: t2 / t3 are blurred copies of the WHOLE picture, so a near object's colour leaks over the far
+             * pixels beside it. 1 = where something nearer lies inside the blur's reach, the blur is made again from
+             * the full picture (t1) with only the taps that are not nearer (16 taps, widths fitted to the game's copies;
+             * recomputed from captures). w stays the game's: it scales the blend. */
+            "float rsx_dof_lin(int2 q) { float4 d = RSX_DT(0).Load(int3(q, 0));\n"
+            "    return min(1.0 / max(0.1 - 0.099999 * dot(d.wxy, float3(0.996094, 0.00389099, 1.51992e-05)), 1e-7), 20000.0); }\n"
+            "float4 rsx_dof_nh(Texture2D t, SamplerState s, float2 uv, float sg) {\n"
+            "    float4 g = RSX_DG(t, s, uv); float md = rsx_b1_pre[4].w;\n"
+            "    if (md < 0.5) return g;\n"
+            "    if (md > 1.5) return float4(g.rgb, 0.0);\n"
+            "    float w, h, dw, dh; RSX_DT(1).GetDimensions(w, h); RSX_DT(0).GetDimensions(dw, dh);\n"
+            "    float2 sz = float2(w, h), dz = float2(dw, dh);\n"
+            "    float l0 = rsx_dof_lin(int2(clamp(uv * dz, 0.0, dz - 1.0)));\n"
+            "    float3 acc = RSX_DT(1).SampleLevel(rsx_samp[1], uv, 0).rgb * 1e-3; float ws = 1e-3, wa = 0.0;\n"
+            "    [loop] for (int i = 0; i < 16; i++) {\n"
+            "        float rr = sqrt((i + 0.5) / 16.0) * 2.6, an = i * 2.39996323;\n"
+            "        float2 o = rr * float2(cos(an), sin(an)), q = uv + o / float2(320.0, 180.0);\n"
+            "        float k = saturate((rsx_dof_lin(int2(clamp(q * dz, 0.0, dz - 1.0))) / l0 - 0.60) / 0.25);\n"
+            "        float gw = exp(-dot(o, o) / (2.0 * sg * sg));\n"
+            "        acc += RSX_DT(1).SampleLevel(rsx_samp[1], q, 0).rgb * (k * gw); ws += k * gw; wa += gw;\n"
+            "    }\n"
+            "    return float4(lerp(g.rgb, acc / ws, saturate((1.0 - ws / wa) * 6.0)), g.w);\n"
+            "}\n"
+            "float4 rsx_dof_2(Texture2D t, SamplerState s, float2 uv) { return rsx_dof_nh(t, s, uv, 0.75); }\n"
+            "float4 rsx_dof_3(Texture2D t, SamplerState s, float2 uv) { return rsx_dof_nh(t, s, uv, 1.1); }\n";
         char* mn = strstr(hlsl, "main(PSInput");
         while (mn && mn > hlsl && mn[-1] != '\n') mn--;
-        if (mn && (mode == 2 || smooth) && strlen(hlsl) + sizeof helpers < sizeof hlsl) {
-            const size_t at = (size_t)(mn - hlsl), hl = sizeof helpers - 1;
-            memmove(hlsl + at + hl, hlsl + at, strlen(hlsl + at) + 1);
-            memcpy(hlsl + at, helpers, hl);
+        if (mn && strlen(hlsl) + sizeof helpers + 128 < sizeof hlsl) {
+            char defs[128]; snprintf(defs, sizeof defs, "#define RSX_DT(n) %s\n#define RSX_DG(t, s, uv) %s\n",
+                                     named ? "rsx_tex##n" : "rsx_tex[n]", smooth && !named ? "rsx_dof_up(t, s, uv)" : "t.Sample(s, uv)");
+            const size_t at = (size_t)(mn - hlsl), dl = strlen(defs), hl = sizeof helpers - 1;
+            memmove(hlsl + at + dl + hl, hlsl + at, strlen(hlsl + at) + 1);
+            memcpy(hlsl + at, defs, dl);
+            memcpy(hlsl + at + dl, helpers, hl);
             if (mode == 2) {
                 hlsl_replace_all(hlsl, sizeof hlsl, "(fp_constants[2])", "(rsx_dof_k(fp_constants[2]))");
                 hlsl_replace_all(hlsl, sizeof hlsl, "(fp_constants[3])", "(rsx_dof_k(fp_constants[3]))");
                 hlsl_replace_all(hlsl, sizeof hlsl, "(fp_constants[4])", "(rsx_dof_s(fp_constants[4]))");
                 hlsl_replace_all(hlsl, sizeof hlsl, "(fp_constants[5])", "(rsx_dof_s(fp_constants[5]))");
             }
-            if (smooth) {
-                hlsl_replace_all(hlsl, sizeof hlsl, "rsx_tex[2].Sample(rsx_samp[2], ", "rsx_dof_up(rsx_tex[2], rsx_samp[2], ");
-                hlsl_replace_all(hlsl, sizeof hlsl, "rsx_tex[3].Sample(rsx_samp[3], ", "rsx_dof_up(rsx_tex[3], rsx_samp[3], ");
+            if (named) {
+                hlsl_replace_all(hlsl, sizeof hlsl, "rsx_tex2.Sample(rsx_samp[2], ", "rsx_dof_2(rsx_tex2, rsx_samp[2], ");
+                hlsl_replace_all(hlsl, sizeof hlsl, "rsx_tex3.Sample(rsx_samp[3], ", "rsx_dof_3(rsx_tex3, rsx_samp[3], ");
+            } else {
+                hlsl_replace_all(hlsl, sizeof hlsl, "rsx_tex[2].Sample(rsx_samp[2], ", "rsx_dof_2(rsx_tex[2], rsx_samp[2], ");
+                hlsl_replace_all(hlsl, sizeof hlsl, "rsx_tex[3].Sample(rsx_samp[3], ", "rsx_dof_3(rsx_tex[3], rsx_samp[3], ");
             }
             static int _n = 0; if (_n < 4 && _n++ < 4)
                 fprintf(stderr, "[DEPTHBLUR] fp=0x%X: %s%s%c", fp_addr, mode == 2 ? "limited to the powered-area range" : "game range",
-                        smooth ? ", B-spline upsample" : "", 10);
+                        named ? ", bilinear (textures one by one)" : smooth ? ", B-spline upsample" : "", 10);
         }
     }
     /* FP_LIST=1: every program the title actually compiles, with its size. A
@@ -5597,7 +5605,7 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vsk /* VSK(shader slot, verte
             fprintf(stderr, "[BLENDSGN] fp=0x%X pass %c: %s%c", fp_addr, ((blend >> 30) & 1u) ? 'N' : 'P',
                     sr > 0 ? "output rewritten" : "PATCH FAILED", 10); }
     }
-    if (cube_mask >> 16) {   /* v34 SHADOWS */
+    {   /* v34 SHADOWS. The clamp counts without a shadow lookup too: then everything is lit, and the same shader is used again when the menu turns the shadows off */
         /* v170 SUN_NDL_CLAMP (default 1; 0 = off): inFamous' sun-cascade light FPs (fph 89916613 / 86958E8F /
          * 58343B08 / ... one per time of day) compute the sun term as shadow * dot(N,-L) with N.L NOT clamped,
          * plus a separate cool back light saturate(-N.L). The casters are drawn front-face culled (cull 0x8F07)
@@ -5614,8 +5622,8 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vsk /* VSK(shader slot, verte
               static int _n = 0; if ((_n < 8 && _n++ < 8))
                   fprintf(stderr, "[SUNNDL] v170 fp=0x%X: sun term clamped to shadow * max(N.L,0)%c", fp_addr, 10);
           } }
-        int np = fp_shadow_rewrite(hlsl, sizeof hlsl, cube_mask >> 16);
-        { static int _n = 0; if ((_n < 6 && _n++ < 6))
+        int np = cube_mask >> 16 ? fp_shadow_rewrite(hlsl, sizeof hlsl, cube_mask >> 16) : 0;
+        { static int _n = 0; if (np && (_n < 6 && _n++ < 6))
             fprintf(stderr, "[SHADOW] fp=0x%X: %d shadow lookup(s) compiled as depth compares (key 0x%X)%c",
                     fp_addr, np, cube_mask >> 16, 10); }
     }
@@ -6365,8 +6373,8 @@ static DXGI_FORMAT tex95_srv_dxgi(u32 fmt, u32 w, u32 h)
 static int tex_mips_on(void)
 {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("TEX_MIPS"); v = (e && *e == '0') ? 0 : 1;
-                 fprintf(stderr, "[TEX] v146 mip chains %s (TEX_MIPS)%c", v ? "ON" : "off", 10); }
+    if (v < 0) { const char* e = getenv("TEX_MIPS_UPLOAD"); v = (e && *e == '0') ? 0 : 1;   /* TEX_MIPS=0 is the samplers' (s_samp_maxlod): changes live */
+                 fprintf(stderr, "[TEX] v146 mip chains %s (TEX_MIPS_UPLOAD)%c", v ? "ON" : "off", 10); }
     return v;
 }
 /* ===========================================================================
@@ -8257,7 +8265,8 @@ static void lodx_ab_frame(double frame_ms, double rf_ms, double t_s)
 static void lodtab_tick(void)
 {
     extern uint8_t* vm_base;
-    static float k = -1.0f; static u32 ea = 0; static int state = -1, gave_up = 0;
+    static float k = -1.0f; static u32 ea = 0; static int state = -1, gave_up = 0, touched = 0;
+    extern volatile float g_set_lod_class;   /* rsx_ui_overlay.c */
     static const u32 sig[8] = { 0x00000000u, 0x43C80000u, 0x443B8000u, 0x44BB8000u, 0x455AC000u, 0x45BB8000u, 0x463B8000u, 0x49742400u };
     if (k < 0.0f) {
         const char* e = getenv("LOD_CLASS_SCALE"); k = e ? (float)atof(e) : 1.0f;
@@ -8285,6 +8294,7 @@ static void lodtab_tick(void)
               if (s_lcs_n > 1) fprintf(stderr, "[LODX] v235A %d sets, rotate every %d frames (0 = PS3_AB phase), skip %d%c", s_lcs_n, s_lcs_frames, s_lcs_skip, 10);
           } }
     }
+    { const float g = g_set_lod_class; if (g > 0.0f && g != k) { k = g; touched = 1; fprintf(stderr, "[LODX] draw-distance table x%.2f%c", k, 10); } }   /* the menu's Detail Distance */
     if (s_lcs_n > 0) {   /* v235A: pick the active set */
         extern volatile int g_ab_phase;
         static const char* sctl = (const char*)1; static unsigned sn = 0, tick = 0; static int forced = -1;
@@ -8305,7 +8315,7 @@ static void lodtab_tick(void)
       if (ctl && *ctl && (n++ % 10) == 0) { FILE* f = fopen(ctl, "rb"); if (f) { int c = fgetc(f); fclose(f);
           if (c == '0' || c == '1') { int off = (c == '0'); if (off != g_lodx_f5_off) { g_lodx_f5_off = off;
               fprintf(stderr, "[LODX] ctl file -> %s%c", off ? "original" : "scaled", 10); } } } } }
-    if ((k == 1.0f && s_lcs_n == 0) || gave_up || !vm_base) return;
+    if ((k == 1.0f && s_lcs_n == 0 && !touched) || gave_up || !vm_base) return;
     if (!ea) {
         u32 cand = 0x0078AD80u, ok = 1;
         for (int i = 0; i < 8 && ok; i++) ok = lod_be(cand + 4u * i) == sig[i];
@@ -8664,12 +8674,12 @@ static void vp_record_fp(u32 slot, const D3D12DrawRecord* dr, u32 vcount)
             ts[16] = (float)((dr->alpha_ctl >> 16) & 1u);
             ts[17] = (float)(dr->alpha_ctl & 0xFFu) / 255.0f;
             ts[18] = (float)((dr->alpha_ctl >> 8) & 0x07u);
-            ts[19] = 0.0f;
+            ts[19] = g_rsx_dist_blur;
         } else {
-            ts[16] = 0.0f; ts[17] = 0.0f; ts[18] = 7.0f; ts[19] = 0.0f;
+            ts[16] = 0.0f; ts[17] = 0.0f; ts[18] = 7.0f; ts[19] = g_rsx_dist_blur;
         }
         if (dr && ((dr->cull >> 29) & 1u)) {   /* v39 alpha-to-coverage: alpha >= 0.5 */
-            ts[16] = 1.0f; ts[17] = 0.5f; ts[18] = 6.0f; ts[19] = 0.0f;
+            ts[16] = 1.0f; ts[17] = 0.5f; ts[18] = 6.0f; ts[19] = g_rsx_dist_blur;
         }
         {   /* v154 rsx_wscale (b1[70]): fragment WPOS -> guest pixels on a RES_SCALE target */
             float wx = 1.0f, wy = 1.0f;
@@ -11089,8 +11099,10 @@ static void gq_label_str(u64 lab, char* o, size_t on)
     snprintf(o, on, "%s %ux%u x%u%s", (lab & 0x10) ? "back" : "rt", w, h, nrt, (lab & 1) ? " +z" : "");
 }
 /* frame start (cmd list just reset, previous frame finished on the GPU): fold the previous frame in */
+#include "rsx_perfhud.h"   /* GPU side of the detailed F1 counter */
 static void gq_frame_begin(void)
 {
+    hud_gpu_begin();
     if (!gq_active()) return;
     const int q = s_gq_par ^ 1;   /* the previous frame's half */
     const u32 n = s_gq_n[q];
@@ -11146,6 +11158,7 @@ static void gq_frame_begin(void)
 /* before Close: end mark + resolve this frame's timestamps into its readback half */
 static void gq_frame_end(void)
 {
+    hud_gpu_end();
     if (s_gq_on <= 0) return;
     gq_mark(GQ_END);
     const int p = s_gq_par;
@@ -14111,6 +14124,7 @@ static void rf_wait_idle(void)
     }
     rf_apply_title();
 }
+#include "rsx_gfxset.h"   /* graphics settings while the game runs */
 static void framesig_note(void);
 static u32 s_fflip_presented;   /* v237A FLIP_FIFO_BOUNDARY (tentative; defined with s_clear_presents) */
 static inline void cp_records_sync(void);
@@ -14179,6 +14193,7 @@ static void render_frame(void)
         extern volatile int g_ab_phase; const int par = g_ab_phase & 1;
         if (par != s_vbc_par) { s_vbc_par = par; if (getenv("VB_COMPACT_PHASE")) fprintf(stderr, "[VB_COMPACT] now %s%c", vb_compact_on() ? "on" : "off", 10); }
     }
+    gfxset_tick();   /* graphics settings changed in the menu: here nothing of the next frame is recorded yet */
     s_frame_no++;
     s_d3d.vb_offset  = 0;
     cp_alloc_reset();   /* stage 1: VP vertex + index blocks of every context (was the single cursors, v30d) */
@@ -17451,6 +17466,17 @@ static volatile LONG s_vcw_nrings = 0;
 static SRWLOCK s_vcw_reg_lock = SRWLOCK_INIT;
 static __declspec(align(64)) volatile LONG s_vcw_sleep = 0;
 static HANDLE s_vcw_ev = NULL;
+/* local (2026-12-24): the idle loops of the vertex cache worker, the chunk workers and the animation helpers were 60 to 100 us
+ * long whatever the CPU: 12 % of all CPU work on 4 cores, one whole CPU thread on 8. Now they look for a moment and sleep.
+ * SPIN_SHORT=0: the old lengths. */
+int ps3_spin_short(void)
+{
+    static int s = -1;
+    if (__builtin_expect(s < 0, 0)) { const char* e = getenv("SPIN_SHORT"); s = !(e && *e == '0'); fprintf(stderr, "[SPIN] idle threads sleep after a short look: %s (SPIN_SHORT)%c", s ? "yes" : "no", 10); }
+    return s;
+}
+/* one wake-up call per sleep: whoever clears the flag makes it (there is one worker) */
+static __forceinline void vcw_kick(void) { if (s_vcw_sleep > 0 && InterlockedExchange(&s_vcw_sleep, 0) > 0) SetEvent(s_vcw_ev); }
 static ID3D12Resource* s_vcw_stage_res[3]; static u8* s_vcw_stage_map[3];
 static u32 s_vcw_stage_off[3], s_vcw_stage_size = 0;
 static u64 s_vcw_waits, s_vcw_degen; static double s_vcw_wait_ms;   /* s_vcw_jobs / s_vcw_full: BackendCtx stats */
@@ -17536,6 +17562,7 @@ static DWORD WINAPI vcw_thread(LPVOID p)
     fprintf(stderr, "[THREADS] VCACHE worker hosttid=%lu%c", (unsigned long)GetCurrentThreadId(), 10);
     { extern void ps3_thread_prefer_pcores(const char* who, int prio);
       ps3_thread_prefer_pcores("VCACHE worker", THREAD_PRIORITY_ABOVE_NORMAL); }
+    const int spin = ps3_spin_short() ? 64 : 20000;
     for (;;) {
         int any = 0;
         const LONG nr = s_vcw_nrings;
@@ -17557,11 +17584,11 @@ static DWORD WINAPI vcw_thread(LPVOID p)
         }
         if (any) { g_vcw_busy_tsc += __rdtsc() - tb; continue; }
         int it = 0;
-        while (!vcw_pending() && ++it < 20000) YieldProcessor();
+        while (!vcw_pending() && ++it < ((g_lab_sw & 64) ? 20000 : spin)) YieldProcessor();
         if (vcw_pending()) continue;
-        InterlockedIncrement(&s_vcw_sleep);
+        InterlockedExchange(&s_vcw_sleep, 1);
         if (!vcw_pending()) WaitForSingleObject(s_vcw_ev, 2);
-        InterlockedDecrement(&s_vcw_sleep);
+        InterlockedExchange(&s_vcw_sleep, 0);
     }
     return 0;
 }
@@ -17609,7 +17636,7 @@ static void vcw_init(void)
  * (route profile: ~14 VCACHE-worker waits per frame, ~110 us each). Only signals workers that are asleep. */
 static void rsx_workers_prewake(void)
 {
-    if (s_vcw_on > 0 && s_vcw_sleep > 0) SetEvent(s_vcw_ev);
+    if (s_vcw_on > 0) vcw_kick();
     if (s_fpw_on > 0 && s_fpw_sleep > 0) SetEvent(s_fpw_ev);
 }
 static int vcw_active(void)
@@ -17622,10 +17649,10 @@ static void vcw_ring_wait(VcwRing* R)
 {
     if (R->done != R->sub) {
         LARGE_INTEGER a, b, f; QueryPerformanceCounter(&a);
-        if (s_vcw_sleep > 0) SetEvent(s_vcw_ev);
+        vcw_kick();
         { u32 it = 0;   /* re-kick: pushes carry no fence, so a wake-up can be lost (the worker's 2 ms wait bounds it) */
           while (R->done != R->sub) { if (!(s_va_n > 0 && va_take())) YieldProcessor();
-                                      if (!(++it & 1023u) && s_vcw_sleep > 0) SetEvent(s_vcw_ev); } }
+                                      if (!(++it & 1023u)) vcw_kick(); } }
         if (R == &s_vcw_ring0) {   /* the walker's (the only one that may touch these report totals) */
             QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
             s_vcw_waits++; s_vcw_wait_ms += (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart; }
@@ -17665,7 +17692,7 @@ static VcwRing* vcw_ring_get(BackendCtx* bc)
  * its own last job is done. Lists never lie across the halves. */
 static __forceinline void vcw_until(VcwRing* R, LONG mark)
 {
-    while ((LONG)(R->done - mark) < 0) { if (s_vcw_sleep > 0) SetEvent(s_vcw_ev); YieldProcessor(); }
+    while ((LONG)(R->done - mark) < 0) { vcw_kick(); YieldProcessor(); }
     _ReadWriteBarrier();
 }
 static int vcw_room(VcwRing* R, u32 n)
@@ -17705,7 +17732,7 @@ static int vcw_push(const u8* const* lo, const u32* len, int nr, u64 key0, int k
     const LONG sub = R->sub;   /* only this thread writes it */
     if ((u32)(sub - R->done_seen) >= R->njobs - 2u) {
         R->done_seen = R->done;
-        while ((u32)(sub - R->done_seen) >= R->njobs - 2u) { s_vcw_full++; if (s_vcw_sleep > 0) SetEvent(s_vcw_ev); YieldProcessor(); R->done_seen = R->done; }
+        while ((u32)(sub - R->done_seen) >= R->njobs - 2u) { s_vcw_full++; vcw_kick(); YieldProcessor(); R->done_seen = R->done; }
     }
     const u32 pi = vcw_plan(BC, R);
     const u32 at = R->arena_used;
@@ -17718,7 +17745,7 @@ static int vcw_push(const u8* const* lo, const u32* len, int nr, u64 key0, int k
     j->par = (u8)s_d3d.vp_parity;
     _ReadWriteBarrier(); R->sub = sub + 1;   /* x86: the job's stores are visible before the counter's */
     s_vcw_jobs++;
-    if (s_vcw_sleep > 0) SetEvent(s_vcw_ev);
+    vcw_kick();
     return 1;
 }
 #undef t_bc
@@ -19071,30 +19098,9 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d.height = height;
     {   /* v154 RES_SCALE */
         const char* e = getenv("RES_SCALE");
-        float sc = e ? (float)atof(e) : 1.0f;
-        if (!(sc >= 1.0f)) sc = 1.0f;
-        if (sc > 3.0f) sc = 3.0f;
-        s_res_scale = sc;
-        s_bbw = ((u32)((float)width * sc + 0.5f) + 1u) & ~1u;
-        s_bbh = ((u32)((float)height * sc + 0.5f) + 1u) & ~1u;
-        if (sc <= 1.0f) { s_bbw = width; s_bbh = height; }
-        fprintf(stderr, "[RES] v154 internal resolution %ux%u (RES_SCALE %.2f, guest %ux%u)%c", s_bbw, s_bbh, sc, width, height, 10);
-#ifdef PS3RECOMP_DLSS
-        {   /* DLSS upscaling (DLSS_MODE quality / balanced / performance): the game renders at the mode's share of that
-             * size, never below the PS3's own 720p, and DLSS rebuilds the image at the full size */
-            float rs = sc * rsx_dlss_render_ratio();
-            if (rs < 1.0f) rs = 1.0f;
-            if (rs < sc - 0.001f) {
-                s_outw = s_bbw; s_outh = s_bbh; s_out_scale = sc;
-                s_res_scale = rs;
-                s_bbw = ((u32)((float)width * rs + 0.5f) + 1u) & ~1u;
-                s_bbh = ((u32)((float)height * rs + 0.5f) + 1u) & ~1u;
-                if (rs <= 1.0f) { s_bbw = width; s_bbh = height; }
-                fprintf(stderr, "[RES] DLSS upscaling: rendering %ux%u, output %ux%u%c", s_bbw, s_bbh, s_outw, s_outh, 10);
-            }
-        }
-#endif
+        res_sizes(e ? (float)atof(e) : 1.0f);
     }
+    gfxset_boot();
     s_d3d.clear_color[0] = 0.0f;
     s_d3d.clear_color[1] = 0.0f;
     s_d3d.clear_color[2] = 0.1f;

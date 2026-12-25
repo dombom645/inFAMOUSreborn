@@ -45,7 +45,9 @@ The installer runs these steps:
    `installer/base-patches/base.lock`, applies the original port's patches from `installer/base-patches/`,
    then runs this version's passes and `installer/hand.patch`. Every file is checked against
    `installer/generated.lock` afterwards. The result is byte-identical to the maintainer's tree.
-8. It runs CMake and Ninja with clang-cl, using the same settings as `build.cmd`.
+8. It runs CMake and Ninja with clang-cl, using the same settings as `build.cmd`. On a CPU without AVX2, FMA or BMI2
+   CMake switches to the compatibility build (`PORT_CPU_COMPAT`): plain SSE4.1, with the missing instructions replaced
+   by `ps3recomp/runtime/ppu/compat_simd.h`.
 9. It writes `Play inFamous.cmd`, `Update inFamous.cmd` and `inFamous.exe`.
 
 Finished steps are skipped when you run the installer again, so an interrupted install continues

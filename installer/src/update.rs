@@ -986,9 +986,9 @@ mod manifest_tests {
             .build_configure
             .iter()
             .any(|arg| arg.starts_with("-DPORT_PGO_PROFILE=")
-                && arg.ends_with("pgo/performance-r12.profdata")));
+                && arg.ends_with("pgo/performance-r15.profdata")));
         assert!(
-            crate::util::any_match(&m.export_keep, "installer/pgo/performance-r12.profdata"),
+            crate::util::any_match(&m.export_keep, "installer/pgo/performance-r15.profdata"),
             "PGO profile must be published"
         );
     }

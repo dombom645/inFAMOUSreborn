@@ -73,6 +73,7 @@ def main():
     print('6/6 main program hooks and hand edits', flush=True)
     py(os.path.join(port, 'tools', 'zone_hooks.py'), cwd=port)
     py(os.path.join(port, 'tools', 'pad_hooks.py'), cwd=port)
+    py(os.path.join(port, 'tools', 'shadow_hooks.py'), cwd=port)
     if len(sys.argv) > 4:
         from udiff import apply_file
         apply_file(os.path.abspath(sys.argv[4]), os.path.dirname(port))

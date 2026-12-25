@@ -392,9 +392,14 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
     return 0;
 }
 
+/* local: the WWS job dispatcher's handwritten notification handler (spu/pm_wwsjob/pm_main.h). It touches no register,
+ * so nothing has to be saved and the transfer simply goes on. Returns 0 = not its interrupt. */
+int (*g_spu_irq_native)(spu_context* ctx) = 0;
+
 void (*spu_take_interrupt(spu_context* ctx,
                           void (*tf)(spu_context*)))(spu_context*)
 {
+    if (g_spu_irq_native && ctx->policy_mode && ctx->image_id == 1 && g_spu_irq_native(ctx)) return tf;
     /* Stall-and-notify still settling: let the SPU run on (see above). */
     if (g_sn_defer && g_sn_defer_ctx == (void*)ctx) {
         if (--g_sn_defer == 0) g_sn_defer_ctx = 0;

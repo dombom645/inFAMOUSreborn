@@ -17,15 +17,19 @@ its data files are not included here; the patches quote parts of its translated 
 ## What this version changes
 
 - **Much higher frame rates.** On the test PC (8-core CPU, mid-range RTX card, 1080p) the busy plaza at the
-  start went from 38.5 fps in the original to about 117 fps. Other PCs will see other numbers.
+  start went from 38.5 fps in the original to about 155 fps. Other PCs will see other numbers.
   The heaviest parts of the game's code are rewritten by hand, unmoving scenery and its shadows are no
   longer sent to the graphics card from scratch every frame, and more work runs in parallel.
+- **Less CPU work.** Unlimited, that mostly turns into a higher frame rate. With a frame rate limit it means a less
+  busy CPU. [How it runs with fewer cores](#fewer-cpu-cores-simulated) is below.
 - **Fewer stutters** while the city loads in, and shaders are prepared before the game starts.
 - **Fixes:** missing map markers and mission icons, missing city blocks, a crash when buying upgrades,
   "device lost" crashes, chirps and crackling in the sound.
-- **Options:** frame rate limits up to 240, controller dead zones and camera acceleration, skip intro, FSR 1.0
-  (built in) and DLSS / DLAA (optional, [see below](#dlss-and-fsr-optional)). The original supports DLSS too; this
-  version makes it work better in areas without power.
+- **Options:** shadow quality and distance, distance blur, detail distances, frame rate limits up to 240, controller
+  dead zones and camera acceleration, skip intro, FSR 1.0 (built in) and DLSS / DLAA (optional,
+  [see below](#dlss-and-fsr-optional)). The original supports DLSS too; this version makes it work better in areas
+  without power.
+- **Graphics settings apply while you play.** The menu moves to the side, so you can see the change right away.
 
 **This is a test version, and the whole game has not been tested yet.** So far the first 9 missions and most of the
 side missions on the first island have been completed, and only on an Evil playthrough. Later missions and a Good
@@ -63,9 +67,11 @@ game code and builds what is missing or damaged again. `Update inFamous.cmd` in 
 - Your own inFamous disc dump, European release (`BCES00220`).
 - Windows 10 or 11 (64-bit) and a GPU with Direct3D 12 support.
 - A CPU with AVX2: Intel Core since 2013 or any AMD Ryzen. Many Pentium and Celeron models do not have it.
-  The original project can also build a slower version for older CPUs. This version cannot, because its rewritten
-  game code needs AVX2. The published version has been tested on one PC, and an earlier build also ran on a second
-  one (Ryzen 7 5700X, RTX 3080 Ti). Both have 8-core, 16-thread CPUs.
+  On a CPU without AVX2 the installer builds a slower version by itself (it still needs SSE4.1). **That version is
+  experimental.** It has only been run on the test PC, where it reached about 80% of the normal version's frame rate.
+  Nobody has tried it on a real older CPU yet, so a report either way helps.
+- This version has been tested on one PC, and an earlier build also ran on a second one (Ryzen 7 5700X, RTX 3080 Ti).
+  Both have 8-core, 16-thread CPUs.
 - [Python 3.10+](https://www.python.org/downloads/) with "Add python.exe to
   PATH" ticked.
 - [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/)
@@ -74,6 +80,30 @@ game code and builds what is missing or damaged again. `Update inFamous.cmd` in 
 - [RPCS3](https://rpcs3.net), only if your `PS3_GAME\USRDIR` has `EBOOT.BIN`
   but no decrypted `EBOOT.elf`. Setup uses it to decrypt the executable.
 - About 12 GB of free disk space and 16 GB of RAM.
+
+## Fewer CPU cores (simulated)
+
+There was no older PC to test on. Instead, cores of the test PC's CPU were switched off for the game, and everything
+else stayed the same:
+
+| Cores / threads left | Average | Slowest 1% |
+|---|---|---|
+| 8 / 16 (all) | 156 fps | 109 fps |
+| 6 / 12 | 140 fps | 96 fps |
+| 4 / 8 | 109 fps | 74 fps |
+| 4 / 4 | 77 fps | 45 fps |
+
+Please read these as a rough guide, not as a promise:
+
+- The cores that were left are still those of a fast, recent CPU with an unusually large 96 MB cache. **A real older
+  CPU has slower cores and much less cache, so it will be slower than this.** How much slower has not been measured.
+- It is one place: the plaza at the start, 1080p, no frame rate limit. Other places can be heavier, and big explosions
+  are.
+- Each row is one run of about half a minute (two for the first row), with nothing else running on the PC. The same
+  test can differ by a few percent from run to run.
+
+With 4 cores and 4 threads the frame rate was uneven, so a frame rate limit may feel better there. With all cores and
+a 60 fps limit the game kept about 4 of the 16 threads busy.
 
 ## Building the installer
 
@@ -100,7 +130,9 @@ Max Health x2/x5/x10, Add XP, Karma +/-, Kill Enemies / Civilians, Super Speed
 and Player Model (play as Zeke, Trish, Kessler, Alden or John). Set `TRAINER=0`
 to turn it off.
 
-**F1** shows the frame rate and **F11** switches full screen. **F3** to **F9** are test keys that are still active:
+**F12** opens the settings while you play, without the pause menu. **F1** shows the frame rate, a second press shows
+details (a graph of the frame times, the slowest 1% and 0.1%, graphics card and CPU use) and a third press hides it.
+**F11** switches full screen. **F3** to **F9** are test keys that are still active:
 F4, F5, F6 and F8 change how the city is drawn, and F3, F7 and F9 write test recordings into the game folder. If part
 of the city disappears after pressing **F4**, press it twice more.
 
@@ -150,10 +182,10 @@ type nul > .installer\update.pending
 This rebuilds the game with the SDK(s), which takes a while. Any later update also picks them up
 automatically, so you only do this once.
 
-**4. Turn it on in game:** pause, then **Settings**, then **Upscaling** (DLAA, DLSS Quality /
+**4. Turn it on in game:** pause, then **Settings**, then the **Video** tab: **Upscaling** (DLAA, DLSS Quality /
 Balanced / Performance, FSR Native AA / Quality / Balanced / Performance) and **Frame
-Generation**. The same options are on the launcher's **Settings** page. Upscaling and frame
-generation apply after a restart.
+Generation**. The same options are on the launcher's **Settings** page. Upscaling changes right away; frame
+generation applies after a restart, and while it is on, so do resolution and upscaling.
 
 If **Upscaling** only offers FSR 1.0, the build didn't find the SDK: check the folder names and
 layout from step 2, then repeat step 3.

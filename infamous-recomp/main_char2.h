@@ -125,6 +125,7 @@ void c_carry(ppu_context* c, uint32_t o)   /* func_00280E28: one that carries th
 }
 inline void c_do(ppu_context* c, uint32_t o) { const uint32_t f = c_fn(o, 0x8C); if (f == 0x3546A0) c_step(c, o); else if (f == 0x280E28) c_carry(c, o); else { c_vcall(c, o, 0x8C); return; } c->gpr[3] = 1; }
 
+#include "main_far.h"
 /* ---- one object's step ---- */
 inline uint32_t c_type(ppu_context* c, uint32_t o)   /* its class: a row of small functions 18 apart that each give the address of one record */
 {
@@ -205,6 +206,7 @@ static void n_3814A0(ppu_context* c)   /* a matrix without its size (r5), its mo
     }
     if (sz) c_stv(sz, _mm_setr_ps(l[0], l[1], l[2], l[2]));
 }
+static void n_284BC8(ppu_context* c) { c_joints((uint32_t)c->gpr[3]); }
 static void n_354D88(ppu_context* c) { JFrame f(c, 0x90); c_state(c, (uint32_t)c->gpr[3]); }
 static void n_114250(ppu_context* c) { c_cloth((uint32_t)c->gpr[3]); }
 static void n_0285A0(ppu_context* c)
@@ -212,12 +214,17 @@ static void n_0285A0(ppu_context* c)
     if (infamous_anim_lod_skip(c)) { c->gpr[3] = 1; return; }
     JFrame f(c, 0x90); const uint32_t M = (uint32_t)c->gpr[3];
     if (rd8(M + 0x694)) { c->gpr[3] = M + 0x684; c->lr = 0x000285D4; func_004015D8_par(c); drain(c); if (c->gpr[3] & 0xFF) { wk_w8(M + 0x694, 0); c->gpr[3] = 1; return; } }
-    else { c_do(c, rd32(M + 0x614)); c_animate(c, M); c_awake(M); }
+    else {
+        const uint32_t o = rd32(M + 0x614); c_do(c, o); const bool wait = !rd8(M + 0x670) && far_wait(o); s_fst.pose[0]++;
+        if (wait) { s_fst.pose[1]++; c_follow(c, o); c->gpr[3] = 1; return; }   /* out of view: this pose for one more frame */
+        c_animate(c, M); c_awake(M);
+    }
     c->gpr[3] = rd8(M + 0x694) ^ 1;
 }
 static void n_27FDF0(ppu_context* c)
 {
-    const uint32_t o = (uint32_t)c->gpr[3], M = rd32(o + 0x160); JFrame f(c, 0xA0);
+    const uint32_t o = (uint32_t)c->gpr[3], M = rd32(o + 0x160);
+    JFrame f(c, 0xA0);
     if (rd32(o + 0x258)) c_vcall(c, o, 0x9C); else if (M) { c->gpr[3] = M; n_0285A0(c); } else c_do(c, o);
     const uint64_t r = c->gpr[3]; if ((uint32_t)r == 1) { c_state(c, o); if (c_shown(o)) { c_cloth(rd32(o + 0x11C)); c_after(o + 0x138); } } c->gpr[3] = r;
 }

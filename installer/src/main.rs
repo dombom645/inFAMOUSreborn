@@ -1,5 +1,5 @@
 //! infamous-installer: builds the inFamous (BCES00220) PC recompilation from the player's own
-//! copy of the game. No game code or data ships with the port; this tool regenerates it.
+//! copy of the game. The game code is regenerated here; the patches quote parts of it.
 //!
 //!   infamous-installer                       interactive install (double-click)
 //!   infamous-installer install --game <dir>  regenerate, patch, build, create the launcher

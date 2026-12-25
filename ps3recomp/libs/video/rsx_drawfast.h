@@ -287,7 +287,7 @@ static int wf_piece(BackendCtx* bc, WfCtx* W, const rsx_state* st, VcwRing* R, c
     const LONG sub = R->sub;
     if ((u32)(sub - R->done_seen) >= R->njobs - 2u) {
         R->done_seen = R->done;
-        while ((u32)(sub - R->done_seen) >= R->njobs - 2u) { s_vcw_full++; if (s_vcw_sleep > 0) SetEvent(s_vcw_ev); YieldProcessor(); R->done_seen = R->done; }
+        while ((u32)(sub - R->done_seen) >= R->njobs - 2u) { s_vcw_full++; vcw_kick(); YieldProcessor(); R->done_seen = R->done; }
     }
     const u32 plan = vcw_plan(bc, R); const int par = s_d3d.vp_parity;
     VcwJob* const j = &R->job[(u32)sub & (R->njobs - 1u)];
@@ -296,7 +296,7 @@ static int wf_piece(BackendCtx* bc, WfCtx* W, const rsx_state* st, VcwRing* R, c
     j->nr = 0; j->key0 = key; j->keyed = 2; j->ib = (u32*)(s_ib_map[par] + s_ib_off); j->n = n; j->mn = mn; j->span = span; j->c = c; j->stride = stride; j->plan = plan;
     j->larena = (u32)(L - R->arena); j->par = (u8)par;
     _ReadWriteBarrier(); R->sub = sub + 1; s_vcw_jobs++;
-    if (s_vcw_sleep > 0) SetEvent(s_vcw_ev);
+    vcw_kick();
     const u32 ib = s_ib_off; s_ib_off = ib + n * 4u; bc->merge_first_end = first + n;
     if (pq) { pq->vertex_count += span; pq->index_count += n; return 1; }
     const u32 slot = DCNT; D3D12DrawRecord* const dr = &s_d3d.draws[slot];

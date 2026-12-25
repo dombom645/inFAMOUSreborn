@@ -1,6 +1,8 @@
 /* local: hot game functions written by hand. Same results bit for bit; PPU_REPLAY (ppu_replay.cpp) checks them on recorded calls.
  * tools/zone_hooks.py sends the calls here. MAIN_NATIVE=0 = the translated originals, 2 = both, compared; in a LIVE_AB run opt: bit 4096 switches them. */
+#ifndef _ENABLE_EXTENDED_ALIGNED_STORAGE
 #define _ENABLE_EXTENDED_ALIGNED_STORAGE   /* VS2022 library: std::stable_sort on 16-byte aligned elements */
+#endif
 #include "ppu_native.h"
 #include "ps3emu/ps3_lab.h"
 #include <immintrin.h>
@@ -452,9 +454,10 @@ extern "C" extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;   /* ppu_loader.cp
 #include "main_script.h"
 #include "main_walk.h"
 #include "main_char.h"
+extern "C" { extern volatile int g_lab_far; }
 #include "main_char2.h"
 
-void func_00026970(ppu_context* ctx); void func_00369118(ppu_context* ctx); void func_00385F48(ppu_context* ctx); void func_001E1B78(ppu_context* ctx); void func_00383F48(ppu_context* ctx); void func_000D12C0(ppu_context* ctx);
+void func_00284BC8(ppu_context* ctx); void func_00026970(ppu_context* ctx); void func_00369118(ppu_context* ctx); void func_00385F48(ppu_context* ctx); void func_001E1B78(ppu_context* ctx); void func_00383F48(ppu_context* ctx); void func_000D12C0(ppu_context* ctx);
 static const NatEntry kNat[] = { { 0x369118, func_00369118, n_369118, NAT_R3 }, { 0x385F48, func_00385F48, n_385F48, 0 }, { 0x1E1B78, func_001E1B78, n_1E1B78, 0 },
                                   { 0x383F48, func_00383F48, n_383F48, 0 }, { 0x0D12C0, func_000D12C0, n_0D12C0, NAT_V2 }, { 0x35F460, func_0035F460, n_35F460, 0 }, { 0x369B30, func_00369B30, n_369B30, NAT_R3 },
                                   { 0x0CF3C0, func_000CF3C0, n_0CF3C0, 0 }, { 0x372EF0, func_00372EF0, n_372EF0, NAT_R3 }, { 0x487530, func_00487530, n_487530, NAT_R3 }, { 0x35C4D0, func_0035C4D0, n_35C4D0, 0 }, { 0x35E5D8, func_0035E5D8, n_35E5D8, NAT_R3 }, { 0x35DBC0, func_0035DBC0, n_35DBC0, 0 }, { 0x0CEF88, func_000CEF88, n_0CEF88, 0 },
@@ -475,7 +478,7 @@ static const NatEntry kNat[] = { { 0x369118, func_00369118, n_369118, NAT_R3 }, 
                                   { 0x202D00, func_00202D00, n_202D00, 0 }, { 0x202E98, func_00202E98, n_202E98, 0 }, { 0x354D88, func_00354D88, n_354D88, 0 },
                                   { 0x114250, func_00114250, n_114250, 0 }, { 0x0285A0, func_000285A0, n_0285A0, 1 }, { 0x4BBFA8, func_004BBFA8, n_4BBFA8, 1 },
                                   { 0x4D1288, func_004D1288, n_4D1288, 1 }, { 0x497638, func_00497638, n_497638, 1 },
-                                  { 0x280E28, func_00280E28, n_280E28, 1 }, { 0x3546A0, func_003546A0, n_3546A0, 1 }, { 0x355420, func_00355420, n_355420, 0 }, { 0x219BA8, func_00219BA8, n_219BA8, 0 }, { 0x3559D0, func_003559D0, n_3559D0, 0 }, { 0x0C1620, func_000C1620, n_0C1620, 0 } };
+                                  { 0x280E28, func_00280E28, n_280E28, 1 }, { 0x3546A0, func_003546A0, n_3546A0, 1 }, { 0x355420, func_00355420, n_355420, 0 }, { 0x219BA8, func_00219BA8, n_219BA8, 0 }, { 0x3559D0, func_003559D0, n_3559D0, 0 }, { 0x0C1620, func_000C1620, n_0C1620, 0 }, { 0x284BC8, func_00284BC8, n_284BC8, 0 } };
 const NatEntry* nat_find(uint32_t a) { for (const NatEntry& e : kNat) if (a && e.addr == a) return &e; return nullptr; }
 static int s_nat_ref;   /* the fuzz test runs the originals with this on */
 static int nat_on() { if (__builtin_expect(s_nat_ref, 0)) return 0; static const int env = [] { const char* e = getenv("MAIN_NATIVE"); return e ? atoi(e) : 1; }(); return g_lab_on && g_lab_opt >= 0 ? (g_lab_opt & 4096) != 0 : env; }
@@ -732,7 +735,7 @@ NATC(00280E28, 96)
 NATC(003546A0, 97)
 NATC(00355420, 98)
 NATC(00219BA8, 99)
-NATC(003559D0, 100) NATC(000C1620, 101)
+NATC(003559D0, 100) NATC(000C1620, 101) NATC(00284BC8, 102)
 void func_00447DAC_nat(ppu_context* ctx) { if (nat_on() && !(g_lab_on && g_lab_opt >= 0 && (g_lab_opt & 524288)) && wk_copy(ctx)) return; func_00447DAC(ctx); }
 /* one drawn piece for the SPUs (main_draw.h). It changes the command buffers and the queue, so MAIN_NATIVE=2 lets the two take turns */
 void func_003E0400_nat(ppu_context* ctx)

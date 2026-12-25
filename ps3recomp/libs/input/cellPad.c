@@ -1704,6 +1704,12 @@ static void mc_exec(char* line)
         int m = -1; sscanf(line, "%*s %i", &m); g_zone_live_opt = m; mc_log("[memcmd] zopt %d\n", m);
     } else if (!strcmp(cmd, "zstate")) {
         if (g_zone_dump) g_zone_dump(); mc_log("[memcmd] zstate written to the game log\n");
+    } else if (!strcmp(cmd, "menu")) {     /* local: the settings menu from a bench (rsx_ui_overlay.c g_menu_cmd) */
+        extern volatile char g_menu_cmd[96]; extern volatile int g_menu_cmd_req;
+        const char* a = strstr(line, "menu") + 4; while (*a == ' ') a++;
+        int n = 0; while (a[n] && a[n] != '\n' && a[n] != '\r' && n < 95) { g_menu_cmd[n] = a[n]; n++; }
+        while (n && g_menu_cmd[n - 1] == ' ') n--;
+        g_menu_cmd[n] = 0; g_menu_cmd_req = 1; mc_log("[memcmd] menu %s\n", (const char*)g_menu_cmd);
     } else if (!strcmp(cmd, "rsxoff")) {   /* local: renderer switches off live (rsx_commands.c g_rsx_live_off) */
         extern volatile int g_rsx_live_off; int m = 0; sscanf(line, "%*s %i", &m); g_rsx_live_off = m;
         mc_log("[memcmd] rsxoff 0x%X (1 base index, 2 tiny textures, 4 vertex cache, 8 draw replay)\n", m);

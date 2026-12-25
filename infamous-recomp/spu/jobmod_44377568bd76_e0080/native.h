@@ -1,6 +1,8 @@
 /* native.h -- local: the voice player of the sound mixer (w3, module 204).
  * INJECT 0x00004080 VOICE_ENTER
  * INJECT 0x00011010 VOICE_PUT
+ * NATIVE 0x0000CAF8 nat_4437_synth 0x120
+ *   (the decoder's synthesis: synth.h)
  *
  * The "chirp": when the game takes a voice over for a new sound, the new volume and pitch reach this job at once, but the
  * restart with the new sample comes 2..9 blocks later. Until then the job goes on playing the OLD sample, at the new
@@ -11,6 +13,8 @@
 #pragma once
 #include <stdlib.h>
 #include <string.h>
+#include "spu_native.h"
+#include "synth.h"
 static SPU_THREAD_LOCAL int t_voice_quiet;          /* 0 as is, 1 fade out, 2 silent */
 static volatile uint8_t s_voice_was[1024];          /* per voice: its last block was already a leftover */
 static inline uint32_t voice_w(const spu_context* ctx, uint32_t a) { uint32_t v; memcpy(&v, ctx->ls + a, 4); return __builtin_bswap32(v); }

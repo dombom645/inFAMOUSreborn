@@ -61,6 +61,8 @@ exclude = [
   "infamous-recomp/spu/jobmod_50f371dc382d_e3D90/lodx_v233.h",
   # hand-written game code of the performance version
   "infamous-recomp/spu/hand8.h",
+  "infamous-recomp/spu/jobmod_0308a0f1346d_e4E10/native.h",
+  "infamous-recomp/spu/jobmod_0308a0f1346d_e4E10/ocean_tab.h",
   "infamous-recomp/spu/jobmod_153e826b5ad3_e64E0/hand.h",
   "infamous-recomp/spu/jobmod_153e826b5ad3_e64E0/lightning.h",
   "infamous-recomp/spu/jobmod_153e826b5ad3_e64E0/mk_hand.py",
@@ -76,6 +78,7 @@ exclude = [
   "infamous-recomp/spu/jobmod_2e6aac472eee_eC2C0/skin.h",
   "infamous-recomp/spu/jobmod_42f77b31ebf2_e0080/native.h",
   "infamous-recomp/spu/jobmod_44377568bd76_e0080/native.h",
+  "infamous-recomp/spu/jobmod_44377568bd76_e0080/synth.h",
   "infamous-recomp/spu/jobmod_50f371dc382d_e3D90/lodx_v252.h",
   "infamous-recomp/spu/jobmod_50f371dc382d_e3D90/natgen_spec.py",
   "infamous-recomp/spu/jobmod_50f371dc382d_e3D90/native.h",
@@ -100,10 +103,14 @@ exclude = [
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/native.h",
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/pd.h",
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/procgen_spec.py",
+  "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/ranges.h",
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/sd.h",
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/sd_test.h",
   "infamous-recomp/spu/pm_wwsjob/loopgen_spec.py",
   "infamous-recomp/spu/pm_wwsjob/native.h",
+  "infamous-recomp/spu/pm_wwsjob/pm_check.h",
+  "infamous-recomp/spu/pm_wwsjob/pm_main.h",
+  "infamous-recomp/spu/pm_wwsjob/pm_sim.h",
   "infamous-recomp/spu/wwsplug/chain.h",
   "infamous-recomp/spu/wwsplug/native.h",
 ]
@@ -279,7 +286,7 @@ configure = ["{cmake}", "-S", "{port}", "-B", "{port}/build-install", "-G", "Nin
              "-DPORT_PPU_MEMLEAN=ALL",
              # PGO profile written by LLVM 19 (Visual Studio 2022's clang-cl). CMakeLists.txt probes the
              # compiler with it at configure time and builds without PGO if it cannot read the profile.
-             "-DPORT_PGO=USE", "-DPORT_PGO_PROFILE={installer}/pgo/performance-r12.profdata",
+             "-DPORT_PGO=USE", "-DPORT_PGO_PROFILE={installer}/pgo/performance-r15.profdata",
              "-DPORT_PGO_BASENAMES=ON",
              "-DPORT_LTO=ON", "-DPORT_SPU_MERGE=ON",
              "-DPORT_PPU_VR=ALL", "-DPORT_PPU_MEMLEAN_LIST={port}/tools/v300_mem_all.txt",
@@ -363,7 +370,7 @@ exclude = [
   "installer/launcher-preview.png",
 ]
 keep = [
-  "installer/pgo/performance-r12.profdata",
+  "installer/pgo/performance-r15.profdata",
   # Published for self-update: mapped to installer/infamous-installer.exe and inFamous.exe.
   "installer/bin/infamous-installer.exe", "installer/bin/infamous-launch.exe",
   # only the build files the tree needs ("**/CMakeLists.txt" also pulled in excluded folders that have one)
@@ -375,6 +382,8 @@ keep = [
   "infamous-recomp/spu/jobmod_50f371dc382d_e3D90/lodx_v233.h",
   # hand-written game code of the performance version
   "infamous-recomp/spu/hand8.h",
+  "infamous-recomp/spu/jobmod_0308a0f1346d_e4E10/native.h",
+  "infamous-recomp/spu/jobmod_0308a0f1346d_e4E10/ocean_tab.h",
   "infamous-recomp/spu/jobmod_153e826b5ad3_e64E0/hand.h",
   "infamous-recomp/spu/jobmod_153e826b5ad3_e64E0/lightning.h",
   "infamous-recomp/spu/jobmod_153e826b5ad3_e64E0/mk_hand.py",
@@ -390,6 +399,7 @@ keep = [
   "infamous-recomp/spu/jobmod_2e6aac472eee_eC2C0/skin.h",
   "infamous-recomp/spu/jobmod_42f77b31ebf2_e0080/native.h",
   "infamous-recomp/spu/jobmod_44377568bd76_e0080/native.h",
+  "infamous-recomp/spu/jobmod_44377568bd76_e0080/synth.h",
   "infamous-recomp/spu/jobmod_50f371dc382d_e3D90/lodx_v252.h",
   "infamous-recomp/spu/jobmod_50f371dc382d_e3D90/natgen_spec.py",
   "infamous-recomp/spu/jobmod_50f371dc382d_e3D90/native.h",
@@ -414,10 +424,14 @@ keep = [
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/native.h",
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/pd.h",
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/procgen_spec.py",
+  "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/ranges.h",
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/sd.h",
   "infamous-recomp/spu/jobmod_e8de8458194f_eDF40/sd_test.h",
   "infamous-recomp/spu/pm_wwsjob/loopgen_spec.py",
   "infamous-recomp/spu/pm_wwsjob/native.h",
+  "infamous-recomp/spu/pm_wwsjob/pm_check.h",
+  "infamous-recomp/spu/pm_wwsjob/pm_main.h",
+  "infamous-recomp/spu/pm_wwsjob/pm_sim.h",
   "infamous-recomp/spu/wwsplug/chain.h",
   "infamous-recomp/spu/wwsplug/native.h",
   "infamous-recomp/pso_list.txt",

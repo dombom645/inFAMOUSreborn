@@ -27,6 +27,7 @@
  * The loop and the writers are written by hand now, twice (items.h, draw.h: nat_hand_e8de_*, then items2.h, draw2.h:
  * nat_hand2_e8de_*); the versions before are the fallback.
  * INJECT 0x0001202C E8_FILL
+ * INJECT 0x0000F560 E8_RANGES
  * LOOPCALL 0x00005348 0x000063D8 0x00008140 0x00009838 0x0000B2C8 0x0000C2F8
  */
 #include "spu_native.h"
@@ -497,3 +498,4 @@ D4_INL void e8_fill(spu_context* ctx)
     ctx->gpr[3] = spu_ai(ctx->gpr[3], (int32_t)most);
 }
 #define E8_FILL(ctx) e8_fill(ctx)
+#include "ranges.h"

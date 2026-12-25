@@ -40,7 +40,17 @@ static void nat_8be4_4030(spu_context* ctx)
         const uint64_t mask = ((uint64_t)r23._u32[0] << 32) | r23._u32[1];
         uint32_t p = base + 0x18000u;
         const uint32_t cls = base + 0x20000u, dst = base + 0x18000u;
-        if (!(base & 1)) {          /* every halfword even: plain 2-byte moves */
+        if (!(base & 1) && base < 0x10000u && cnt <= 0x1555u && base + 0x20000u + cnt <= SPU_LS_SIZE) {
+            /* the usual case, nothing wraps: no branch in the loop. A triangle's slot never lies past the triangle itself
+             * and is either that very place or a whole triangle before it, so reading all of it first is the same copy */
+            uint8_t* const at = spu_rc_ls + dst; const uint8_t *q = at, *const c = spu_rc_ls + cls; size_t o = 0;
+            for (uint32_t i = 0; i != cnt; i++, q += 6) {
+                const uint32_t f = c[i]; uint32_t a; uint16_t b; memcpy(&a, q, 4); memcpy(&b, q + 4, 2);
+                memcpy(at + o, &a, 4); memcpy(at + o + 4, &b, 2);
+                o += 6u * (size_t)((mask >> (f & 63)) & (f < 64));
+            }
+            k = (uint32_t)(o / 2);
+        } else if (!(base & 1)) {   /* every halfword even: plain 2-byte moves */
             for (uint32_t i = 0; i != cnt; i++, p += 6) {
                 const uint32_t f = spu_rc_ls[(cls + i) & SPU_LS_MASK];
                 const uint32_t d = dst + 2 * k;
