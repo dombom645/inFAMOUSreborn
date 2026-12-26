@@ -2350,6 +2350,8 @@ static long long cp_qpc(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); re
  * a chunk reads: render/present/clear/frame split (the backend calls it), sync methods, the flip, the drain's end. */
 extern u32  rsx_cp_reserve(u32 bound, u32* idx);
 extern void rsx_cp_range_begin(u32 base, u32 bound);
+extern u32  rsx_cp_reserve_lists(u32 bound, u32 slack, u32* idx);
+extern void rsx_cp_range_lists(u32 idx);
 extern void rsx_cp_range_end(u32 idx);
 extern void rsx_cp_records_sync(void);
 extern void rsx_cp_set_wait(void (*fn)(void));
@@ -2410,7 +2412,7 @@ static DWORD WINAPI cp_worker(LPVOID p)
         const long long t1 = cp_qpc();
         rsx_cp_chunk_edge();
         if (__builtin_expect(j.fast == 2, 0)) wf_live(W, &j);
-        else { rsx_cp_range_begin(j.base, j.bound); if (j.fast) wf_decode(W->st, j.tgt); else cp_decode(W->st, j.tgt, 0); }
+        else { rsx_cp_range_begin(j.base, j.bound); rsx_cp_range_lists(j.ridx); if (j.fast) wf_decode(W->st, j.tgt); else cp_decode(W->st, j.tgt, 0); }
         rsx_cp_range_end(j.ridx);
         const long long t2 = cp_qpc();
         T->t_sync += t1 - t0; T->t_dec += t2 - t1; T->jobs++; T->cost_done += j.cost;
@@ -2623,7 +2625,7 @@ static int wf_chunk(rsx_state* wst, u32 tgt, u32 put)
     const int why = wf_take(tgt, put, &nw, &nd);
     if (why >= 0) { s_cpst_fb[why]++; return 0; }
     extern int rsx_walk_live(void); const int every = rsx_walk_live(), live = __builtin_expect(every > 0, 0) && s_cp_nchunk % (u32)every == 0;
-    const u32 bound = (nd + 2u) << live, base = rsx_cp_reserve(bound, &ridx);
+    const u32 bound = (nd + 2u) << live, base = live ? rsx_cp_reserve(bound, &ridx) : rsx_cp_reserve_lists(bound, s_wf_slack, &ridx);
     if (base == 0xFFFFFFFFu) { wf_undo(); s_cpst_noroom++; return 0; }
     const long long t1 = cp_qpc(); s_cpst_t_scan += t1 - t0;
     CpThr* const T = wf_pick();

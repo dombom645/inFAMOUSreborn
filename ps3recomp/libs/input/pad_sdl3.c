@@ -49,6 +49,7 @@ typedef struct {
     uint16_t rumble_sent;        /* small << 8 | large last sent */
     unsigned long long rumble_at;
     uint32_t led_sent;
+    int kind;                    /* PAD_KIND_* */
 } OpenPad;
 
 static int s_state = 0;                  /* 0 not started, 1 running, -1 off / failed */
@@ -94,6 +95,19 @@ static const char* type_name(SDL_GamepadType t)
     case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: return "Switch Pro";
     case SDL_GAMEPAD_TYPE_XBOX360: case SDL_GAMEPAD_TYPE_XBOXONE: return "Xbox";
     default: return "gamepad";
+    }
+}
+
+static int type_kind(SDL_GamepadType t)
+{
+    switch (t) {
+    case SDL_GAMEPAD_TYPE_PS3: return PAD_KIND_DS3;
+    case SDL_GAMEPAD_TYPE_PS4: return PAD_KIND_DS4;
+    case SDL_GAMEPAD_TYPE_PS5: return PAD_KIND_DS5;
+    case SDL_GAMEPAD_TYPE_XBOX360: return PAD_KIND_X360;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return PAD_KIND_SWPRO;
+    default: return PAD_KIND_XONE;   /* A B X Y: Steam Controller and most others */
     }
 }
 
@@ -210,7 +224,7 @@ static void rescan(void)
         if (!g) continue;
         OpenPad* o = &s_open[s_nopen++];
         memset(o, 0, sizeof *o);
-        o->gp = g; o->id = ids[k];
+        o->gp = g; o->id = ids[k]; o->kind = type_kind(p_SDL_GetGamepadType(g));
         p_SDL_SetGamepadPlayerIndex(g, s_nopen - 1);
         const SDL_JoystickConnectionState c = p_SDL_GetGamepadConnectionState(g);
         const char* name = p_SDL_GetGamepadName(g);
@@ -240,6 +254,7 @@ void pad_sdl3_update(void)
     for (int i = 0; i < s_nopen; i++) {
         OpenPad* o = &s_open[i];
         read_pad(o->gp, &snap[i]);
+        snap[i].kind = o->kind;
         /* PS3 motors hold their setting until the next SetActDirect; SDL rumble runs for a duration -> refresh it */
         const uint16_t r = s_rumble ? (uint16_t)s_rumble_req[i] : 0;
         if (r != o->rumble_sent || (r && now >= o->rumble_at)) {

@@ -1,6 +1,6 @@
 # infamous-installer
 
-Builds the inFamous (BCES00220) PC port from the player's **own** copy of the game. The game and its
+Builds the inFamous (BCES00220 or BCUS98119) PC port from the player's **own** copy of the game. The game and its
 data files are not in the repository; the patches quote parts of its translated code. The installer regenerates the
 game code from the player's dump, applies the port's patches, runs the performance passes, compiles it and writes a launcher.
 
@@ -17,7 +17,7 @@ cargo build --release
 
 You need:
 
-* **Your inFamous disc dump**: the folder that contains `PS3_GAME` (European release, BCES00220).
+* **Your inFamous disc dump**: the folder that contains `PS3_GAME` (European release, BCES00220, or US release, BCUS98119).
 * **Python 3.10+** from python.org, with "Add python.exe to PATH" ticked.
 * **Visual Studio 2022 Build Tools** with the *Desktop development with C++* workload and the
   *C++ Clang Compiler for Windows* component.
@@ -33,7 +33,7 @@ infamous-installer doctor          :: check the prerequisites only
 
 The installer runs these steps:
 
-1. It reads `PARAM.SFO` and refuses any game that isn't BCES00220.
+1. It reads `PARAM.SFO` and refuses any game that isn't one of the releases in `infamous.toml` (`[game]` and the `[[edition]]` tables).
 2. It decrypts `EBOOT.BIN` to `EBOOT.elf` with `rpcs3 --decrypt` if needed. You can also do this
    yourself in RPCS3 with *Utilities → Decrypt PS3 Binaries*.
 3. It checks the SHA-256 of `EBOOT.elf` against the version the port was made from.
@@ -86,6 +86,12 @@ One program, `src/bin/infamous-launch.rs`:
   **Mods** (`src/mods.rs`: finds, unpacks and switches picture mods; must name them exactly as `rsx_picmods.h` does),
   **Saves** (`src/saves.rs`: backups, restore, copy from another install) and **Updates** (update, repair, install
   somewhere else).
+
+Upscaling options whose kit is not in the build are marked "(download)" (`src/sdk.rs`). They open a
+question with the license text of NVIDIA or AMD; only **I agree** downloads the files, from a fixed commit of their own
+repositories, each checked against its git blob id. They land in `dlss-sdk` / `fsr-sdk`, and a repair run rebuilds the
+game with them. Never add those files to this repository or to the package. For a newer kit version, change the commit
+and the file table together.
 
 It finds the installed game in its own folder, or in the folder of the last install
 (`%LOCALAPPDATA%\inFamous PC\location.txt`). It never picks a git checkout by itself, and `update` refuses one, because

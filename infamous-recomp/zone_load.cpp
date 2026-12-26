@@ -17,6 +17,7 @@
  * new searches also run the original and compare. ZONE_STATS=1: numbers every 30 s.
  * The hooks are one-line calls in recompiled/ppu_recomp_000.cpp + _002.cpp (tools/zone_hooks.py puts them in). Their
  * names look like lifted functions so that ppu_regcache.py treats them as such; the answer comes back in r0. */
+#include "ps3emu/region_addr.h"
 #include "ppu_recomp.h"
 #include "../ps3recomp/include/ps3emu/ps3_lab.h"
 #include <cstdio>
@@ -287,7 +288,7 @@ void func_00217760_fast(ppu_context* ctx)
             const uint32_t n = g32(list + 4);
             if ((int32_t)g32(list + 0xC) < (int32_t)(n + 1)) {   /* grows exactly as the original's */
                 ctx->gpr[3] = list; ctx->gpr[4] = (uint64_t)(int64_t)(int32_t)(n + 1);
-                ctx->lr = 0x0021796C; func_004822A0(ctx); DRAIN_TRAMPOLINE(ctx);
+                ctx->lr = PGM(0x0021796C); func_004822A0(ctx); DRAIN_TRAMPOLINE(ctx);
             }
             vm_write32(list + 4, n + 1); vm_write32(g32(list) + n * 4, o);
         }
@@ -513,13 +514,13 @@ static void entry_lists(ppu_context* ctx, uint32_t z)
 {
     const uint32_t sp = (uint32_t)ctx->gpr[1], g = g32((uint32_t)ctx->gpr[2] - 0x7EC4), it = sp + 0xA0;
     vm_write32(sp + 0x74, g32(g - 0x8000));
-    ctx->gpr[3] = it; ctx->gpr[4] = z; ctx->gpr[5] = sp + 0x74; ctx->gpr[6] = 0; G(func_00197E60, 0x000A5FF4);
+    ctx->gpr[3] = it; ctx->gpr[4] = z; ctx->gpr[5] = sp + 0x74; ctx->gpr[6] = 0; G(func_00197E60, PGM(0x000A5FF4));
     for (;;) {
-        ctx->gpr[3] = it; ctx->gpr[4] = sp + 0x70; G(func_00197E98, 0x000A6004);
+        ctx->gpr[3] = it; ctx->gpr[4] = sp + 0x70; G(func_00197E98, PGM(0x000A6004));
         if (!(ctx->gpr[3] & 0xFF)) break;
         const uint32_t o = g32(sp + 0x70); if (!o) continue;
         const uint32_t t = g32(o); if (t <= 0x164 || t > 0x227) continue;
-        ctx->gpr[3] = o; G(func_0016E320, 0x000A603C);
+        ctx->gpr[3] = o; G(func_0016E320, PGM(0x000A603C));
     }
     const uint32_t list = z + 0x78; const int32_t n = (int32_t)g32(list + 4);
     if (n > 0x13) vm_write8(g32(g - 0x7FB0) + 0x38, 1);
@@ -535,7 +536,7 @@ static bool entry_on(ppu_context* ctx, uint64_t t0, bool all, size_t to)
         const uint32_t o = E.obj[E.on++];
         if (!o || vm_base[o + 0x5A]) continue;
         const uint64_t t = __rdtsc();
-        vcall(ctx, o, 0x10, 0x000A6004);
+        vcall(ctx, o, 0x10, PGM(0x000A6004));
         const double u = us_since(t); if (u > ES.one_on) ES.one_on = u;
         if (!all && E.on < to && (stress() || us_since(t0) > s_part_us)) return false;
     }
@@ -548,8 +549,8 @@ static bool entry_setup(ppu_context* ctx, uint64_t t0, bool all, size_t to)
         const uint32_t o = E.obj[E.i];
         if (!o || vm_base[o + 0x5A]) { E.i++; ES.gone++; continue; }
         const uint64_t t = __rdtsc();
-        ctx->gpr[3] = o; G(func_0016E628, 0x000A6100);
-        if (E.obj[E.i] == o) vcall(ctx, o, 0x1C, 0x000A6100);
+        ctx->gpr[3] = o; G(func_0016E628, PGM(0x000A6100));
+        if (E.obj[E.i] == o) vcall(ctx, o, 0x1C, PGM(0x000A6100));
         E.obj[E.i++] = 0;
         const double u = us_since(t); if (u > ES.one) ES.one = u;
         if (!all && E.i < to && (stress() || us_since(t0) > s_part_us)) return false;
@@ -581,29 +582,29 @@ static bool entry_scripted(ppu_context* ctx, uint64_t t0, bool all)
 static void entry_links(ppu_context* ctx, uint32_t z)
 {
     const uint32_t links = z + 0x88;
-    ctx->gpr[3] = z + 0x78; G(func_00482150, 0x000A6140);
+    ctx->gpr[3] = z + 0x78; G(func_00482150, PGM(0x000A6140));
     for (uint32_t i = 0; (int32_t)i < (int32_t)g32(links + 4); i++) {
         const uint32_t e = g32(links) + i * 8, a = g32(e + 4), b = g32(e);
         if (!a || !b) continue;
-        ctx->gpr[3] = a; ctx->gpr[4] = b; G(func_002180E8, 0x000A6190);
+        ctx->gpr[3] = a; ctx->gpr[4] = b; G(func_002180E8, PGM(0x000A6190));
     }
-    ctx->gpr[3] = links; G(func_004828E8, 0x000A61AC);
+    ctx->gpr[3] = links; G(func_004828E8, PGM(0x000A61AC));
 }
 extern "C" { volatile int g_tree_fix = 1; }
 static unsigned s_joined_late;   /* zones whose tree would have stayed unbuilt */
 static void entry_end(ppu_context* ctx, uint32_t z)
 {
     const uint32_t g = g32((uint32_t)ctx->gpr[2] - 0x7EC4);
-    ctx->gpr[4] = g32(z + 0xF0); ctx->gpr[3] = g32(g - 0x7F98); G(func_002501D0, 0x000A61BC);
+    ctx->gpr[4] = g32(z + 0xF0); ctx->gpr[3] = g32(g - 0x7F98); G(func_002501D0, PGM(0x000A61BC));
     /* The zone's search tree joins the list of trees. Its objects marked it "build me" in (b), and set the list's own mark
      * [manager + 8]; in the original nothing happens in between. Here a search between the parts has already cleared the
      * list's mark, with this tree not in the list yet: it stayed unbuilt, the whole block loaded but invisible, until any
      * object anywhere came or went (2026-12-22, cars in mid-air). So the list is marked again. MEMCMD treefix 0 = as before. */
     { const uint32_t tree = g32(z + 0xF0), M = g32(g - 0x7F98); if (tree && vm_base[tree + 0x94] && !vm_base[M + 8]) { s_joined_late++; static const bool off = [] { const char* e = getenv("TREE_FIX"); return e && *e == '0'; }(); if (g_tree_fix && !off) vm_base[M + 8] = 1; } }
-    ctx->gpr[3] = z; ctx->gpr[4] = 0x13; G(func_000A5520, 0x000A61CC);
+    ctx->gpr[3] = z; ctx->gpr[4] = 0x13; G(func_000A5520, PGM(0x000A61CC));
     for (uint32_t e = g32(SCOPE + 0x10), k = 0; e && k < 4096; e = g32(e + 0x18), k++) ES.events++;
-    ctx->gpr[3] = SCOPE; G(func_0006C988, 0x000A61D4);
-    ctx->gpr[3] = SCOPE; G(func_0006D280, 0x000A61E0);
+    ctx->gpr[3] = SCOPE; G(func_0006C988, PGM(0x000A61D4));
+    ctx->gpr[3] = SCOPE; G(func_0006D280, PGM(0x000A61E0));
 }
 /* Which objects may be waiting: one bit per address, 0 = surely not. zone_vwatch is asked for every object that the game
  * updates; looking through the ~300 waiting ones each time cost 2.7 ms in every frame with a waiting zone (2026-12-19).
@@ -701,7 +702,7 @@ static struct { uint32_t fn, lr; unsigned n; } W[512]; static int WN;
 bool zone_vwatch(ppu_context* ctx)
 {
     static const bool log = env1("ZONE_WATCH") != 0;
-    const uint32_t lr = (uint32_t)ctx->lr, fn = (uint32_t)ctx->ctr; const bool upd = lr == 0x00287530u;
+    const uint32_t lr = (uint32_t)ctx->lr, fn = (uint32_t)ctx->ctr; const bool upd = lr == PGM(0x00287530u);
     if ((!upd && !log) || ctx->thread_id != 1 || !E.zone || E.busy) return false;
     const uint32_t o = (uint32_t)ctx->gpr[3], wb = wbit(o); bool in = false;
     if (!(s_wbits[wb >> 6] >> (wb & 63) & 1)) return false;
@@ -787,7 +788,7 @@ void func_000DF220_pause(ppu_context* ctx)
         if (u > PS.part) PS.part = u;
         PS.pauses++; m.us += u; m.held = s_tick;
         if (spawn_log()) fprintf(stderr, "[SPAWN] script %08X pauses, frame %u, %.0f us; %u objects made so far, longest %.0f us\n", th, m.frames, u, MK.n, MK.max);
-        ctx->gpr[3] = th; ctx->gpr[4] = 2; G(func_000E2958, 0x000DF2A0);
+        ctx->gpr[3] = th; ctx->gpr[4] = 2; G(func_000E2958, PGM(0x000DF2A0));
         return;
     }
 }
@@ -829,7 +830,7 @@ void func_00248BF0_fast(ppu_context* ctx)
         const Later q = Q[i]; Q.erase(Q.begin() + i);
         const uint64_t t = __rdtsc(), lr = ctx->lr;
         ctx->gpr[1] -= 0x110; vm_write64(ctx->gpr[1], ctx->gpr[1] + 0x110);
-        ctx->gpr[3] = who; memcpy(&ctx->vr[2], q.pos, 16); G(func_00247668, 0x00249074);
+        ctx->gpr[3] = who; memcpy(&ctx->vr[2], q.pos, 16); G(func_00247668, PGM(0x00249074));
         ctx->gpr[1] += 0x110; ctx->lr = lr;
         const double u = us_since(t); PS.run++; PS.ran += u; if (u > PS.one) PS.one = u;
         if (spawn_log()) fprintf(stderr, "[SPAWN] tick %u: put-off creation by %08X, %.0f us, %u left\n", s_tick, who, u, (unsigned)Q.size());
@@ -926,7 +927,7 @@ static void block_log(void)
 }
 /* MEMCMD "tree <n>" (test): -2 lists the search trees, n >= 0 keeps the n-th empty, -1 lets go. A tree: 3 parts of 0x1C, +0x70 ptr, +0x74 objects {ptr, count}, +0x94 "build me again", +0x98 next, +0x9C prev. */
 extern "C" { volatile int g_tree_test = -1; }
-static uint32_t tree_manager(void) { return g32(g32(0x78BFC0 - 0x7EC4) - 0x7F98); }
+static uint32_t tree_manager(void) { return g32(g32(PGM(0x78BFC0) - 0x7EC4) - 0x7F98); }
 static void tree_test(void)
 {
     static int was = -1; const int v = g_tree_test; const uint32_t M = tree_manager(); if (!M) return;

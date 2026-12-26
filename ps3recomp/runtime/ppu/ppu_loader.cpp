@@ -20,6 +20,7 @@
 
 /* Hoisted: code below was added above the original include block, so these
  * have to be visible from here rather than 160 lines further down. */
+#include "ps3emu/region_addr.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3122,7 +3123,7 @@ static void ps3_indirect_call_v96(ppu_context* ctx)
                 s_icall_depth++;
                 if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
                 g_vcall_sp++;
-                if (__builtin_expect(s_itl_on, 0) && addr == 0x00274630u && ctx->thread_id == 1)   /* v123b: direct */
+                if (__builtin_expect(s_itl_on, 0) && addr == PGM(0x00274630u) && ctx->thread_id == 1)   /* v123b: direct */
                     itl_probe_274630(ctx);
                 fn(ctx);
                 while (g_trampoline_fn) {
@@ -3132,7 +3133,7 @@ static void ps3_indirect_call_v96(ppu_context* ctx)
                      * tail call; probe there, after the adjustment, with the r3 the gate sees. */
                     if (__builtin_expect(s_itl_on, 0) && ctx->thread_id == 1) {
                         static ppu_fn s_f274630 = nullptr; static int s_f_init = 0;
-                        if (!s_f_init) { s_f_init = 1; s_f274630 = ppu_lookup(0x00274630u); }
+                        if (!s_f_init) { s_f_init = 1; s_f274630 = ppu_lookup(PGM(0x00274630u)); }
                         if (s_f274630 && (void*)tf == (void*)s_f274630) itl_probe_274630(ctx);
                     }
                     tf(ctx);
@@ -3347,7 +3348,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
        * A probe, not a fix: pass the config the object already holds and see
        * whether the engine then binds a screen target and draws. Scoped to the
        * exact call (target + null arg) so nothing else can be affected. */
-      if (addr == 0x000DBD84u && (uint32_t)ctx->gpr[4] == 0 && vm_base) {
+      if (addr == PGM(0x000DBD84u) && (uint32_t)ctx->gpr[4] == 0 && vm_base) {
           static int _ff = -1;
           static uint32_t _fixed = 0;
           if (_ff < 0) { const char* e = getenv("FLOW_FORCE_RTCFG");

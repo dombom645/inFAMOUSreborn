@@ -33,8 +33,10 @@
 #include "api/include/ffx_api.h"
 #include "api/include/dx12/ffx_api_dx12.h"
 #include "upscalers/include/ffx_upscale.h"
+#ifdef PS3RECOMP_FFX_FG   /* frame generation: left out unless PS3RECOMP_FSR_FG=ON in CMake */
 #include "framegeneration/include/ffx_framegeneration.h"
 #include "framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+#endif
 #include <dxgi1_6.h>
 #endif
 #include "rsx_dlss.h"
@@ -148,6 +150,7 @@ PfnFfxQuery p_ffxQuery = nullptr;
 PfnFfxDispatch p_ffxDispatch = nullptr;
 PfnFfxConfigure p_ffxConfigure = nullptr;
 ffxContext s_ffx = nullptr;
+#ifdef PS3RECOMP_FFX_FG
 /* frame generation: AMD's swap chain proxy (wraps the port's swap chain) + the generation context */
 ffxContext s_fg_sc = nullptr, s_fg = nullptr;
 IDXGISwapChain4* s_fg_swap = nullptr;
@@ -157,6 +160,7 @@ int s_hudless_ok = 0;                       /* s_hudless holds this frame's HUD-
 uint64_t s_fg_frame = 0;
 float s_cam_pos[3] = {0, 0, 0};             /* the camera's position, summed from its per-frame moves */
 const char* s_fg_provider = "?";
+#endif
 
 /* amd_fidelityfx_loader_dx12.dll next to the exe, else in ..\\..\\fsr-sdk\\Kits\\FidelityFX\\signedbin (FSR_DLL_DIR overrides). That
  * folder also goes on the DLL search path: the loader loads the effect DLLs by name. */
@@ -446,6 +450,7 @@ ID3D12Resource* make_tex(DXGI_FORMAT fmt, uint32_t w, uint32_t h, D3D12_RESOURCE
 #define DLSS_HLSL_COMMON \
     "cbuffer K : register(b0) { float4 ic0, ic1, ic2, ic3; float4 pv0, pv1, pv2, pv3; float4 dims; float4 opt; float4 outd; };\n" \
     "Texture2D<float> pz : register(t4);\n" \
+    "Texture2D<float2> om : register(t5);\n" \
     /* relative distance error of a predicted last-frame depth zq against last frame's depth at pixel position pos, \
        best of the 2x2 texels around it (1 - z is proportional to 1 / distance here): .x its size (-1 = off-screen  \
        last frame), .y signed: > 0 = last frame had something nearer there (this point was hidden behind it) */ \
@@ -474,8 +479,9 @@ ID3D12Resource* make_tex(DXGI_FORMAT fmt, uint32_t w, uint32_t h, D3D12_RESOURCE
     /* the vector to use: the camera's, unless this point would have been in front of what last frame shows there  \
        (so it moved) while 'moved with the camera' (zero motion, same depth) fits -- the player character the camera \
        follows. Where last frame had something nearer in front, the point is newly visible and the camera's vector \
-       is right. .z: 0 camera (fits), 1 zero motion, 2 camera (nothing fits: animated/moving), 3 camera (newly visible) */ \
+       is right. .z: 0 camera (fits), 1 zero motion, 2 camera (nothing fits: animated/moving), 3 camera (newly visible), 4 the object's own (rsx_objmv.h) */ \
     "float3 pick(uint2 id, float z) {\n" \
+    "  if (opt.x > 0.5 && outd.z > 0.5) { float2 o = om.Load(int3(id, 0)); if (o.x < 16384.0) return float3(o, 4); }\n" \
     "  float4 r = reproj(id, z);\n" \
     "  if (r.w == 0) return float3(0, 0, 2);\n" \
     "  if (z >= 1.0 || opt.x < 1.5) return float3(r.xy, 0);\n" \
@@ -520,8 +526,8 @@ const char* kCSDbg =
     "  if (opt.y > 4.5) {\n"
     "    float z = dz[r];\n"
     "    if (z >= 1.0) { o[id.xy] = float4(0, 0, 0.4, 1); return; }\n"
-    "    const float3 cols[4] = { float3(0, 1, 0), float3(0, 0.8, 1), float3(1, 0, 0), float3(1, 0.6, 0) };\n"
-    "    float3 c = opt.x > 0.5 ? cols[(int)pick(r, z).z] : float3(1, 0, 1);\n"
+    "    const float3 cols[5] = { float3(0, 1, 0), float3(0, 0.8, 1), float3(1, 0, 0), float3(1, 0.6, 0), float3(1, 0, 1) };\n"
+    "    float3 c = opt.x > 0.5 ? cols[(int)pick(r, z).z] : float3(1, 1, 1);\n"
     "    float lum = dot(sc.Load(int3(r, 0)).rgb, float3(0.3, 0.5, 0.2));\n"
     "    o[id.xy] = float4(c * (0.35 + 0.65 * lum), 1);\n"
     "    return;\n"
@@ -606,14 +612,19 @@ int build_fsr1()
     if (!s_pso_rcas && FAILED(s_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&s_pso_rcas)))) return 0;
     return 1;
 }
+const UINT OM_SLOT = 15 + 7 * RSX_DLSS_OVL_MAX;
+ID3D12Resource *s_objmv = nullptr, *s_objmv_for = nullptr; int s_objmv_srv = 0;   /* this frame's; what the descriptor shows */
 int build_pipeline()
 {
     if (s_pso_mv && s_heap) return g.backend != 2 || build_fsr1();
-    /* root: [0] 44 constants b0, [1] SRV t0, [2] UAVs u0..u2, [3] SRVs t1..t4 */
+    /* root: [0] 44 constants b0, [1] SRV t0, [2] UAVs u0..u2, [3] SRVs t1..t4, [4] SRV t5 (moving objects) */
     D3D12_DESCRIPTOR_RANGE r0 = {}; r0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r0.NumDescriptors = 1;
     D3D12_DESCRIPTOR_RANGE r1 = {}; r1.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r1.NumDescriptors = 3;
     D3D12_DESCRIPTOR_RANGE r2 = {}; r2.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r2.NumDescriptors = 4; r2.BaseShaderRegister = 1;
-    D3D12_ROOT_PARAMETER p[4] = {};
+    D3D12_DESCRIPTOR_RANGE r3 = {}; r3.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r3.NumDescriptors = 1; r3.BaseShaderRegister = 5;
+    D3D12_ROOT_PARAMETER p[5] = {};
+    p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[4].DescriptorTable.NumDescriptorRanges = 1;
+    p[4].DescriptorTable.pDescriptorRanges = &r3; p[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; p[0].Constants.Num32BitValues = 44;
     p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[1].DescriptorTable.NumDescriptorRanges = 1;
@@ -622,7 +633,7 @@ int build_pipeline()
     p[2].DescriptorTable.pDescriptorRanges = &r1; p[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[3].DescriptorTable.NumDescriptorRanges = 1;
     p[3].DescriptorTable.pDescriptorRanges = &r2; p[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    D3D12_ROOT_SIGNATURE_DESC rsd = {}; rsd.NumParameters = 4; rsd.pParameters = p;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {}; rsd.NumParameters = 5; rsd.pParameters = p;
     D3D12_STATIC_SAMPLER_DESC ss = {};   /* s0: linear, clamp (FSR 1.0's gathers) */
     ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     ss.MaxLOD = D3D12_FLOAT32_MAX; ss.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER; ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -652,7 +663,7 @@ int build_pipeline()
         if (FAILED(hr)) return 0;
     }
     if (g.backend == 2 && !build_fsr1()) return 0;
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 15 + 7 * RSX_DLSS_OVL_MAX;   /* 8.. FSR 1.0, 15.. overlays */
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = OM_SLOT + 1;   /* 8.. FSR 1.0, 15.. overlays, then the moving objects */
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(s_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s_heap)))) return 0;
     s_heap_inc = s_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1215,6 +1226,7 @@ void bind_compute(ID3D12GraphicsCommandList* cl, const float* k)
     cl->SetComputeRootDescriptorTable(1, g0);
     cl->SetComputeRootDescriptorTable(2, g1);
     cl->SetComputeRootDescriptorTable(3, g4);
+    g0.ptr += OM_SLOT * (UINT64)s_heap_inc; cl->SetComputeRootDescriptorTable(4, g0);
 }
 
 void out_to_backbuffer(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
@@ -1280,6 +1292,19 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     s_zsnap = 0;
     ID3D12Resource* const zs = s_zcopy;
     if (!build_pipeline() || !ensure_resources()) { fail("DLSS resources", 0); return 0; }
+    ID3D12Resource* const omv = s_objmv; s_objmv = nullptr;
+    if (!s_objmv_srv || (omv && s_objmv_for != omv)) {   /* the buffer is made anew only with the render size: rarely */
+        if (s_objmv_srv) rsx_late_wait();
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.Format = DXGI_FORMAT_R16G16_FLOAT; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
+        D3D12_CPU_DESCRIPTOR_HANDLE c = s_heap->GetCPUDescriptorHandleForHeapStart(); c.ptr += OM_SLOT * (SIZE_T)s_heap_inc;
+        s_dev->CreateShaderResourceView(omv, &sv, c); s_objmv_srv = 1;
+        /* held while the descriptor shows it: a new buffer otherwise gets the address of the old one (every time, measured) and passes
+         * for it, and the GPU reads freed memory: hang on a live switch to DLSS Quality, 2026-12-26 */
+        if (omv) omv->AddRef();
+        if (s_objmv_for) s_objmv_for->Release();
+        s_objmv_for = omv;
+    }
     if (!create_feature(cl)) return 0;
 
     /* 1. colour: the pre-HUD scene (taken right after the composite) + the finished frame for the HUD merge; without
@@ -1359,7 +1384,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     }
     k[32] = (float)w; k[33] = (float)h; k[34] = s_exec.jx; k[35] = s_exec.jy;
     k[36] = mv_on ? (g.mvfix ? 2.0f : 1.0f) : 0.0f; k[37] = (float)g.debug_mv; k[38] = s_prev_jx; k[39] = s_prev_jy;
-    k[40] = (float)ow; k[41] = (float)oh;
+    k[40] = (float)ow; k[41] = (float)oh; k[42] = omv ? 1.0f : 0.0f;
     barrier(cl, s_pdz, s_pdz_st, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);   /* last frame's depth */
     bind_compute(cl, k);
     cl->SetPipelineState(s_pso_mv);
@@ -1424,7 +1449,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
         }
     }
 #endif
-#ifdef PS3RECOMP_FFX
+#ifdef PS3RECOMP_FFX_FG
     s_hudless_ok = 0;
     if (s_fg && merge) {   /* frame generation: the upscaled image before the HUD, so it can keep the HUD undistorted */
         if (!s_hudless) {
@@ -1480,7 +1505,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
 }
 } // namespace
 
-#ifdef PS3RECOMP_FFX
+#ifdef PS3RECOMP_FFX_FG
 namespace {
 ffxReturnCode_t fg_dispatch(ffxDispatchDescFrameGeneration* params, void* ctx)
 {
@@ -1547,7 +1572,7 @@ void fg_frame(ID3D12GraphicsCommandList* cl, int ran)
 extern "C" int rsx_dlss_wrap_swapchain(void** swap3, ID3D12CommandQueue* queue)
 {
     cfg_load();
-#ifdef PS3RECOMP_FFX
+#ifdef PS3RECOMP_FFX_FG
     if (!g.fg) return 0;
     if (!rsx_dlss_active()) { fprintf(stderr, "[FSR] frame generation needs DLSS or FSR on (their depth and motion vectors) -- off%c", 10); return 0; }
     if (!swap3 || !*swap3 || !queue || !ffx_load()) return 0;
@@ -1600,7 +1625,7 @@ extern "C" int rsx_dlss_wrap_swapchain(void** swap3, ID3D12CommandQueue* queue)
     return 1;
 #else
     (void)swap3; (void)queue;
-    if (g.fg) fprintf(stderr, "[FSR] FSR_FG=1, but this build has no AMD FSR (no fsr-sdk folder at build time) -- off%c", 10);
+    if (g.fg) fprintf(stderr, "[FSR] FSR_FG=1, but frame generation is not part of this build -- off%c", 10);
     return 0;
 #endif
 }
@@ -1622,7 +1647,7 @@ extern "C" void rsx_dlss_frame_end(ID3D12GraphicsCommandList* cl, ID3D12Resource
     const int ran = dlss_frame(cl, bb);
     if (!ran && upscaling()) upscale_fallback(cl, bb);   /* the backbuffer always gets the frame */
     s_fsnap = 0;
-#ifdef PS3RECOMP_FFX
+#ifdef PS3RECOMP_FFX_FG
     fg_frame(cl, ran);
 #endif
 }
@@ -1630,14 +1655,37 @@ extern "C" void rsx_dlss_frame_end(ID3D12GraphicsCommandList* cl, ID3D12Resource
 /* A live change of the upscaler or of the sizes (see rsx_dlss.h). */
 extern "C" int rsx_dlss_fg_on(void)
 {
-#ifdef PS3RECOMP_FFX
+#ifdef PS3RECOMP_FFX_FG
     return s_fg_swap != nullptr;
 #else
     return 0;
 #endif
 }
+extern "C" int rsx_dlss_objmv_state(float* cam, float* prev, float* delta, float* sj)
+{
+    memcpy(cam, s_exec.cam, 64); memcpy(prev, s_prev_cam, 64); memcpy(delta, s_exec.delta, 12);
+    sj[0] = (float)s_render_w; sj[1] = (float)s_render_h; sj[2] = s_exec.jx; sj[3] = s_exec.jy;
+    if (!rsx_dlss_active() || g.backend == 2 || !g.mv || !s_exec.cam_valid) return 0;
+    return s_exec.delta_valid && s_prev_cam_valid && s_hist_ok && s_zsnap && s_zcopy ? 3 : 1;
+}
+extern "C" int rsx_dlss_objmv_inverse(const float* m, double* o)
+{
+    float f[16]; if (!invert4(m, f)) return 0;
+    for (int i = 0; i < 16; i++) o[i] = f[i];
+    return 1;
+}
+extern "C" ID3D12Resource* rsx_dlss_objmv_depth(ID3D12GraphicsCommandList* cl)
+{
+    if (!s_zcopy || s_zc_w != s_render_w || s_zc_h != s_render_h) return nullptr;
+    barrier(cl, s_zcopy, s_zcopy_st, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    return s_zcopy;
+}
+extern "C" void rsx_dlss_objmv_set(ID3D12Resource* mv) { s_objmv = mv; }
+extern "C" int rsx_dlss_jitter_on(void) { return rsx_dlss_hooks_on() && g.jitter; }
+
 extern "C" void rsx_dlss_reload(void)
 {
+    s_objmv = nullptr;
 #ifdef PS3RECOMP_NGX
     if (s_feature) { NVSDK_NGX_D3D12_ReleaseFeature(s_feature); s_feature = nullptr; }
 #endif

@@ -1,3 +1,4 @@
+#include "ps3emu/region_addr.h"
 /* Included by main_native.cpp only: what the main thread does for each character and other moving object once per frame, written by hand.
  *
  * func_00026970(M): the blend tree of an animated object. M +618 = its running clips, a list (+8 next, +C previous); a clip slot: +0 owner,
@@ -38,7 +39,7 @@ struct Tree {
     bool begin()   /* func_004013C0 */
     {
         const uint32_t a0 = rd32(rd32(L - 0x7FFC)), vt = rd32(a0), S = rd32(rd32(L - 0x8000)); A = a0; n = -1; slow = false;
-        if (rd32(rd32(vt + 8)) == 0x3FF4E8 && rd32(rd32(vt + 0x10)) == 0x3FED18 && rd32(rd32(rd32(S) + 8)) == 0x4FCC00) {
+        if (rd32(rd32(vt + 8)) == PGM(0x3FF4E8) && rd32(rd32(vt + 0x10)) == PGM(0x3FED18) && rd32(rd32(rd32(S) + 8)) == PGM(0x4FCC00)) {
             const bool l = anim_arena_in(); const uint32_t F = rd32(A + 0x20), h7 = rd32(A + 0x48), h8 = rd32(A + 0x4C), sz = rd32(S - 4 + 0x50); bool ok = (F & 0x18) == 0x18 && h7 && h8 && S - 4 == A && sz < rd32(h8 + 8);
             if (ok) { cw32(A + 0x20, F & ~0x18u); cw32(A + 0x60, 0); cw32(A + 0x5C, 0); b = rd32(h7 + 0xC); arr = rd32(h8 + 0xC); cap = sz >> 2; }
             if (l) anim_arena_out(); if (ok) { cw32(b + 8, arr); cw32(b + 4, cap); return true; }

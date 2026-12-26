@@ -1,3 +1,4 @@
+#include "ps3emu/region_addr.h"
 /* Included by main_native.cpp only. The setup of particle systems and small drawn effects, written by hand, same results bit for bit.
  * 002CF5C8: one job for the SPUs: checks its {size, address, flags} list, writes the list of input pieces, the job's commands and its parameter block, and puts it in the queue.
  * 002235C0: the particle job of one block of sparks (the original collects its list in a shared scratch heap behind a lock; here it is on our own stack).
@@ -31,7 +32,7 @@ uint32_t fx_alloc(ppu_context* c, uint32_t heap, uint32_t size, uint32_t align)
 {
     if (!size) return 0;
     const uint32_t vt = rd32(heap);
-    if (rd32(rd32(vt)) == 0x361A30 && rd32(rd32(vt + 0xC)) == 0x362680) {
+    if (rd32(rd32(vt)) == PGM(0x361A30) && rd32(rd32(vt + 0xC)) == PGM(0x362680)) {
         const uint32_t i = rd32(heap + 0x1C);
         if ((int32_t)rd32(heap + 0x10) > (int32_t)i) { const uint32_t p = rd32(heap + 0xC) + i * 12, at = (rd32(p + 8) + align - 1) & (0u - align); if (rd32(p + 4) >= at + size) { vm_write32(p + 8, at + size); return at; } }
     }
@@ -77,7 +78,7 @@ bool fx_job(ppu_context* c, uint32_t out, uint32_t D, uint32_t kind, const FxEnt
     std::atomic_thread_fence(std::memory_order_acq_rel);
     const uint32_t num = rd32(q + 0x28); vm_write32(q + 0x28, num + 1); vm_write64(rd32(q + 0x20) + num * 8, (uint64_t)((at - J) & 0xFFF) << 48 | 1ull << 32 | J);
     std::atomic_thread_fence(std::memory_order_acq_rel);
-    if (after == -1) { JFrame f(c, 0x70); c->gpr[5] = rd32(D + 0xC); c->gpr[3] = rd32(q + 4); c->gpr[4] = rd32(q + 8); func_0055C74C(c); drain(c); c->gpr[2] = 0x0078BFC0ULL; }
+    if (after == -1) { JFrame f(c, 0x70); c->gpr[5] = rd32(D + 0xC); c->gpr[3] = rd32(q + 4); c->gpr[4] = rd32(q + 8); func_0055C74C(c); drain(c); c->gpr[2] = PGM(0x0078BFC0ULL); }
     vm_write16(out, (uint16_t)(num + 1)); vm_write32(out + 4, q); vm_write32(out + 8, rd32(D + 0x5C)); return true;
 }
 /* the particle job: V the effect's shapes, n the block of sparks, look = extra shape or 0, col = colour table or 0 with ca, cb its two parts, old = chain of lists to read, in / buf: last frame's and the new vertices */

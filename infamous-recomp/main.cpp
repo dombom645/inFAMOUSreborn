@@ -203,7 +203,11 @@ static DWORD WINAPI frame_clock(LPVOID)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
     const char* title = getenv("PS3_TITLE");
+#ifdef PORT_REGION_US
+    if (!title || !*title) title = "inFamous (BCUS98119)";
+#else
     if (!title || !*title) title = "inFamous (BCES00220)";
+#endif
 
     int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
@@ -555,6 +559,10 @@ static const char* find_default_elf(const char* argv0)
     if (fslash > slash) slash = fslash;
     if (slash) *slash = 0; else strcpy(dir, ".");
     static const char* rel[] = {
+#ifdef PORT_REGION_US
+        "/../../Infamous (USA)/PS3_GAME/USRDIR/EBOOT.elf",
+        "/../Infamous (USA)/PS3_GAME/USRDIR/EBOOT.elf",
+#endif
         "/../../Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf",
         "/../Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf",
     };
@@ -582,7 +590,7 @@ static void load_settings_ini(void)
     const char* sf = getenv("SETTINGS_FILE");   /* benches: their own settings, never the player's */
     FILE* f = fopen(sf && *sf ? sf : "settings.ini", "r");
     if (!f) return;
-    static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "UI_FPS_CAP", "KBM_GLYPHS", "PAD_MOUSE_SPEED",
+    static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "BACK_BUFFERS", "UI_FPS_CAP", "KBM_GLYPHS", "PAD_MOUSE_SPEED",
                                   "RES_SCALE", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
                                   "UPSCALER", "FSR_FG", "PS3_LANG", "CUTSCENE_SKIP", "SKIP_INTRO",
                                   "SHADOW_RES", "SHADOW_DIST", "DIST_BLUR", "LOD_CLASS_SCALE", "LOD_SHADOW_ORIG",
@@ -591,7 +599,7 @@ static void load_settings_ini(void)
     while (fgets(line, sizeof line, f)) {
         char* eq = strchr(line, '='); if (!eq || line[0] == ';' || line[0] == '#') continue;
         *eq = 0; char* v = eq + 1; v[strcspn(v, "\r\n")] = 0;
-        if (!strncmp(line, "MOD_", 4)) { _putenv_s(line, v); n++; continue; }   /* local: the Mods tab, a row per picture mod */
+        if (!strncmp(line, "MOD_", 4) || !strncmp(line, "PAD_DZ_", 7) || !strcmp(line, "PAD_PORT_DZ") || !strcmp(line, "PAD_CAM_ACCEL") || !strcmp(line, "PAD_ICONS") || !strcmp(line, "PAD_CROSS")) { _putenv_s(line, v); n++; continue; }   /* local: the Mods tab, a row per picture mod; the Controls tab (the stick rows were saved but not read) */
         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
             if (!strcmp(line, keys[i])) { _putenv_s(line, v); n++; break; }
     }

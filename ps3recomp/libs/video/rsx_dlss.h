@@ -37,7 +37,7 @@
  *      output size (never below 720p), then enlarges and sharpens the finished frame. Uses no earlier frame, so
  *      nothing can smear; it is not anti-aliasing. Built in (third_party/ffx_fsr1), no SDK. FSR1_SHARPNESS=<0..2>
  *      stops, 0 = sharpest (default 0.2).
- *      FSR_FG=1 AMD FSR frame generation (with DLSS or FSR upscaling on): the swap chain is wrapped in AMD's proxy,
+ *      FSR_FG=1 (only in a build with PS3RECOMP_FSR_FG=ON) AMD FSR frame generation (with DLSS or FSR upscaling on): the swap chain is wrapped in AMD's proxy,
  *      which presents a generated frame between every two real ones; off on menus, loading screens and videos.
  *      FSR_DLL_DIR=<dir> where amd_fidelityfx_loader_dx12.dll is (default: next to the exe, then
  *      ..\..\fsr-sdk\Kits\FidelityFX\signedbin).
@@ -107,6 +107,7 @@ void  rsx_dlss_note_many(uint32_t n, uint32_t last_index, uint32_t zeta_off);   
 /* render_frame: the batch just handed to the render thread; present = it ends with a Present. */
 void  rsx_dlss_handoff(int present);
 int   rsx_dlss_hooks_on(void);   /* v243K: DLSS / FSR / probe configured (per-draw hooks needed) */
+int  rsx_dlss_jitter_on(void);   /* the picture is moved by parts of a pixel each frame */
 uint32_t rsx_dlss_exec_zeta(void);   /* main depth surface (guest offset) of the batch being executed */
 /* Replay: index of the batch's last main-scene draw (0xFFFFFFFF = none). Right after it the scene depth is complete;
  * the game clears it later in the frame (its HUD draws with depth), so the backend hands it over there. */
@@ -129,6 +130,15 @@ void  rsx_dlss_capture_color(struct ID3D12GraphicsCommandList* cl, struct ID3D12
 /* Upscaling, at present time: the finished display buffer (render size, in COPY_SOURCE) in place of the copy to the
  * backbuffer. */
 void  rsx_dlss_capture_finished(struct ID3D12GraphicsCommandList* cl, struct ID3D12Resource* display);
+
+/* Moving objects (rsx_objmv.h), render thread, before rsx_dlss_frame_end. state: this frame's camera and the last one's (by
+ * rows, D3D depth), the camera's movement, render size and jitter in pixels; bit 0 = this frame's camera is known, bit 1 = the
+ * motion since the last frame too. inverse: of a 4x4. depth: the scene's depth, ready to be bound (DEPTH_WRITE). set: the
+ * buffer with the objects' motion (R16G16_FLOAT, render size, 32768 = no object there), NULL = none this frame. */
+int   rsx_dlss_objmv_state(float* cam, float* prev, float* delta, float* size_jitter);
+int   rsx_dlss_objmv_inverse(const float* m, double* o);
+struct ID3D12Resource* rsx_dlss_objmv_depth(struct ID3D12GraphicsCommandList* cl);
+void  rsx_dlss_objmv_set(struct ID3D12Resource* mv);
 
 /* End of a presented frame on the render thread: back buffer in RENDER_TARGET state (restored on return);
  * zeta = the scene depth surface (R24G8_TYPELESS) in zeta_state (restored on return), or NULL. */

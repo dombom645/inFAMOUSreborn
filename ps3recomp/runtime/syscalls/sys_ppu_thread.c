@@ -2,6 +2,7 @@
  * ps3recomp - PPU thread management syscalls (implementation)
  */
 
+#include "ps3emu/region_addr.h"
 #include <setjmp.h>
 
 /* sys_ppu_thread_exit never returns on hardware. Returning CELL_OK to the
@@ -761,7 +762,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
       if (pc_on < 0) pc_on = getenv("PS1_R3000_PC") ? 1 : 0;
       if (pc_on) {
           const uint32_t lr = (uint32_t)ctx->lr;
-          if (lr >= 0x001066A8u && lr < 0x00108348u) {
+          if (lr >= PGM(0x001066A8u) && lr < PGM(0x00108348u)) {
               /* Bucket by 4 KB so a tight loop shows as one hot bucket rather
                * than a smear, and report the top few periodically. */
               /* 64-byte buckets, not 4 KB: 4 KB was enough to see the PS1
@@ -784,8 +785,8 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                * exactly the question. */
               { extern uint32_t vm_read32(uint64_t);
                 static uint32_t st_or, mk_or, sr_or, cs_or, ln_or;
-                st_or |= vm_read32(0x0076C080u + 0x688u);
-                mk_or |= vm_read32(0x0076C080u + 0x68Cu);
+                st_or |= vm_read32(PGM(0x0076C080u) + 0x688u);
+                mk_or |= vm_read32(PGM(0x0076C080u) + 0x68Cu);
                 /* Cop0 SR (+0xB0) and CAUSE (+0xB4), plus the PS1 IRQ line flag
                  * (+0x694) -- all read out of func_001063AC, which is the
                  * registered write handler for 0x1F801070 and the ONLY place
@@ -798,9 +799,9 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                  * The mechanism is present and correct, so whether the
                  * interrupt can ever be TAKEN comes down to SR: bit 0 (IEc)
                  * and bit 10 (IM2, 0x400) both have to be set. */
-                sr_or |= vm_read32(0x0076C080u + 0x0B0u);
-                cs_or |= vm_read32(0x0076C080u + 0x0B4u);
-                ln_or |= vm_read32(0x0076C080u + 0x694u);
+                sr_or |= vm_read32(PGM(0x0076C080u) + 0x0B0u);
+                cs_or |= vm_read32(PGM(0x0076C080u) + 0x0B4u);
+                ln_or |= vm_read32(PGM(0x0076C080u) + 0x694u);
                 g_ps1_istat_or = st_or; g_ps1_imask_or = mk_or;
                 g_ps1_sr_or = sr_or; g_ps1_cause_or = cs_or; g_ps1_line_or = ln_or;
                 /* Latch the CD poll loop's own R3000 registers, but ONLY on a
@@ -870,7 +871,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                        * one said: r10 comes from +0xC and is dereferenced as
                        * the OPD at 0x106040/0x10604C, and +0xC is what gets
                        * zeroed once the node fires. */
-                      { const uint32_t st = 0x0076C080u, sent = st + 0x540u;
+                      { const uint32_t st = PGM(0x0076C080u), sent = st + 0x540u;
                         uint32_t n = vm_read32(sent);
                         fprintf(stderr, "[evring] total=%u sent{due=%u next=%08X"
                                         " prev=%08X}",
@@ -905,7 +906,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                   if (lw && (pc & ~0xFFu) == (lwb & ~0xFFu)) {
                       static unsigned long ln;
                       static uint32_t seen_a0[8], seen_a1[8]; static int n0, n1;
-                      const uint32_t sb = 0x0076C080u;
+                      const uint32_t sb = PGM(0x0076C080u);
                       const uint32_t a0 = vm_read32(sb + 4u * 4u);
                       const uint32_t a1 = vm_read32(sb + 5u * 4u);
                       const uint32_t a3 = vm_read32(sb + 7u * 4u);
@@ -922,7 +923,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                       }
                   } }
                 if (pc >= 0xBFC5361Cu && pc <= 0xBFC538B0u) {
-                    const uint32_t sb = 0x0076C080u;
+                    const uint32_t sb = PGM(0x0076C080u);
                     g_cdl_hits++;
                     g_cdl_v0 = vm_read32(sb + 0x08u);
                     g_cdl_s0 = vm_read32(sb + 0x40u);
@@ -1093,7 +1094,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                         fprintf(stderr, "[r3000reg]");
                         for (int q = 1; q < 32; q++)
                             fprintf(stderr, " %s=%08X", rn[q],
-                                    vm_read32(0x0076C080u + (uint32_t)q * 4u));
+                                    vm_read32(PGM(0x0076C080u) + (uint32_t)q * 4u));
                         fprintf(stderr, "\n"); } } }
                   for (int q = 0; q < NB; q++) { cnt[q] = 0; key[q] = 0; }
               }

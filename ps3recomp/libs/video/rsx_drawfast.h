@@ -248,7 +248,9 @@ static void wf_consts_rec(BackendCtx* bc, WfCtx* W, const rsx_state* st, D3D12Dr
     for (u32 k = 0; k < W->nrun; k++) wf_wc_copy(dst + (size_t)W->run[k].a * 16u, (const char*)st->vertex_constants[W->run[k].a], (size_t)W->run[k].n * 16u);
     wf_wc_copy(dst + RSX_MAX_VERTEX_CONSTANTS * 16, (const char*)W->epi, 32);
 #ifdef PS3RECOMP_DLSS
-    if (W->note) rsx_dlss_note_scene_draw(ve->cuse, (const float*)st->vertex_constants, W->vsh, dr->fp_addr, vc, W->zs, W->zo);
+    if (W->vsh == WATER_VS) water_jitter(st, dr, dst, W->dlq);
+    if (W->note) { rsx_dlss_note_scene_draw(ve->cuse, (const float*)st->vertex_constants, W->vsh, dr->fp_addr, vc, W->zs, W->zo);
+        if (dr->vb_chunk != PD_CHUNK_ID) om_note(ve, (const float (*)[4])st->vertex_constants, dr, slot); }
 #endif
 }
 /* indices [first, first + n) = L; 0 = nothing done, the old code takes it */

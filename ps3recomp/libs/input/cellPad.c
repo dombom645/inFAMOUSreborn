@@ -10,6 +10,7 @@
  * Define PS3RECOMP_PAD_USE_SDL2 to force SDL2 backend on Windows.
  */
 
+#include "ps3emu/region_addr.h"
 #include <time.h>
 #include "cellPad.h"
 #include <stdio.h>
@@ -209,6 +210,11 @@ static void pad_note_device(int kbm)
         static int n = 0; if ((n < 40 && n++ < 40)) { printf("[cellPad] v193 input device -> %s (button prompts follow)\n", kbm ? "keyboard/mouse" : "controller"); fflush(stdout); }
     }
 }
+#if PAD_BACKEND_XINPUT
+#include "pad_kind.h"   /* local: which controller, for the button icons */
+#else
+volatile int g_input_pad_kind = 0;
+#endif
 volatile int g_pad_mouse_captured = 0;   /* read by the D3D12 window proc (WM_SETCURSOR) */
 /* v153 RAW MOUSE: the D3D12 window registers for WM_INPUT and adds the device's raw counts here (no Windows
  * pointer acceleration, no counts lost between GetCursorPos and SetCursorPos, no clamping at the screen edge
@@ -362,7 +368,7 @@ void ps3_pad_mouse_inject(u32 ctrl)
     { static int s_md = -1; static unsigned long long s_mt = 0; static int s_n = 0; static int s_inv_prev = -1;
       if (s_md < 0) s_md = pad_envi("PAD_MOUSE_DIAG", 1);
       if (s_md) {
-          const u32 pool = vm_read32(0x0078BFC0u - 0x7DC0u), g = pool ? vm_read32(pool - 0x7FB4u) : 0;
+          const u32 pool = vm_read32(PGM(0x0078BFC0u) - 0x7DC0u), g = pool ? vm_read32(pool - 0x7FB4u) : 0;
           const int inv = g ? (int)((vm_read8(g + 0xB0) ? 1 : 0) | (vm_read8(g + 0xB1) ? 2 : 0)) : -1;
           union { u32 u; float f; } px, py; px.u = vm_read32(ctrl + 0x10); py.u = vm_read32(ctrl + 0x14);
           const unsigned long long now = GetTickCount64();
@@ -415,12 +421,16 @@ int ps3_pad_game_dz(uint32_t site, double m, double* out)
 {
     static int cl = -2, cr = -2;
     int pct;
-    if (site == 0x153968u) pct = pad_set_pct(&g_ui_pad_dz_r, "PAD_DZ_RIGHT", 35, &cr);
-    else if (site == 0x15390Cu) pct = pad_set_pct(&g_ui_pad_dz_l, "PAD_DZ_LEFT", 35, &cl);
+    if (site == PGM(0x153968u)) pct = pad_set_pct(&g_ui_pad_dz_r, "PAD_DZ_RIGHT", 35, &cr);
+    else if (site == PGM(0x15390Cu)) pct = pad_set_pct(&g_ui_pad_dz_l, "PAD_DZ_LEFT", 35, &cl);
     else return 0;
-    if (site == 0x153968u && m > (pct >= 100 ? 2.0 : pct * 0.01)) s_rstick_active_ms = GetTickCount64();
+    /* A centred stick (128 of 255) reads as 0.004 per axis, never 0. The game's 35 % swallowed that; with 0 % an untouched right stick
+     * counted as steering all the time: the camera never went back to its own mode and, on letting go of aim, froze at the angle it
+     * had in the middle of the way back (a jerk). So the first step beside the centre is still zero. */
+    const int rest = m < 0.012;
+    if (site == PGM(0x153968u) && !rest && m > (pct >= 100 ? 2.0 : pct * 0.01)) s_rstick_active_ms = GetTickCount64();
     if (pct == 35) return 0;                                   /* the game's own code */
-    if (pct >= 100) { *out = -1.0; return 1; }                 /* clamped to 0 by the game */
+    if (pct >= 100 || rest) { *out = -1.0; return 1; }         /* clamped to 0 by the game */
     const float d = (float)pct * 0.01f, f = d < 0.85f ? 0.85f : 1.0f;
     *out = (double)(float)(((float)m - d) / (f - d) * 0.5f);
     return 1;
@@ -436,7 +446,7 @@ static float pad_cam_accel_set(void)
  * skips that (tools/pad_hooks.py makes the decayed value negative, so the new one wins). */
 int ps3_pad_no_decay(uint32_t site)
 {
-    return site == 0x153968u && pad_cam_accel_set() == 0.0f;
+    return site == PGM(0x153968u) && pad_cam_accel_set() == 0.0f;
 }
 /* only while the right stick turns the camera (as the mouse's v153): the game's own camera moves (turning back
  * behind Cole, scripted turns) keep their acceleration */
@@ -805,6 +815,7 @@ static void pad_poll_xinput(void)
         /* v193: controller activity -> controller prompts (sticks past ~37 %, so drift does not flip it) */
         { const int st = (gp->sThumbLX > 12000 || gp->sThumbLX < -12000 || gp->sThumbLY > 12000 || gp->sThumbLY < -12000 ||
                           gp->sThumbRX > 12000 || gp->sThumbRX < -12000 || gp->sThumbRY > 12000 || gp->sThumbRY < -12000);
+          s_xi_act[i] = btns || st;
           if (btns || st) pad_note_device(0);
           else if (g_input_kbm < 0) pad_note_device(0); }
 
@@ -1072,6 +1083,16 @@ static void pad_poll_backend_do(void)
 #endif
 #if PAD_BACKEND_XINPUT
     pad_poll_xinput();
+    {   /* local: which controller is in use (pad_kind.h) */
+        int xc[4], xa[4], sk[PAD_MAX_HOST_PORTS] = { 0 }, sa[PAD_MAX_HOST_PORTS] = { 0 }, ns = 0; u16 xb[4], sb[PAD_MAX_HOST_PORTS] = { 0 };
+        for (int i = 0; i < 4; i++) { xc[i] = i < PAD_MAX_HOST_PORTS && s_host_state[i].connected; xa[i] = xc[i] && s_xi_act[i]; xb[i] = xc[i] ? s_host_state[i].buttons : 0; }
+#ifdef PS3RECOMP_SDL3
+        PadSdlPad sp[PAD_MAX_HOST_PORTS]; ns = pad_sdl3_get(sp, PAD_MAX_HOST_PORTS);
+        for (int i = 0; i < ns; i++) { const PadSdlPad* p = &sp[i]; sk[i] = p->kind; sb[i] = p->buttons;
+            sa[i] = p->buttons || p->lx < 80 || p->lx > 176 || p->ly < 80 || p->ly > 176 || p->rx < 80 || p->rx > 176 || p->ry < 80 || p->ry > 176; }
+#endif
+        pad_kind_poll(xc, xa, xb, sk, sa, sb, ns);
+    }
 #ifdef PS3RECOMP_SDL3
     pad_merge_sdl3();   /* PlayStation / Steam controllers into the ports XInput left empty */
 #endif

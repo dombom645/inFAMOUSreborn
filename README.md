@@ -7,7 +7,7 @@ developer's permission.
 > Report problems with this version **here**, not in the original repository.
 
 An unofficial native Windows port of **inFamous** (PlayStation 3, 2009, European
-release `BCES00220`). The game's PowerPC (PPU) and SPU code is statically
+release `BCES00220` or US release `BCUS98119`). The game's PowerPC (PPU) and SPU code is statically
 recompiled to x86-64 C/C++ with [ps3recomp](https://github.com/sp00nznet/ps3recomp),
 so it runs as a normal Windows program rather than under an emulator.
 
@@ -24,14 +24,23 @@ its data files are not included here; the patches quote parts of its translated 
   busy CPU. [How it runs with fewer cores](#fewer-cpu-cores-simulated) is below.
 - **Fewer stutters** while the city loads in, and shaders are prepared before the game starts.
 - **Fixes:** missing map markers and mission icons, a crash when buying upgrades, "device lost" crashes, chirps and
-  crackling in the sound, and Cole being thrown high into the air from the edge of a pillar or wall at high frame rates.
+  crackling in the sound, Cole being thrown high into the air from the edge of a pillar or wall at high frame rates,
+  and shadows of whole buildings flickering at long draw distances.
+- **Better picture with DLSS / DLAA:** cars, people and the train are less blurry in the distance, pedestrians are no longer
+  transparent at a distance, and trash on the water at the coast no longer flashes black.
+- **The US disc works too**, not only the European one.
+- **Button icons for your controller** in high resolution: DualShock 3 and 4, DualSense, Xbox 360, One and Series, and Switch
+  Pro. The game picks the set by itself, or you choose one under **Settings**, **Controls**. Button mods are
+  prioritized. They are not official icons: we drew them ourselves and tried to
+  stay close to the style of the original game.
 - **Picture mods** made for the PS3 game, such as Xbox buttons or other clothes for Cole, with a switch for each
   ([see below](#picture-mods-optional)).
 - **Mods and saves in the launcher:** add mods and switch them before you play, back up saves and go back to an earlier one.
-- **Options:** shadow quality and distance, distance blur, detail distances, frame rate limits up to 240, controller
-  dead zones and camera acceleration, skip intro, FSR 1.0 (built in) and DLSS / DLAA (optional,
-  [see below](#dlss-and-fsr-optional)). The original supports DLSS too; this version makes it work better in areas
-  without power.
+- **Options:** shadow quality and distance, distance blur, detail distances, buffering, frame rate limits up to 240, controller
+  dead zones and camera acceleration, skip intro, FSR 1.0 (built in).
+- **DLSS / DLAA and newer FSR from the launcher:** pick the option, accept the license of NVIDIA or AMD, and the launcher
+  downloads the files from them and builds the game again ([see below](#dlss-and-fsr-optional)). The original supports DLSS
+  and FSR too, but the files have to be added by hand; this version also makes DLSS work better in areas without power.
 - **Graphics settings apply while you play.** The menu moves to the side, so you can see the change right away.
 
 **This is a test version, and the whole game has not been tested yet.** So far the first 9 missions and most of the
@@ -67,7 +76,9 @@ game code and builds what is missing or damaged again. `Update inFamous.cmd` in 
 
 ## Requirements
 
-- Your own inFamous disc dump, European release (`BCES00220`).
+- Your own inFamous disc dump: the European release (`BCES00220`) or the US release (`BCUS98119`).
+  US support is new and has only been tested for a short time in the game, with disc versions 1.00 and 2.00. Setup checks the game's program and stops
+  with a message if yours is a different one.
 - Windows 10 or 11 (64-bit) and a GPU with Direct3D 12 support.
 - A CPU with AVX2: Intel Core since 2013 or any AMD Ryzen. Many Pentium and Celeron models do not have it.
   On a CPU without AVX2 the installer builds a slower version by itself (it still needs SSE4.1). **That version is
@@ -181,57 +192,36 @@ Good to know:
 
 ## DLSS and FSR (optional)
 
-The game can use NVIDIA DLSS / DLAA or AMD FSR for upscaling, and AMD FSR frame generation.
-They are not included in the download because NVIDIA and AMD distribute their SDKs themselves,
-but both are free and take a few minutes to add. Only FSR 1.0 is built in and needs none of this.
+The game can use NVIDIA DLSS / DLAA or AMD FSR for upscaling. FSR 1.0 is built in. The
+others are not part of this port, because their files belong to NVIDIA and AMD, but the launcher can add them:
 
-These steps come from the original project and have not been tested with this version's launcher yet.
+1. In the launcher, open **Settings**, **Video**, **Upscaling** and pick an option marked
+   **(download)**.
+2. The launcher shows the license of NVIDIA or AMD, what will be downloaded and what your graphics card needs.
+   Nothing is downloaded until you click **I agree, download**.
+3. It then gets only the files the game needs from the official GitHub page of NVIDIA (about 60 MB) or AMD (about 55 MB),
+   checks them, builds the game again and switches the option on. The build takes some minutes. Updates keep the files.
 
 - **DLSS** needs an NVIDIA RTX graphics card.
-- **FSR** works on any modern GPU (NVIDIA, AMD or Intel). FSR 4 needs a Radeon RX 9000 card;
+- **FSR** works on any modern graphics card (NVIDIA, AMD or Intel). FSR 4 needs a Radeon RX 9000 card;
   other cards get FSR 3.1 automatically.
 
-**1. Download the SDK(s) you want.** You need the **source code**, not a Windows or Linux demo.
-On the page, click the green **Code** button, then **Download ZIP**. If you go through the
-Releases page instead, pick **Source code (zip)**, not the files with "demo" or "samples" in the name.
+After that the options are also in the game: pause, then **Settings**, then the **Video** tab. Changes apply right away.
 
-| For | Download | Rename the extracted folder to |
-|---|---|---|
-| DLSS / DLAA | [github.com/NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) | `dlss-sdk` |
-| FSR and frame generation | [github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | `fsr-sdk` |
+Frame generation is not included. AMD's version is switched off in this port because the picture did not look right.
 
-**2. Put the folder(s) in your inFamous install folder**, next to `infamous-recomp` and
-`ps3recomp`:
+DLSS and FSR 3.1 were tested for a short time on an RTX 4060 Ti. FSR 4, and AMD and Intel cards, have not been
+tested. Please report problems.
 
-```
-inFamous\
-  dlss-sdk\        <- contains include\ and lib\
-  fsr-sdk\         <- contains Kits\
-  infamous-recomp\
-  ps3recomp\
-  ...
-```
+<details>
+<summary>Adding the files by hand</summary>
 
-Make sure you don't end up with a folder inside a folder (`dlss-sdk\DLSS-main\include`).
-`include` (DLSS) or `Kits` (FSR) must be directly inside.
+Download the **source code** ([NVIDIA/DLSS](https://github.com/NVIDIA/DLSS),
+[FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK); **Code**, then **Download ZIP**), not a demo, and
+put it in your inFamous install folder as `dlss-sdk` (`include` and `lib` directly inside) or `fsr-sdk` (`Kits` directly
+inside). Then click **Repair** on the launcher's **Updates** page.
 
-**3. Rebuild the game once.** Open a Command Prompt in the install folder and run:
-
-```bat
-type nul > .installer\update.pending
-"Update inFamous.cmd"
-```
-
-This rebuilds the game with the SDK(s), which takes a while. Any later update also picks them up
-automatically, so you only do this once.
-
-**4. Turn it on in game:** pause, then **Settings**, then the **Video** tab: **Upscaling** (DLAA, DLSS Quality /
-Balanced / Performance, FSR Native AA / Quality / Balanced / Performance) and **Frame
-Generation**. The same options are on the launcher's **Settings** page. Upscaling changes right away; frame
-generation applies after a restart, and while it is on, so do resolution and upscaling.
-
-If **Upscaling** only offers FSR 1.0, the build didn't find the SDK: check the folder names and
-layout from step 2, then repeat step 3.
+</details>
 
 ## How it works
 
@@ -242,7 +232,7 @@ layout from step 2, then repeat step 3.
 | `installer` | The installer: reads the disc, regenerates the code from your game, applies `installer/base-patches`, runs this version's passes, builds |
 | `installer/infamous.toml` | Everything about the game and the port: pipeline steps, generated files, build and launch settings |
 | `installer/base-patches` | The original port's patches for the lifted code, and the hashes of its files |
-| `installer/generated.lock` | Hashes of the finished generated files |
+| `installer/generated.lock`, `generated-us.lock` | Hashes of the finished generated files, European and US release |
 | `infamous-recomp/spu/*/native.h`, `infamous-recomp/main_*.h` | Hand-written replacements for the heaviest parts of the game code |
 
 ## Credits
@@ -251,5 +241,9 @@ layout from step 2, then repeat step 3.
 - [ps3recomp](https://github.com/sp00nznet/ps3recomp) by sp00nznet and
   contributors (see [ps3recomp/CONTRIBUTORS.md](ps3recomp/CONTRIBUTORS.md)).
 - [RPCS3](https://rpcs3.net), used to decrypt the game executable.
+- [Drakfix](https://github.com/Drakfix), who found that the graphics code reserved far more room than it used at long draw distances.
+- The controller icons use the font [Libre Franklin](https://github.com/googlefonts/Libre-Franklin) (SIL Open Font License,
+  [text](infamous-recomp/tools/fonts/OFL.txt)).
+- DLSS is technology of NVIDIA, FSR of AMD. Neither company is connected with this project.
 - Sucker Punch Productions, for the game.
 - [Lorenzo Aiello](https://github.com/aiellolorenzo23) and [ibrahimpuri](https://github.com/ibrahimpuri), who supported the original project.

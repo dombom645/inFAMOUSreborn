@@ -3,6 +3,7 @@
 #ifndef _ENABLE_EXTENDED_ALIGNED_STORAGE
 #define _ENABLE_EXTENDED_ALIGNED_STORAGE   /* VS2022 library: std::stable_sort on 16-byte aligned elements */
 #endif
+#include "ps3emu/region_addr.h"
 #include "ppu_native.h"
 #include "ps3emu/ps3_lab.h"
 #include <immintrin.h>
@@ -292,7 +293,7 @@ inline uint32_t pfilt(uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6)   /* 0
 { const uint32_t x = r5 & r4, y = r3 & r6; return ((x & 15) && (y & 15) ? 1u : 0u) | ((x & ~15u) && (y & 15) ? 2u : 0u) | ((y & ~15u) && (x & 15) ? 4u : 0u); }
 inline uint32_t pslot(uint32_t owner, uint32_t slot) { return rd32(rd32(owner) + slot); }
 inline uint32_t pvcall(ppu_context* c, uint32_t owner, uint32_t slot, uint32_t r4, uint32_t r5, uint32_t r6)
-{ const uint32_t d = pslot(owner, slot); c->gpr[3] = owner; c->gpr[4] = r4; c->gpr[5] = r5; c->gpr[6] = r6; vm_write64((uint32_t)c->gpr[1] + 0x28, c->gpr[2]); c->ctr = rd32(d); c->gpr[2] = rd32(d + 4); ps3_indirect_call(c); drain(c); c->gpr[2] = 0x0078BFC0ULL; return (uint32_t)c->gpr[3]; }
+{ const uint32_t d = pslot(owner, slot); c->gpr[3] = owner; c->gpr[4] = r4; c->gpr[5] = r5; c->gpr[6] = r6; vm_write64((uint32_t)c->gpr[1] + 0x28, c->gpr[2]); c->ctr = rd32(d); c->gpr[2] = rd32(d + 4); ps3_indirect_call(c); drain(c); c->gpr[2] = PGM(0x0078BFC0ULL); return (uint32_t)c->gpr[3]; }
 bool parts_get(Parts& S, uint32_t b)
 {
     int n = 0; uint32_t prev = b;
@@ -316,7 +317,7 @@ void parts_check(const Parts& S, int from)   /* tests only: is the list still wh
         if (memcmp(&S.x[i], &v[0], 4) || memcmp(&S.y[i], &v[1], 4) || memcmp(&S.z[i], &v[2], 4) || memcmp(&S.r[i], &v[3], 4) || S.m[i] != rd32(b + 0xA0) || rd32(b + 0x94) != (i + 1 < S.n ? S.p[i + 1] : 0) || (S.flags && (S.f[i] != 0) != ((rd32(S.m[i] + 0x64) & 0x3F0000u) != 0))) g_pair_stale++; }
 }
 thread_local Parts* t_parts;   /* [0] the larger object's, [1] the smaller one's */
-constexpr uint32_t kSay1 = 0x474030, kSayOwn = 0x2ADEC0;   /* the owners' "may these touch" (slot DC): always yes; and one that only reads memory. Any other: the original does the pair */
+constexpr uint32_t kSay1 = PGM(0x474030), kSayOwn = PGM(0x2ADEC0);   /* the owners' "may these touch" (slot DC): always yes; and one that only reads memory. Any other: the original does the pair */
 inline void sphere(uint32_t ea, float o[4]) { const uint32_t s = ea & ~15u; const uint32_t v[4] = { rd32(s), rd32(s + 4), rd32(s + 8), rd32(s + 12) }; memcpy(o, v, 16); }
 /* which of the eight parts from i on are near the sphere (*near8), and which go on at all */
 inline unsigned parts_near(Parts& Q, int i, const float* s, bool all, unsigned* near8)
@@ -338,7 +339,7 @@ bool pair_parts(ppu_context* ctx, uint32_t world, uint32_t O, uint32_t I, uint32
     auto take = [&] {   /* the work block, for the part with the most corners */
         int32_t n = 0; for (uint32_t a = rd32(O + 0x80); a; a = rd32(a + 0x94)) { const int32_t v = (int32_t)rd32(rd32(a + 0xA0) + 0x48); if (n < v) n = v; }
         n = n + 1 > 0x2AA9 ? 0x2AAA : n + 1; scratch = true;
-        ctx->gpr[3] = rd32(glob - 0x8000); pcall(ctx, func_00362588, 0x0035F5BC); ctx->gpr[4] = (uint64_t)(int64_t)n; ctx->gpr[3] = ctx->gpr[1] + 0xB0; pcall(ctx, func_00368CD8, 0x0035F5CC); };
+        ctx->gpr[3] = rd32(glob - 0x8000); pcall(ctx, func_00362588, PGM(0x0035F5BC)); ctx->gpr[4] = (uint64_t)(int64_t)n; ctx->gpr[3] = ctx->gpr[1] + 0xB0; pcall(ctx, func_00368CD8, PGM(0x0035F5CC)); };
     if (g_pair_eager && !dry) take();
     parts_flags(P); const uint32_t I_hits = rd32(I + 0xBC), I_is = rd32(I + 0xB8); float si[4]; sphere(I + 0x20, si);
     for (int pi = 0; pi < P.n; pi += 8) {
@@ -360,25 +361,25 @@ bool pair_parts(ppu_context* ctx, uint32_t world, uint32_t O, uint32_t I, uint32
                     if (dry) { log->push_back({ a, b, k | (touch ? 0x100u : 0u) }); continue; }
                     if (shape == -1) {
                         if (!scratch) take();
-                        ctx->gpr[3] = world; ctx->gpr[4] = I; ctx->gpr[5] = O; ctx->gpr[6] = a; ctx->gpr[7] = ma; ctx->gpr[8] = ctx->gpr[1] + 0xB0; ctx->gpr[9] = ctx->gpr[1] + 0x70; pcall(ctx, func_0035AAB0, 0x0035F95C);
+                        ctx->gpr[3] = world; ctx->gpr[4] = I; ctx->gpr[5] = O; ctx->gpr[6] = a; ctx->gpr[7] = ma; ctx->gpr[8] = ctx->gpr[1] + 0xB0; ctx->gpr[9] = ctx->gpr[1] + 0x70; pcall(ctx, func_0035AAB0, PGM(0x0035F95C));
                         shape = (int64_t)ctx->gpr[3]; if (shape != 2) continue;
                     }
-                    ctx->gpr[4] = (uint64_t)(int64_t)(int32_t)k; ctx->gpr[3] = ctx->gpr[1] + 0x90; pcall(ctx, func_0035A298, 0x0035F798); const uint32_t slot = (uint32_t)ctx->gpr[3]; bool moved = false;
+                    ctx->gpr[4] = (uint64_t)(int64_t)(int32_t)k; ctx->gpr[3] = ctx->gpr[1] + 0x90; pcall(ctx, func_0035A298, PGM(0x0035F798)); const uint32_t slot = (uint32_t)ctx->gpr[3]; bool moved = false;
                     if (rd32(b + 0xA8) != rd32(b + 0xA4) || rd32(a + 0xA8) != rd32(a + 0xA4)) {
-                        if (rd32(mb + 0x64) & 0x3F0000u) { ctx->gpr[3] = world; ctx->gpr[4] = b; ctx->gpr[5] = a; ctx->gpr[6] = slot; pcall(ctx, func_0035C618, 0x0035F9AC); moved = true; }
-                        if (rd32(ma + 0x64) & 0x3F0000u) { ctx->gpr[3] = world; ctx->gpr[4] = a; ctx->gpr[5] = b; ctx->gpr[6] = slot; pcall(ctx, func_0035C618, 0x0035F9D4); moved = true; }
+                        if (rd32(mb + 0x64) & 0x3F0000u) { ctx->gpr[3] = world; ctx->gpr[4] = b; ctx->gpr[5] = a; ctx->gpr[6] = slot; pcall(ctx, func_0035C618, PGM(0x0035F9AC)); moved = true; }
+                        if (rd32(ma + 0x64) & 0x3F0000u) { ctx->gpr[3] = world; ctx->gpr[4] = a; ctx->gpr[5] = b; ctx->gpr[6] = slot; pcall(ctx, func_0035C618, PGM(0x0035F9D4)); moved = true; }
                     }
                     if (touch && rd32(slot) == rd32(F + 0x9C)) {
                         const uint8_t aown = vm_base[a + 0xAE], bown = vm_base[b + 0xAE]; ctx->gpr[3] = world;
-                        if (aown && bown) { ctx->gpr[4] = b; ctx->gpr[5] = a; ctx->gpr[6] = slot; pcall(ctx, func_0035CD98, 0x0035FA7C); }
-                        else if (aown) { ctx->gpr[4] = a; ctx->gpr[5] = b; ctx->gpr[6] = 0; ctx->gpr[7] = slot; pcall(ctx, func_0035CEF0, 0x0035FAF0); }
-                        else if (!bown) { ctx->gpr[4] = b; ctx->gpr[5] = a; ctx->gpr[6] = rd32(F + 0x70); ctx->gpr[7] = slot; pcall(ctx, func_0035EE70_nat, 0x0035FAD4); }
+                        if (aown && bown) { ctx->gpr[4] = b; ctx->gpr[5] = a; ctx->gpr[6] = slot; pcall(ctx, func_0035CD98, PGM(0x0035FA7C)); }
+                        else if (aown) { ctx->gpr[4] = a; ctx->gpr[5] = b; ctx->gpr[6] = 0; ctx->gpr[7] = slot; pcall(ctx, func_0035CEF0, PGM(0x0035FAF0)); }
+                        else if (!bown) { ctx->gpr[4] = b; ctx->gpr[5] = a; ctx->gpr[6] = rd32(F + 0x70); ctx->gpr[7] = slot; pcall(ctx, func_0035EE70_nat, PGM(0x0035FAD4)); }
                         else {   /* is part a the whole object? then what 35AAB0 found counts */
                             float so[4], s2[4]; sphere(O + 0x20, so); sphere(a + 0x80, s2); const float eps = rdf(glob - 0x7F50), x = so[0] - s2[0], y = so[1] - s2[1], z = so[2] - s2[2], dist = x * x + y * y + z * z, dr = std::fabs(s2[3] - so[3]);
-                            ctx->gpr[6] = dist > eps || dr > eps ? 0 : rd32(F + 0x70); ctx->gpr[4] = b; ctx->gpr[5] = a; ctx->gpr[7] = slot; pcall(ctx, func_0035CEF0, 0x0035FA58);
+                            ctx->gpr[6] = dist > eps || dr > eps ? 0 : rd32(F + 0x70); ctx->gpr[4] = b; ctx->gpr[5] = a; ctx->gpr[7] = slot; pcall(ctx, func_0035CEF0, PGM(0x0035FA58));
                         }
                     }
-                    ctx->gpr[3] = ctx->gpr[1] + 0x90; ctx->gpr[4] = slot; ctx->gpr[5] = b; ctx->gpr[6] = a; pcall(ctx, func_0035A788, 0x0035F800);
+                    ctx->gpr[3] = ctx->gpr[1] + 0x90; ctx->gpr[4] = slot; ctx->gpr[5] = b; ctx->gpr[6] = a; pcall(ctx, func_0035A788, PGM(0x0035F800));
                     if (__builtin_expect(g_pair_verify, 0)) { parts_check(Q, i + (int)j); parts_check(P, pi + (int)pj); }
                     if (moved) { redo = true; parts_get(Q, rd32(b + 0x94)); parts_flags(Q); sphere(a + 0x80, sa); i = -8; todo = 0; }   /* 35C618 may look at more than contacts: list the rest again */
                 }
@@ -387,8 +388,8 @@ bool pair_parts(ppu_context* ctx, uint32_t world, uint32_t O, uint32_t I, uint32
         }
     }
     if (dry) return true;
-    if (scratch) { ctx->gpr[3] = ctx->gpr[1] + 0xB0; pcall(ctx, func_003688E8, 0x0035F80C); ctx->gpr[3] = rd32(glob - 0x8000); pcall(ctx, func_00362820, 0x0035F818); }
-    if (rd32(F + 0x94)) { ctx->gpr[3] = ctx->gpr[1] + 0x94; pcall(ctx, func_004A7BA0, 0x0035F824); }
+    if (scratch) { ctx->gpr[3] = ctx->gpr[1] + 0xB0; pcall(ctx, func_003688E8, PGM(0x0035F80C)); ctx->gpr[3] = rd32(glob - 0x8000); pcall(ctx, func_00362820, PGM(0x0035F818)); }
+    if (rd32(F + 0x94)) { ctx->gpr[3] = ctx->gpr[1] + 0x94; pcall(ctx, func_004A7BA0, PGM(0x0035F824)); }
     return true;
 }
 struct PairArgs { uint32_t world, O, I, pair; uint8_t want; bool plain, meet; };
@@ -406,7 +407,7 @@ static void n_35F460(ppu_context* ctx)
     const uint64_t sp = ctx->gpr[1], lr = ctx->lr, r3 = ctx->gpr[3], r4 = ctx->gpr[4], r5 = ctx->gpr[5], r6 = ctx->gpr[6], r7 = ctx->gpr[7];
     vm_write64((uint32_t)(sp - 0x190), sp); vm_write64((uint32_t)(sp + 0x10), lr); ctx->gpr[1] = sp - 0x190;
     if (p.meet && !pair_parts(ctx, p.world, p.O, p.I, p.pair, false, nullptr)) { ctx->gpr[1] = sp; ctx->lr = lr; ctx->gpr[3] = r3; ctx->gpr[4] = r4; ctx->gpr[5] = r5; ctx->gpr[6] = r6; ctx->gpr[7] = r7; func_0035F460(ctx); drain(ctx); return; }
-    for (int k = 0; k < 2; k++) { const uint32_t own = rd32((k ? p.O : p.I) + 0xA8); if (rd32(pslot(own, 0xC0)) != 0x27B648) pvcall(ctx, own, 0xC0, p.want, k ? p.I : p.O, p.pair); }   /* tell the owners; 27B648 does nothing */
+    for (int k = 0; k < 2; k++) { const uint32_t own = rd32((k ? p.O : p.I) + 0xA8); if (rd32(pslot(own, 0xC0)) != PGM(0x27B648)) pvcall(ctx, own, 0xC0, p.want, k ? p.I : p.O, p.pair); }   /* tell the owners; 27B648 does nothing */
     ctx->gpr[1] = sp; ctx->lr = lr;
 }
 /* MAIN_NATIVE=2: a pair cannot be done twice in the game (contacts would double), so the new search only lists what it would hit, then the
@@ -433,7 +434,7 @@ static void both_369B30(ppu_context* ctx)   /* original, then the new one from t
 extern "C" int pair_both_test(ppu_context* ctx) { return pair_both(ctx); }
 void pair_tally(double us, double calls)   /* prints and clears */
 {
-    static const struct { uint32_t lr; const char* n; } K[] = { { 0x35F5BC, "scratch begin" }, { 0x35F5CC, "scratch block" }, { 0x35F95C, "35AAB0 part against object" }, { 0x35F798, "35A298" }, { 0x35F9AC, "35C618 b" }, { 0x35F9D4, "35C618 a" }, { 0x35FA7C, "35CD98" }, { 0x35FAF0, "35CEF0 a" }, { 0x35FA58, "35CEF0 b" }, { 0x35FAD4, "35EE70 mesh" }, { 0x35F800, "35A788" }, { 0x35F80C, "scratch free" }, { 0x35F818, "scratch end" }, { 0x35F824, "4A7BA0" } };
+    static const struct { uint32_t lr; const char* n; } K[] = { { PGM(0x35F5BC), "scratch begin" }, { PGM(0x35F5CC), "scratch block" }, { PGM(0x35F95C), "35AAB0 part against object" }, { PGM(0x35F798), "35A298" }, { PGM(0x35F9AC), "35C618 b" }, { PGM(0x35F9D4), "35C618 a" }, { PGM(0x35FA7C), "35CD98" }, { PGM(0x35FAF0), "35CEF0 a" }, { PGM(0x35FA58), "35CEF0 b" }, { PGM(0x35FAD4), "35EE70 mesh" }, { PGM(0x35F800), "35A788" }, { PGM(0x35F80C), "scratch free" }, { PGM(0x35F818), "scratch end" }, { PGM(0x35F824), "4A7BA0" } };
     for (auto& k : K) { auto& x = s_tal[k.lr >> 2 & 255]; if (x[1]) fprintf(stderr, "[TALLY]   %-28s %6.2f a call of 35F460, %7.3f us each, %6.2f us a call\n", k.n, x[1] / calls, x[0] * us / x[1], x[0] * us / calls); }
     memset(s_tal, 0, sizeof s_tal);
 }
@@ -458,27 +459,27 @@ extern "C" { extern volatile int g_lab_far; }
 #include "main_char2.h"
 
 void func_00284BC8(ppu_context* ctx); void func_00369698(ppu_context* ctx); void func_00026970(ppu_context* ctx); void func_00369118(ppu_context* ctx); void func_00385F48(ppu_context* ctx); void func_001E1B78(ppu_context* ctx); void func_00383F48(ppu_context* ctx); void func_000D12C0(ppu_context* ctx);
-static const NatEntry kNat[] = { { 0x369118, func_00369118, n_369118, NAT_R3 }, { 0x385F48, func_00385F48, n_385F48, 0 }, { 0x1E1B78, func_001E1B78, n_1E1B78, 0 },
-                                  { 0x383F48, func_00383F48, n_383F48, 0 }, { 0x0D12C0, func_000D12C0, n_0D12C0, NAT_V2 }, { 0x35F460, func_0035F460, n_35F460, 0 }, { 0x369B30, func_00369B30, n_369B30, NAT_R3 },
-                                  { 0x0CF3C0, func_000CF3C0, n_0CF3C0, 0 }, { 0x372EF0, func_00372EF0, n_372EF0, NAT_R3 }, { 0x487530, func_00487530, n_487530, NAT_R3 }, { 0x35C4D0, func_0035C4D0, n_35C4D0, 0 }, { 0x35E5D8, func_0035E5D8, n_35E5D8, NAT_R3 }, { 0x35DBC0, func_0035DBC0, n_35DBC0, 0 }, { 0x0CEF88, func_000CEF88, n_0CEF88, 0 },
-                                  { 0x1E4408, func_001E4408, n_1E4408, 0 }, { 0x0A2800, func_000A2800, n_0A2800, 0 }, { 0x38D220, func_0038D220, n_38D220, NAT_R3 },
-                                  { 0x389200, func_00389200, n_389200, 0 }, { 0x1C0C00, func_001C0C00, n_1C0C00, 0 }, { 0x1C1D18, func_001C1D18, n_1C1D18, NAT_V2 }, { 0x1C1EF8, func_001C1EF8, n_1C1EF8, NAT_V2 }, { 0x1C46C8, func_001C46C8, n_1C46C8, NAT_R3 }, { 0x1C66B8, func_001C66B8, n_1C66B8, NAT_R3 }, { 0x1C5E30, func_001C5E30, n_1C5E30, 0 }, { 0x1B7070, func_001B7070, n_1B7070, 0 },
-                                  { 0x0D9BE0, func_000D9BE0, n_0D9BE0, NAT_F1 }, { 0x0DA6D8, func_000DA6D8, n_0DA6D8, 0 },
-                                  { 0x2CF5C8, func_002CF5C8, n_2CF5C8, NAT_R3 }, { 0x2235C0, func_002235C0, n_2235C0, NAT_R3 }, { 0x222D30, func_00222D30, n_222D30, NAT_R3 }, { 0x2601F8, func_002601F8, n_2601F8, 0 },
-                                  { 0x21FB90, func_0021FB90, n_21FB90, 0 }, { 0x21F4B8, func_0021F4B8, n_21F4B8, NAT_R3 }, { 0x2223C8, func_002223C8, n_2223C8, 0 }, { 0x21EB68, func_0021EB68, n_21EB68, 0 }, { 0x21E880, func_0021E880, n_21E880, NAT_R3 }, { 0x22D2D0, func_0022D2D0, n_22D2D0, NAT_R3 }, { 0x22CED8, func_0022CED8, n_22CED8, 0 }, { 0x22E680, func_0022E680, n_22E680, NAT_R3 },
-                                  { 0x35B480, func_0035B480, n_35B480, NAT_R3 }, { 0x204138, func_00204138, n_204138, 0 }, { 0x2078F8, func_002078F8, n_2078F8, 0 }, { 0x207D10, func_00207D10, n_207D10, 0 }, { 0x35EE70, func_0035EE70, n_35EE70, 0 }, { 0x3E0400, func_003E0400, n_3E0400, 0 },
-                                  { 0x114F60, func_00114F60, n_114F60, NAT_R3 }, { 0x14C6F0, func_0014C6F0, n_14C6F0, 0 }, { 0x0B0880, func_000B0880, n_0B0880, 0 },
-                                  { 0x2AF2F8, func_002AF2F8, n_2AF2F8, 0 }, { 0x3305E0, func_003305E0, n_3305E0, 0 }, { 0x2BA8B0, func_002BA8B0, n_2BA8B0, 0 }, { 0x41AA70, func_0041AA70, n_41AA70, 0 },
-                                  { 0x41AF30, func_0041AF30, n_41AF30, 0 }, { 0x41AE60, func_0041AE60, n_41AE60, 0 }, { 0x41AD20, func_0041AD20, n_41AD20, 0 }, { 0x41AC80, func_0041AC80, n_41AC80, 0 }, { 0x41B180, func_0041B180, n_41B180, 0 }, { 0x41B030, func_0041B030, n_41B030, 0 }, { 0x41A950, func_0041A950, n_41A950, 0 }, { 0x25CD40, func_0025CD40, n_25CD40, 0 }, { 0x25BB90, func_0025BB90, n_25BB90, 0 }, { 0x25B920, func_0025B920, n_25B920, 0 }, { 0x25CF00, func_0025CF00, n_25CF00, 0 }, { 0x25B9C8, func_0025B9C8, n_25B9C8, 0 }, { 0x323E40, func_00323E40, n_323E40, 0 }, { 0x258278, func_00258278, n_258278, 0 }, { 0x31E090, func_0031E090, n_31E090, 0 }, { 0x260C10, func_00260C10, n_260C10, 0 }, { 0x25E418, func_0025E418, n_25E418, 0 },
-                                  { 0x14D858, func_0014D858, n_14D858, 0 }, { 0x253028, func_00253028, n_253028, 0 }, { 0x0C95C8, func_000C95C8, n_0C95C8, 0 }, { 0x0CB050, func_000CB050, n_0CB050, 0 }, { 0x0C7C90, func_000C7C90, n_0C7C90, 0 }, { 0x261910, func_00261910, n_261910, 0 }, { 0x169F90, func_00169F90, n_169F90, 0 }, { 0x44A5A8, func_0044A5A8, n_44A5A8, 0 }, { 0x337030, func_00337030, n_337030, 1 },
-                                  { 0x299AF8, func_00299AF8, n_299AF8, 0 }, { 0x29B460, func_0029B460, n_29B460, 0 }, { 0x447DAC, func_00447DAC, n_447DAC, 1 },
-                                  { 0x026970, func_00026970, n_026970, NAT_R3 },
-                                  { 0x355188, func_00355188, n_355188, 8 }, { 0x355280, func_00355280, n_355280, 8 }, { 0x353A80, func_00353A80, n_353A80, 8 },
-                                  { 0x355B10, func_00355B10, n_355B10, 0 }, { 0x3582E0, func_003582E0, n_3582E0, 8 }, { 0x3814A0, func_003814A0, n_3814A0, 0 },
-                                  { 0x202D00, func_00202D00, n_202D00, 0 }, { 0x202E98, func_00202E98, n_202E98, 0 }, { 0x354D88, func_00354D88, n_354D88, 0 },
-                                  { 0x114250, func_00114250, n_114250, 0 }, { 0x0285A0, func_000285A0, n_0285A0, 1 }, { 0x4BBFA8, func_004BBFA8, n_4BBFA8, 1 },
-                                  { 0x4D1288, func_004D1288, n_4D1288, 1 }, { 0x497638, func_00497638, n_497638, 1 },
-                                  { 0x280E28, func_00280E28, n_280E28, 1 }, { 0x3546A0, func_003546A0, n_3546A0, 1 }, { 0x355420, func_00355420, n_355420, 0 }, { 0x219BA8, func_00219BA8, n_219BA8, 0 }, { 0x3559D0, func_003559D0, n_3559D0, 0 }, { 0x0C1620, func_000C1620, n_0C1620, 0 }, { 0x284BC8, func_00284BC8, n_284BC8, 0 }, { 0x369698, func_00369698, n_369698, NAT_R3 } };
+static const NatEntry kNat[] = { { PGM(0x369118), func_00369118, n_369118, NAT_R3 }, { PGM(0x385F48), func_00385F48, n_385F48, 0 }, { PGM(0x1E1B78), func_001E1B78, n_1E1B78, 0 },
+                                  { PGM(0x383F48), func_00383F48, n_383F48, 0 }, { PGM(0x0D12C0), func_000D12C0, n_0D12C0, NAT_V2 }, { PGM(0x35F460), func_0035F460, n_35F460, 0 }, { PGM(0x369B30), func_00369B30, n_369B30, NAT_R3 },
+                                  { PGM(0x0CF3C0), func_000CF3C0, n_0CF3C0, 0 }, { PGM(0x372EF0), func_00372EF0, n_372EF0, NAT_R3 }, { PGM(0x487530), func_00487530, n_487530, NAT_R3 }, { PGM(0x35C4D0), func_0035C4D0, n_35C4D0, 0 }, { PGM(0x35E5D8), func_0035E5D8, n_35E5D8, NAT_R3 }, { PGM(0x35DBC0), func_0035DBC0, n_35DBC0, 0 }, { PGM(0x0CEF88), func_000CEF88, n_0CEF88, 0 },
+                                  { PGM(0x1E4408), func_001E4408, n_1E4408, 0 }, { PGM(0x0A2800), func_000A2800, n_0A2800, 0 }, { PGM(0x38D220), func_0038D220, n_38D220, NAT_R3 },
+                                  { PGM(0x389200), func_00389200, n_389200, 0 }, { PGM(0x1C0C00), func_001C0C00, n_1C0C00, 0 }, { PGM(0x1C1D18), func_001C1D18, n_1C1D18, NAT_V2 }, { PGM(0x1C1EF8), func_001C1EF8, n_1C1EF8, NAT_V2 }, { PGM(0x1C46C8), func_001C46C8, n_1C46C8, NAT_R3 }, { PGM(0x1C66B8), func_001C66B8, n_1C66B8, NAT_R3 }, { PGM(0x1C5E30), func_001C5E30, n_1C5E30, 0 }, { PGM(0x1B7070), func_001B7070, n_1B7070, 0 },
+                                  { PGM(0x0D9BE0), func_000D9BE0, n_0D9BE0, NAT_F1 }, { PGM(0x0DA6D8), func_000DA6D8, n_0DA6D8, 0 },
+                                  { PGM(0x2CF5C8), func_002CF5C8, n_2CF5C8, NAT_R3 }, { PGM(0x2235C0), func_002235C0, n_2235C0, NAT_R3 }, { PGM(0x222D30), func_00222D30, n_222D30, NAT_R3 }, { PGM(0x2601F8), func_002601F8, n_2601F8, 0 },
+                                  { PGM(0x21FB90), func_0021FB90, n_21FB90, 0 }, { PGM(0x21F4B8), func_0021F4B8, n_21F4B8, NAT_R3 }, { PGM(0x2223C8), func_002223C8, n_2223C8, 0 }, { PGM(0x21EB68), func_0021EB68, n_21EB68, 0 }, { PGM(0x21E880), func_0021E880, n_21E880, NAT_R3 }, { PGM(0x22D2D0), func_0022D2D0, n_22D2D0, NAT_R3 }, { PGM(0x22CED8), func_0022CED8, n_22CED8, 0 }, { PGM(0x22E680), func_0022E680, n_22E680, NAT_R3 },
+                                  { PGM(0x35B480), func_0035B480, n_35B480, NAT_R3 }, { PGM(0x204138), func_00204138, n_204138, 0 }, { PGM(0x2078F8), func_002078F8, n_2078F8, 0 }, { PGM(0x207D10), func_00207D10, n_207D10, 0 }, { PGM(0x35EE70), func_0035EE70, n_35EE70, 0 }, { PGM(0x3E0400), func_003E0400, n_3E0400, 0 },
+                                  { PGM(0x114F60), func_00114F60, n_114F60, NAT_R3 }, { PGM(0x14C6F0), func_0014C6F0, n_14C6F0, 0 }, { PGM(0x0B0880), func_000B0880, n_0B0880, 0 },
+                                  { PGM(0x2AF2F8), func_002AF2F8, n_2AF2F8, 0 }, { PGM(0x3305E0), func_003305E0, n_3305E0, 0 }, { PGM(0x2BA8B0), func_002BA8B0, n_2BA8B0, 0 }, { PGM(0x41AA70), func_0041AA70, n_41AA70, 0 },
+                                  { PGM(0x41AF30), func_0041AF30, n_41AF30, 0 }, { PGM(0x41AE60), func_0041AE60, n_41AE60, 0 }, { PGM(0x41AD20), func_0041AD20, n_41AD20, 0 }, { PGM(0x41AC80), func_0041AC80, n_41AC80, 0 }, { PGM(0x41B180), func_0041B180, n_41B180, 0 }, { PGM(0x41B030), func_0041B030, n_41B030, 0 }, { PGM(0x41A950), func_0041A950, n_41A950, 0 }, { PGM(0x25CD40), func_0025CD40, n_25CD40, 0 }, { PGM(0x25BB90), func_0025BB90, n_25BB90, 0 }, { PGM(0x25B920), func_0025B920, n_25B920, 0 }, { PGM(0x25CF00), func_0025CF00, n_25CF00, 0 }, { PGM(0x25B9C8), func_0025B9C8, n_25B9C8, 0 }, { PGM(0x323E40), func_00323E40, n_323E40, 0 }, { PGM(0x258278), func_00258278, n_258278, 0 }, { PGM(0x31E090), func_0031E090, n_31E090, 0 }, { PGM(0x260C10), func_00260C10, n_260C10, 0 }, { PGM(0x25E418), func_0025E418, n_25E418, 0 },
+                                  { PGM(0x14D858), func_0014D858, n_14D858, 0 }, { PGM(0x253028), func_00253028, n_253028, 0 }, { PGM(0x0C95C8), func_000C95C8, n_0C95C8, 0 }, { PGM(0x0CB050), func_000CB050, n_0CB050, 0 }, { PGM(0x0C7C90), func_000C7C90, n_0C7C90, 0 }, { PGM(0x261910), func_00261910, n_261910, 0 }, { PGM(0x169F90), func_00169F90, n_169F90, 0 }, { PGM(0x44A5A8), func_0044A5A8, n_44A5A8, 0 }, { PGM(0x337030), func_00337030, n_337030, 1 },
+                                  { PGM(0x299AF8), func_00299AF8, n_299AF8, 0 }, { PGM(0x29B460), func_0029B460, n_29B460, 0 }, { PGM(0x447DAC), func_00447DAC, n_447DAC, 1 },
+                                  { PGM(0x026970), func_00026970, n_026970, NAT_R3 },
+                                  { PGM(0x355188), func_00355188, n_355188, 8 }, { PGM(0x355280), func_00355280, n_355280, 8 }, { PGM(0x353A80), func_00353A80, n_353A80, 8 },
+                                  { PGM(0x355B10), func_00355B10, n_355B10, 0 }, { PGM(0x3582E0), func_003582E0, n_3582E0, 8 }, { PGM(0x3814A0), func_003814A0, n_3814A0, 0 },
+                                  { PGM(0x202D00), func_00202D00, n_202D00, 0 }, { PGM(0x202E98), func_00202E98, n_202E98, 0 }, { PGM(0x354D88), func_00354D88, n_354D88, 0 },
+                                  { PGM(0x114250), func_00114250, n_114250, 0 }, { PGM(0x0285A0), func_000285A0, n_0285A0, 1 }, { PGM(0x4BBFA8), func_004BBFA8, n_4BBFA8, 1 },
+                                  { PGM(0x4D1288), func_004D1288, n_4D1288, 1 }, { PGM(0x497638), func_00497638, n_497638, 1 },
+                                  { PGM(0x280E28), func_00280E28, n_280E28, 1 }, { PGM(0x3546A0), func_003546A0, n_3546A0, 1 }, { PGM(0x355420), func_00355420, n_355420, 0 }, { PGM(0x219BA8), func_00219BA8, n_219BA8, 0 }, { PGM(0x3559D0), func_003559D0, n_3559D0, 0 }, { PGM(0x0C1620), func_000C1620, n_0C1620, 0 }, { PGM(0x284BC8), func_00284BC8, n_284BC8, 0 }, { PGM(0x369698), func_00369698, n_369698, NAT_R3 } };
 const NatEntry* nat_find(uint32_t a) { for (const NatEntry& e : kNat) if (a && e.addr == a) return &e; return nullptr; }
 static int s_nat_ref;   /* the fuzz test runs the originals with this on */
 static int nat_on() { if (__builtin_expect(s_nat_ref, 0)) return 0; static const int env = [] { const char* e = getenv("MAIN_NATIVE"); return e ? atoi(e) : 1; }(); return g_lab_on && g_lab_opt >= 0 ? (g_lab_opt & 4096) != 0 : env; }
@@ -491,7 +492,7 @@ static void both_369118(ppu_context* ctx)   /* original, then the new one over i
 }
 static void both_near(ppu_context* ctx, const NatEntry& e)   /* up to three results of 16, 4 and 4 bytes */
 {
-    static std::atomic<unsigned> n, bad; alignas(16) ppu_context c = *ctx; const bool mesh = e.addr == 0x1E1B78;
+    static std::atomic<unsigned> n, bad; alignas(16) ppu_context c = *ctx; const bool mesh = e.addr == PGM(0x1E1B78);
     const uint32_t o[3] = { (uint32_t)(mesh ? c.gpr[7] : c.gpr[9]) & ~15u, (uint32_t)(mesh ? c.gpr[8] : c.gpr[10]), mesh ? 0u : rd32((uint32_t)c.gpr[1] + 0x74) }; uint8_t was[3][16]; bool ok = true;
     e.orig(ctx); for (int k = 0; k < 3; k++) if (o[k]) memcpy(was[k], vm_base + o[k], k ? 4 : 16);
     e.neu(&c); for (int k = 0; k < 3; k++) if (o[k] && memcmp(was[k], vm_base + o[k], k ? 4 : 16)) ok = false;
@@ -537,7 +538,7 @@ void func_002B46B8_nat(ppu_context* ctx)
     static const int on = [] { const char* e = getenv("SNAP_FIX"); return e && *e ? atoi(e) : 1; }(), log = [] { const char* e = getenv("SNAP_LOG"); return e ? atoi(e) : 0; }();
     if (!on && !log) { func_002B46B8(ctx); drain(ctx); return; }
     const uint32_t C = (uint32_t)ctx->gpr[5], lr = (uint32_t)ctx->lr;
-    uint32_t cole = rd32(0x00767B7C); for (const uint32_t o : { 0xB7B4u, 0x978u, 0xF4u }) cole = cole >= 0x10000u && cole < 0xD0000000u ? rd32(cole + o) : 0;
+    uint32_t cole = rd32(PGM(0x00767B7C)); for (const uint32_t o : { 0xB7B4u, 0x978u, 0xF4u }) cole = cole >= 0x10000u && cole < 0xD0000000u ? rd32(cole + o) : 0;
     if (!cole || C != cole) { func_002B46B8(ctx); drain(ctx); return; }
     const float dt = rdf(0x007BC658), k = dt * 30.0f, was = rdf(C + 0x18);
     func_002B46B8(ctx); drain(ctx);
@@ -634,18 +635,18 @@ static void shock_both(ppu_context* ctx, const NatEntry& e, int k)
     auto keep = [&]() { for (int q = 0; q < 4; q++) if (r[q].len) was[q].assign(vm_base + r[q].ea, vm_base + r[q].ea + r[q].len); };
     auto same = [&]() { for (int q = 0; q < 4; q++) if (r[q].len && !shock_same(was[q].data(), vm_base + r[q].ea, r[q].len)) ok = false; };
     switch (e.addr) {
-    case 0x0D9BE0: { e.orig(ctx); drain(ctx); e.neu(&c); drain(&c); const float x = (float)ctx->fpr[1], y = (float)c.fpr[1]; ok = !memcmp(&x, &y, 4) || (x != x && y != y); break; }
-    case 0x21E880: r[0] = { (uint32_t)c.gpr[3], 64 }; e.orig(ctx); drain(ctx); keep(); e.neu(&c); drain(&c); same(); break;
-    case 0x21EB68: for (int q = 0; q < 4; q++) if (const uint32_t o = (uint32_t)c.gpr[4 + q]) r[q] = { o, 64 }; e.orig(ctx); drain(ctx); keep(); e.neu(&c); drain(&c); same(); break;
-    case 0x35B480: e.orig(ctx); drain(ctx); { const uint32_t m = (uint32_t)ctx->gpr[3]; if (m <= 1024) for (int q = 0; q < 1; q++) r[0] = { (uint32_t)c.gpr[8], m * 0x70 }; keep(); e.neu(&c); drain(&c); same(); ok = ok && (uint32_t)c.gpr[3] == m; } break;
-    case 0x204138: { const uint32_t G = (uint32_t)c.gpr[3]; V lo, hi, mid; db_box(&c, G, lo, hi, mid);   /* G first: db_box uses r3 */ alignas(16) __m128i t[3] = { _mm_shuffle_epi8(_mm_castps_si128(lo), bsw()), _mm_shuffle_epi8(_mm_castps_si128(hi), bsw()), _mm_shuffle_epi8(_mm_castps_si128(mid), bsw()) }; e.orig(ctx); drain(ctx); static const bool wrong = getenv("CAR_CHECK_BAD") != nullptr; if (wrong) ((uint32_t*)t)[n % 3 * 4 + n / 3 % 3] ^= 0x01000000;   /* the check itself put to the test: the last bit of one number */
+    case PGM(0x0D9BE0): { e.orig(ctx); drain(ctx); e.neu(&c); drain(&c); const float x = (float)ctx->fpr[1], y = (float)c.fpr[1]; ok = !memcmp(&x, &y, 4) || (x != x && y != y); break; }
+    case PGM(0x21E880): r[0] = { (uint32_t)c.gpr[3], 64 }; e.orig(ctx); drain(ctx); keep(); e.neu(&c); drain(&c); same(); break;
+    case PGM(0x21EB68): for (int q = 0; q < 4; q++) if (const uint32_t o = (uint32_t)c.gpr[4 + q]) r[q] = { o, 64 }; e.orig(ctx); drain(ctx); keep(); e.neu(&c); drain(&c); same(); break;
+    case PGM(0x35B480): e.orig(ctx); drain(ctx); { const uint32_t m = (uint32_t)ctx->gpr[3]; if (m <= 1024) for (int q = 0; q < 1; q++) r[0] = { (uint32_t)c.gpr[8], m * 0x70 }; keep(); e.neu(&c); drain(&c); same(); ok = ok && (uint32_t)c.gpr[3] == m; } break;
+    case PGM(0x204138): { const uint32_t G = (uint32_t)c.gpr[3]; V lo, hi, mid; db_box(&c, G, lo, hi, mid);   /* G first: db_box uses r3 */ alignas(16) __m128i t[3] = { _mm_shuffle_epi8(_mm_castps_si128(lo), bsw()), _mm_shuffle_epi8(_mm_castps_si128(hi), bsw()), _mm_shuffle_epi8(_mm_castps_si128(mid), bsw()) }; e.orig(ctx); drain(ctx); static const bool wrong = getenv("CAR_CHECK_BAD") != nullptr; if (wrong) ((uint32_t*)t)[n % 3 * 4 + n / 3 % 3] ^= 0x01000000;   /* the check itself put to the test: the last bit of one number */
         /* before it returns, the object may have stretched the box to one more point (32E930, 2B2C10: 202460, which also clears the fourth numbers): middle as it was, each side the same or, one of the two, further out, and only then a larger radius */
         ok = shock_same((const uint8_t*)t + 32, vm_base + G + 32, 12); bool out = false; for (int q = 0; ok && q < 3; q++) { uint32_t w[2]; float v[2]; for (int h = 0; h < 2; h++) { memcpy(&w[h], (const uint8_t*)t + h * 16 + q * 4, 4); w[h] = _byteswap_ulong(w[h]); memcpy(&v[h], &w[h], 4); }
             const bool l = w[0] == rd32(G + q * 4), h = w[1] == rd32(G + 16 + q * 4); ok = (l && h) || (l && rdf(G + 16 + q * 4) > v[1]) || (h && rdf(G + q * 4) < v[0]); out = out || !(l && h); }
         if (ok) { uint32_t w; memcpy(&w, (const uint8_t*)t + 44, 4); w = _byteswap_ulong(w); float v; memcpy(&v, &w, 4); ok = w == rd32(G + 44) || (out && rdf(G + 44) > v); }
         if (!ok && cb[k] < 20) { const uint32_t O = rd32(G + 0xA8), own = rd32(O + 0x130); fprintf(stderr, "[NATIVE] car box %08X of %08X, then %06X, own box %08X..%08X:", G, O, rd32(rd32(rd32(O) + 0xC8)), rd32(own), rd32(own + 16)); for (int q = 0; q < 12; q++) { uint32_t w; memcpy(&w, (const uint8_t*)t + q * 4, 4); w = _byteswap_ulong(w); if (w != rd32(G + q * 4)) fprintf(stderr, " +%X %08X/%08X", q * 4, rd32(G + q * 4), w); } fprintf(stderr, "\n"); }
         break; }
-    case 0x2601F8: {
+    case PGM(0x2601F8): {
         const uint32_t env = rd32((uint32_t)c.gpr[2] - 0x7C2C), g = rd32(rd32(env - 0x7FD8)), st = rd32(env - 0x7FF8) + 0x8F8, cur = rd32(g + 8), end = rd32(g + 4), m0 = rd32(st);
         e.orig(ctx); drain(ctx); const uint32_t to = rd32(g + 8), m1 = rd32(st); if (rd32(g + 4) != end || to < cur || to - cur > 4096) break;   /* a new buffer: nothing to hold it against */
         if (to > cur) r[0] = { cur, to - cur }; keep(); vm_write32(g + 8, cur); vm_write32(st, m0); e.neu(&c); drain(&c); same(); ok = ok && rd32(g + 8) == to && rd32(st) == m1; break; }
@@ -718,7 +719,7 @@ static void grain_note(ppu_context* ctx, int w)
 }
 void func_0025BB90_nat(ppu_context* ctx)
 {
-    if (__builtin_expect(s_grl, 0) && (ctx->lr == 0xBCC68 || ctx->lr == 0xBCF38)) grain_note(ctx, ctx->lr == 0xBCF38);
+    if (__builtin_expect(s_grl, 0) && (ctx->lr == PGM(0xBCC68) || ctx->lr == PGM(0xBCF38))) grain_note(ctx, ctx->lr == PGM(0xBCF38));
     func_0025BB90_natw(ctx);
 }
 NATW(0025B920, 61)
@@ -792,7 +793,7 @@ void func_00114F60_nat(ppu_context* ctx)
     func_00114F60(ctx);
 }
 /* PPU_REPLAY_GAME: the entry the game calls, check mode and all */
-void (*nat_game(uint32_t a))(ppu_context*) { switch (a) { case 0xD9BE0: return func_000D9BE0_nat; case 0xDA6D8: return func_000DA6D8_nat; case 0x2CF5C8: return func_002CF5C8_nat; case 0x2235C0: return func_002235C0_nat; case 0x222D30: return func_00222D30_nat; case 0x2601F8: return func_002601F8_nat; case 0x21FB90: return func_0021FB90_nat; case 0x21F4B8: return func_0021F4B8_nat; case 0x2223C8: return func_002223C8_nat; case 0x21EB68: return func_0021EB68_nat; case 0x21E880: return func_0021E880_nat; case 0x22D2D0: return func_0022D2D0_nat; case 0x35B480: return func_0035B480_nat; case 0x35EE70: return func_0035EE70_nat; case 0x207D10: return func_00207D10_nat; case 0x204138: return func_00204138_nat; case 0x2078F8: return func_002078F8_nat; } return nullptr; }
+void (*nat_game(uint32_t a))(ppu_context*) { switch (a) { case PGM(0xD9BE0): return func_000D9BE0_nat; case PGM(0xDA6D8): return func_000DA6D8_nat; case PGM(0x2CF5C8): return func_002CF5C8_nat; case PGM(0x2235C0): return func_002235C0_nat; case PGM(0x222D30): return func_00222D30_nat; case PGM(0x2601F8): return func_002601F8_nat; case PGM(0x21FB90): return func_0021FB90_nat; case PGM(0x21F4B8): return func_0021F4B8_nat; case PGM(0x2223C8): return func_002223C8_nat; case PGM(0x21EB68): return func_0021EB68_nat; case PGM(0x21E880): return func_0021E880_nat; case PGM(0x22D2D0): return func_0022D2D0_nat; case PGM(0x35B480): return func_0035B480_nat; case PGM(0x35EE70): return func_0035EE70_nat; case PGM(0x207D10): return func_00207D10_nat; case PGM(0x204138): return func_00204138_nat; case PGM(0x2078F8): return func_002078F8_nat; } return nullptr; }
 
 /* NAT_FUZZ=<rounds> with PPU_REPLAY=<recording> (ppu_replay.cpp): random lines of points through the originals of 000D12C0 and
  * 00383F48 and through the new ones; the game's constants come from the recording's memory. Scratch: 1 MB of fresh guest memory. */

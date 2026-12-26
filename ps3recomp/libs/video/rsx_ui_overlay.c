@@ -543,8 +543,12 @@ volatile float g_skip_hold = 0.0f;
 extern volatile float g_audio_fade;   /* cellAudio.c */
 volatile int g_ui_fps_cap = -2;      /* -2 not set (launcher F7 behaviour), 0 off, 1 auto (v209), else fps -- infamous_clock_probe.h */
 volatile int g_ui_kbm_glyphs = -1;   /* -1 env, 0 controller, 1 auto, 2 keyboard/mouse -- rsx_d3d12_backend.c */
+volatile int g_ui_pad_icons = -1;    /* local: -1 env, 0 automatic, 1 the game's own, 2.. a set -- rsx_padicons.h */
+volatile int g_ui_pad_cross = -1;    /* local: -1 env, 0 hide the black cross behind the HUD's four buttons, 1 keep it */
+const char* rsx_pi_auto(void); const char* rsx_pi_mod(void);
 volatile int g_ui_mouse_speed = 0;   /* 0 env, else px/s for a full stick -- cellPad.c */
 volatile int g_set_vsync = -1;       /* -1 env, 0/1 -- rsx_d3d12_backend.c present_sync_interval */
+int rsx_back_buffers(void);            /* rsx_d3d12_backend.c: picture buffers in use */
 /* local: detail distances, live (0 / -1 = as started): rsx_d3d12_backend.c lodtab_tick; lodx_v231.h; car_v233.h; infamous_clock_probe.h; stubs.cpp */
 volatile float g_set_lod_class = 0.0f, g_set_car_park = 0.0f;
 volatile int g_set_lod_shadow = -1, g_set_adapt_lod = -1, g_set_anim_lod = -1;
@@ -582,13 +586,18 @@ static MItem s_mi[] = {
     { "UPSCALER",        "Upscaling",          0, 5, { "off", "fsr1_ultra", "fsr1_quality", "fsr1_balanced", "fsr1_performance" },
                                                      { "Off", "FSR 1.0 Ultra Quality", "FSR 1.0 Quality", "FSR 1.0 Balanced", "FSR 1.0 Performance" } },
 #endif
-#ifdef PS3RECOMP_FFX
+#ifdef PS3RECOMP_FFX_FG   /* not in a normal build: PS3RECOMP_FSR_FG in CMakeLists.txt */
     { "FSR_FG",          "Frame Generation",   1, 2, { "0", "1" }, { "Off", "On (FSR)" } },
 #endif
     { "PRESENT_VSYNC",   "VSync",              0, 2, { "0", "1" }, { "Off", "On" } },
+    { "BACK_BUFFERS",    "Buffering",          0, 2, { "3", "2" }, { "Triple", "Double" } },
     { "UI_FPS_CAP",      "Frame Rate Limit",   0, 16, { "0", "240", "200", "180", "165", "144", "120", "100", "90", "82", "72", "60", "50", "45", "40", "30" },
                                                      { "Off", "240 FPS", "200 FPS", "180 FPS", "165 FPS", "144 FPS", "120 FPS", "100 FPS", "90 FPS", "82 FPS", "72 FPS", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS" } },   /* v209b: Auto removed; local: 72..240 added, stays a < > row (mi_slider) */
     { "KBM_GLYPHS",      "Button Prompts",     0, 3, { "1", "0", "2" }, { "Automatic", "Controller", "Keyboard & Mouse" } },
+    /* local: our own button icons (rsx_padicons.h, tools/make_pad_icons.py), order = PAD_KIND_* in pad_sdl3.h */
+    { "PAD_ICONS",       "Controller Icons",   0, 9, { "auto", "original", "ds3", "ds4", "ds5", "x360", "xone", "xser", "swpro" },
+                                                     { "Automatic", "Original (PS3)", "DualShock 3", "DualShock 4", "DualSense", "Xbox 360", "Xbox One", "Xbox Series", "Switch Pro" } },
+    { "PAD_CROSS",       "Black Cross Behind Buttons", 0, 2, { "0", "1" }, { "Hidden", "Shown (original)" } },
     { "PAD_MOUSE_SPEED", "Mouse Speed",        0, 5, { "900", "650", "450", "325", "225" }, { "1 (Slow)", "2", "3", "4", "5 (Fast)" } },
     /* local: controller sticks (cellPad.c): the port's extra dead zone, the game's own dead zone per stick, camera turn acceleration */
     { "PAD_PORT_DZ",     "Extra Stick Dead Zone (port)", 0, 2, { "0", "1" }, { "Off", "On (24%)" } },
@@ -644,16 +653,16 @@ static float s_tab_r[TAB_N][4];
 static float s_trk_x0[MR_N], s_trk_x1[MR_N];   /* slider tracks of the last layout (0 = not a slider) */
 static int mi_live_gfx(const char* k)   /* the graphics settings rsx_gfxset.h switches while the game runs */
 {
-    static const char* const g[] = { "RES_SCALE", "UPSCALER", "SHADOWS", "SHADOW_RES", "SHADOW_DIST", "DIST_BLUR", "TEX_ANISO", "TEX_MIPS" };
+    static const char* const g[] = { "RES_SCALE", "UPSCALER", "SHADOWS", "SHADOW_RES", "SHADOW_DIST", "DIST_BLUR", "TEX_ANISO", "TEX_MIPS", "BACK_BUFFERS" };
     for (int i = 0; i < (int)(sizeof g / sizeof g[0]); i++) if (!strcmp(k, g[i])) return 1;
     return 0;
 }
 static int mi_tab(int i)
 {
     const char* k = s_mi[i].key;
-    static const char* const video[] = { "FULLSCREEN", "RES_SCALE", "UPSCALER", "FSR_FG", "PRESENT_VSYNC", "UI_FPS_CAP" };
+    static const char* const video[] = { "FULLSCREEN", "RES_SCALE", "UPSCALER", "FSR_FG", "PRESENT_VSYNC", "BACK_BUFFERS", "UI_FPS_CAP" };
     if (i >= MOD_0) return *k ? TAB_MODS : -1;
-    if (!strncmp(k, "PAD_", 4)) return TAB_CONTROLS;
+    if (!strncmp(k, "PAD_", 4) || !strcmp(k, "KBM_GLYPHS")) return TAB_CONTROLS;
     for (int v = 0; v < (int)(sizeof video / sizeof video[0]); v++) if (!strcmp(k, video[v])) return TAB_VIDEO;
     if (mi_live_gfx(k) || strstr(k, "LOD") || !strcmp(k, "CAR_PARK_SCALE")) return TAB_GRAPHICS;
     return TAB_GENERAL;
@@ -661,7 +670,7 @@ static int mi_tab(int i)
 static int tab_side(int t) { return t == TAB_VIDEO || t == TAB_GRAPHICS || t == TAB_MODS; }
 static int mi_restart(int i)   /* resolution and upscaler wait for the next start while FSR frame generation runs */
 {
-    return s_mi[i].restart || ((!strcmp(s_mi[i].key, "RES_SCALE") || !strcmp(s_mi[i].key, "UPSCALER")) && rsx_gfxset_fixed());
+    return s_mi[i].restart || ((!strcmp(s_mi[i].key, "RES_SCALE") || !strcmp(s_mi[i].key, "UPSCALER") || !strcmp(s_mi[i].key, "BACK_BUFFERS")) && rsx_gfxset_fixed());
 }
 /* a few lines under the rows of the Video and Graphics tabs, for the selected one */
 static const char* mi_help(int i)
@@ -670,6 +679,7 @@ static const char* mi_help(int i)
         { "RES_SCALE",       "Output size of the picture. Costs GPU time only." },
         { "UPSCALER",        "Renders smaller and rebuilds the full picture. DLAA, Native AA and DLSS / FSR also smooth edges." },
         { "PRESENT_VSYNC",   "Waits for the screen: no torn pictures, but never faster than its refresh rate." },
+        { "BACK_BUFFERS",    "Double can be a little more responsive with VSync on; triple is usually smoother." },
         { "UI_FPS_CAP",      "Highest frame rate. A limit saves power and heat." },
         { "FSR_FG",          "AMD frame generation: one made-up frame between two real ones." },
         { "SHADOWS",         "Off puts everything in full light. Only for comparing or very weak GPUs." },
@@ -682,6 +692,9 @@ static const char* mi_help(int i)
         { "LOD_SHADOW_ORIG", "Same as Picture: shadows are cast by the detailed models as far out as you see them. Costs CPU time." },
         { "CAR_PARK_SCALE",  "How far away parked cars appear and vanish." },
         { "ANIM_LOD",        "Every 2nd Frame: simple characters move at half the frame rate. Saves CPU time." },
+        { "KBM_GLYPHS",      "Which buttons the game's prompts show. Automatic follows what you used last." },
+        { "PAD_ICONS",       "The look of the controller buttons. Automatic follows the controller in use. Drawn for this version, not official icons. Button mods (Mods tab) are prioritized." },
+        { "PAD_CROSS",       "The faint black cross behind the four buttons while you play. Always shown with the Original (PS3) icons." },
         { "ADAPT_LOD",       "Brings the detail distance down towards the original while the game runs below 60 FPS." },
     };
     if (s_menu_tab == TAB_MODS && (i < MOD_0 || i >= MI_N))
@@ -699,6 +712,15 @@ static const char* mi_help(int i)
     }
     for (int k = 0; k < (int)(sizeof h / sizeof h[0]); k++) if (!strcmp(s_mi[i].key, h[k][0])) return h[k][1];
     return "";
+}
+/* the text of the row's value: Automatic also says which controller it found; a button mod that is on is named, because it counts first */
+static const char* mi_shown(int i)
+{
+    const MItem* m = &s_mi[i]; static char t[64]; const char* a;
+    if (strcmp(m->key, "PAD_ICONS")) return m->name[m->cur];
+    if (rsx_pi_mod()) { snprintf(t, sizeof t, "%s (mod in use)", m->name[m->cur]); return t; }
+    if (m->cur != 0 || !(a = rsx_pi_auto())) return m->name[m->cur];
+    snprintf(t, sizeof t, "Automatic (%s)", a); return t;
 }
 static int mi_slider(int i) { return i < MI_N && s_mi[i].n >= 11 && strcmp(s_mi[i].key, "UI_FPS_CAP"); }
 /* the rows of the current tab: its settings, then Reset to Defaults, Back and Quit Game */
@@ -738,6 +760,8 @@ static void menu_apply(int i, HWND hwnd)
     else if (!strcmp(m->key, "UI_FPS_CAP")) g_ui_fps_cap = atoi(v);
     else if (!strcmp(m->key, "CUTSCENE_SKIP")) g_ui_comic_skip = atoi(v);
     else if (!strcmp(m->key, "KBM_GLYPHS")) g_ui_kbm_glyphs = atoi(v);
+    else if (!strcmp(m->key, "PAD_ICONS")) g_ui_pad_icons = m->cur;
+    else if (!strcmp(m->key, "PAD_CROSS")) g_ui_pad_cross = atoi(v);
     else if (!strcmp(m->key, "PAD_MOUSE_SPEED")) g_ui_mouse_speed = atoi(v);
     else if (!strcmp(m->key, "PAD_PORT_DZ")) g_ui_pad_port_dz = atoi(v);
     else if (!strcmp(m->key, "PAD_DZ_RIGHT")) g_ui_pad_dz_r = atoi(v);
@@ -1105,7 +1129,7 @@ static void build_menu(void)
                   rect(x0 - ov, y + rh - 6.0f, x1 + ov, y + rh - 4.0f, bl, bl, 0); }
         const float* col = on ? wt : gr;
         if (r < MI_N) {
-            const MItem* m = &s_mi[r];
+            const MItem* m = &s_mi[r]; const char* const vn = mi_shown(r);
             int ll = (int)strlen(m->label);
             if (r >= MOD_0 && text_width(m->label, ll, lsz) > x1 - x0 - lsz * 4.5f) {   /* a mod's name can be any length */
                 while (ll > 1 && text_width(m->label, ll, lsz) > x1 - x0 - lsz * 5.5f) ll--;
@@ -1124,7 +1148,7 @@ static void build_menu(void)
                 const char* nm = m->name[m->cur];
                 text_draw(nm, (int)strlen(nm), x1 - text_width(nm, (int)strlen(nm), lsz), y, lsz, on ? wt : gr);
             } else {
-            char v[96]; snprintf(v, sizeof v, "%s   %s   %s", on ? "<" : " ", s_mi_own[r] && getenv(m->key) && *getenv(m->key) ? getenv(m->key) : m->name[m->cur], on ? ">" : " ");
+            char v[96]; snprintf(v, sizeof v, "%s   %s   %s", on ? "<" : " ", s_mi_own[r] && getenv(m->key) && *getenv(m->key) ? getenv(m->key) : vn, on ? ">" : " ");
             text_draw(v, (int)strlen(v), x1 - text_width(v, (int)strlen(v), lsz), y, lsz, on ? wt : gr);
             }
         } else {
@@ -1418,6 +1442,15 @@ static void hf_frame(float ms)
     s_hf[s_hf_i & (HF_N - 1)] = ms; s_hf_i++; if (s_hf_n < HF_N) s_hf_n++;
 }
 static double s_fps_val = 0.0;
+static void fps_log(double v)   /* PS3_TELEM: how steady the shown number is, every 10 s */
+{
+    static int on = -1; if (on < 0) { const char* e = getenv("PS3_TELEM"); on = e && *e == '1'; }
+    static double lo = 1e9, hi = 0, sum = 0; static int k = 0;
+    if (!on) return;
+    if (v < lo) lo = v; if (v > hi) hi = v; sum += v;
+    if (++k < 20) return;
+    fprintf(stderr, "[FPSSHOWN] 10 s of the counter: %.1f to %.1f, mean %.1f%c", lo, hi, sum / k, 10); lo = 1e9; hi = sum = 0; k = 0;
+}
 static void fps_tick(void)
 {
     static LARGE_INTEGER f, t0; static unsigned n = 0;
@@ -1426,7 +1459,7 @@ static void fps_tick(void)
     n++;
     { static LARGE_INTEGER tp; if (tp.QuadPart) hf_frame((float)((double)(t.QuadPart - tp.QuadPart) * 1000.0 / (double)f.QuadPart)); tp = t; }
     const double dt = (double)(t.QuadPart - t0.QuadPart) / (double)f.QuadPart;
-    if (dt >= 0.5) { s_fps_val = n / dt; n = 0; t0 = t; if (g_uiov_show_fps == 2) { hf_lows(); hf_cpu(); } }
+    if (dt >= 0.5) { s_fps_val = n / dt; n = 0; t0 = t; fps_log(s_fps_val); if (g_uiov_show_fps == 2) { hf_lows(); hf_cpu(); } }
 }
 /* local (2026-12-20) REC key (F7, rsx_d3d12_backend.c WndProc): records the same profile as "Profile inFamous.cmd" -- the
  * frame/job timeline (ps3_ftrace.h) and the main thread's call chains every 1 ms (ppu_loader.cpp) -- into
@@ -1540,7 +1573,9 @@ static void hud_detail(void)
         DEVMODEW dm; static float hz = 0; static ULONGLONG hz_t = 0; const ULONGLONG now = GetTickCount64();
         if (now - hz_t > 5000) { hz_t = now; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm; hz = EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) ? (float)dm.dmDisplayFrequency : 0; }
         if (g_ui_fps_cap > 1 && s_fps_val > g_ui_fps_cap * 0.985) w = "frame rate limit";
-        else if (g_set_vsync == 1 && hz > 1 && s_fps_val > hz * 0.985) w = "VSync";
+        else if ((g_set_vsync == 1 || rsx_back_buffers() == 2) && hz > 1)   /* two buffers wait for the screen even with VSync off; a frame that misses a refresh waits for the next one: 165 Hz gives 165, 82.5, 55, 41.3 */
+            for (int d = 1; d <= 4; d++) if (fabs(s_fps_val - hz / d) < hz / d * 0.015) { static char vs[48];
+                const char* nm = g_set_vsync == 1 ? "VSync" : "screen"; if (d == 1) w = nm; else { snprintf(vs, sizeof vs, "%s (%.0f Hz / %d)", nm, hz, d); w = vs; } break; }
     }
     if (ms > 0) hud_text(l, y0 + 151.0f, 15.0f, gr, 0, "Limited by: %s", w);
 }

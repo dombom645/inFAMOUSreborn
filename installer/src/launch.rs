@@ -1,6 +1,7 @@
 //! Starting an installed game (`installer/launch.txt`) and its settings (`settings.ini`). No GUI code here;
 //! `src/bin/infamous-launch.rs` draws the pages.
 
+use crate::sdk::{self, Kit};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -207,6 +208,14 @@ const DISPLAY: &[Row] = &[
         fallback: 0,
     },
     Row {
+        key: "BACK_BUFFERS",
+        label: "Buffering",
+        hint: "Double can be a little more responsive with V-Sync on; triple is usually smoother.",
+        vals: &["3", "2"],
+        names: &["Triple", "Double"],
+        fallback: 0,
+    },
+    Row {
         key: "UI_FPS_CAP",
         label: "Frame Rate Limit",
         hint: "Upper limit for the frame rate.",
@@ -225,7 +234,7 @@ const DISPLAY: &[Row] = &[
 const UPSCALER_BOTH: Row = Row {
     key: "UPSCALER",
     label: "Upscaling",
-    hint: "NVIDIA DLSS needs an RTX graphics card; AMD FSR works on any modern GPU.",
+    hint: "NVIDIA DLSS needs an RTX graphics card; AMD FSR works on any modern graphics card.",
     vals: &[
         "off",
         "dlaa",
@@ -323,15 +332,6 @@ const UPSCALER_FSR1: Row = Row {
     names: &["Off","FSR 1.0 Ultra Quality","FSR 1.0 Quality","FSR 1.0 Balanced","FSR 1.0 Performance",],
     fallback: 0,
 };
-const FRAME_GEN: Row = Row {
-    key: "FSR_FG",
-    label: "Frame Generation",
-    hint: "AMD FSR frame generation.",
-    vals: &["0", "1"],
-    names: &["Off", "On (FSR)"],
-    fallback: 0,
-};
-
 const QUALITY: &[Row] = &[
     Row {
         key: "SHADOWS",
@@ -430,6 +430,32 @@ const CONTROLS: &[Row] = &[
         hint: "Automatic follows whichever device you used last.",
         vals: &["1", "0", "2"],
         names: &["Automatic", "Controller", "Keyboard & Mouse"],
+        fallback: 0,
+    },
+    Row {
+        key: "PAD_ICONS",
+        label: "Controller Icons",
+        hint: "The look of the controller buttons. Automatic follows the controller in use. Drawn for this version, not official icons. Button mods are prioritized.",
+        vals: &["auto", "original", "ds3", "ds4", "ds5", "x360", "xone", "xser", "swpro"],
+        names: &[
+            "Automatic",
+            "Original (PS3)",
+            "DualShock 3",
+            "DualShock 4",
+            "DualSense",
+            "Xbox 360",
+            "Xbox One",
+            "Xbox Series",
+            "Switch Pro",
+        ],
+        fallback: 0,
+    },
+    Row {
+        key: "PAD_CROSS",
+        label: "Black Cross Behind Buttons",
+        hint: "The faint black cross behind the four buttons while you play. Always shown with the Original (PS3) icons.",
+        vals: &["0", "1"],
+        names: &["Hidden", "Shown (original)"],
         fallback: 0,
     },
     Row {
@@ -575,10 +601,12 @@ const INI_ORDER: &[&str] = &[
     "FULLSCREEN",
     "RES_SCALE",
     "UPSCALER",
-    "FSR_FG",
     "PRESENT_VSYNC",
+    "BACK_BUFFERS",
     "UI_FPS_CAP",
     "KBM_GLYPHS",
+    "PAD_ICONS",
+    "PAD_CROSS",
     "PAD_MOUSE_SPEED",
     "PAD_PORT_DZ",
     "PAD_DZ_RIGHT",
@@ -726,10 +754,12 @@ pub struct State {
     effective: BTreeMap<&'static str, usize>,
     cur: BTreeMap<&'static str, usize>,
     pub features: Option<Features>,
+    /// Also offer the options whose kit is not in this build yet (see `missing_kit`).
+    kits: bool,
 }
 
 impl State {
-    pub fn new(launch: Launch) -> Self {
+    pub fn new(launch: Launch, kits: bool) -> Self {
         let ini = std::fs::read_to_string(launch.settings_path())
             .map(|t| {
                 t.lines()
@@ -746,6 +776,7 @@ impl State {
             effective: BTreeMap::new(),
             cur: BTreeMap::new(),
             features,
+            kits,
         };
         s.sync_rows();
         s
@@ -762,14 +793,11 @@ impl State {
         let (size, sync) = DISPLAY.split_at(2);
         let mut video: Vec<&'static Row> = size.iter().collect();
         if let Some(f) = self.features {
-            match (f.dlss, f.fsr) {
+            match (f.dlss || self.kits, f.fsr || self.kits) {
                 (true, true) => video.push(&UPSCALER_BOTH),
                 (true, false) => video.push(&UPSCALER_DLSS),
                 (false, true) => video.push(&UPSCALER_FSR),
                 _ => video.push(&UPSCALER_FSR1),
-            }
-            if f.fsr {
-                video.push(&FRAME_GEN);
             }
         }
         video.extend(sync.iter());
@@ -783,6 +811,26 @@ impl State {
 
     fn rows(&self) -> Vec<&'static Row> {
         self.groups().into_iter().flat_map(|(_, r)| r).collect()
+    }
+
+    /// The kit that has to be added before the game can use value `i` of a row.
+    pub fn missing_kit(&self, r: &Row, i: usize) -> Option<&'static Kit> {
+        let f = self.features?;
+        let v = r.vals[i];
+        match r.key {
+            "UPSCALER" if !f.dlss && v.starts_with("dl") => Some(&sdk::DLSS),
+            "UPSCALER" if !f.fsr && v.starts_with("fsr_") => Some(&sdk::FSR),
+            _ => None,
+        }
+    }
+
+    /// Write a value whose row may not be known yet (the new exe has not been looked through).
+    pub fn set_value(&mut self, key: &str, v: &str) -> Result<(), String> {
+        self.ini.insert(key.to_string(), v.to_string());
+        self.cur.remove(key);
+        self.effective.remove(key);
+        self.sync_rows();
+        self.save()
     }
 
     /// Choose value `i` of a row and write settings.ini.
@@ -828,6 +876,7 @@ impl State {
                 .ini
                 .get(r.key)
                 .and_then(|v| r.find(v))
+                .filter(|&i| self.missing_kit(r, i).is_none())
                 .unwrap_or_else(|| self.default_index(r));
             self.effective.insert(r.key, k);
             self.cur.insert(r.key, k);
@@ -924,7 +973,6 @@ mod tests {
             .chain(GAME)
             .collect();
         rows.extend(upscalers);
-        rows.push(&FRAME_GEN);
         for r in &rows {
             assert!(menu.contains(&format!("{{ \"{}\"", r.key)), "{}", r.key);
             assert_eq!(r.vals.len(), r.names.len(), "{}", r.key);
@@ -939,8 +987,8 @@ mod tests {
                 continue;
             };
             let key = rest.split('"').next().unwrap();
-            // Only in test builds of the game.
-            if key != "CUTSCENE_SKIP" {
+            // Only in test builds of the game, or left out of normal builds (PS3RECOMP_FSR_FG).
+            if !["CUTSCENE_SKIP", "FSR_FG"].contains(&key) {
                 assert!(rows.iter().any(|r| r.key == key), "{key}");
             }
         }

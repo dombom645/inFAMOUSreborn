@@ -1,7 +1,7 @@
 //! The setup program's engine: requirement checks and installs, game checks, and the install
 //! worker. No GUI code here; `src/bin/infamous-launch.rs` draws the pages.
 
-use crate::{game, iso, lock, manifest::Manifest, payload, pipeline, toolchain, util};
+use crate::{game, iso, lock, manifest::Manifest, payload, pipeline, sdk::Kit, toolchain, util};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -579,11 +579,13 @@ pub fn find_source(exe: &Path) -> Result<SourceInfo, String> {
         .ok_or("This copy of the program has no port files inside it, and it is not in an install folder.\nDownload it again from the project page.")?;
     let manifest =
         Manifest::load(&root.join("installer").join("infamous.toml")).map_err(|e| e.to_string())?;
-    if lock::Lock::load(&root.join("installer").join("generated.lock"))
-        .map_err(|e| e.to_string())?
-        .is_none()
-    {
-        return Err("This checkout has no patch set yet (installer/generated.lock). Run `infamous-installer make-patches` first.".into());
+    for ed in &manifest.editions {
+        if lock::Lock::load(&root.join("installer").join(&ed.lock))
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("This checkout has no patch set yet (installer/{}). Run `infamous-installer make-patches` first.", ed.lock));
+        }
     }
     let ext = if cfg!(windows) { ".exe" } else { "" };
     // Next to this program (cargo's output, installer/bin), or where an install has it.
@@ -593,7 +595,7 @@ pub fn find_source(exe: &Path) -> Result<SourceInfo, String> {
         .find(|p| p.is_file())
         .ok_or_else(|| format!("infamous-installer{ext} is missing. Build everything with `cargo build --release` in the installer folder."))?;
     let launcher = exe.to_path_buf();
-    let skip: Vec<String> = manifest.link_name.iter().cloned().collect();
+    let skip = manifest.link_names();
     let files = pipeline::export_files(&manifest, &root, &skip).map_err(|e| e.to_string())?;
     let bytes = files
         .iter()
@@ -666,6 +668,8 @@ pub struct InstallOpts {
     pub start_menu: bool,
     pub game_title: String,
     pub link_name: String,
+    /// NVIDIA's or AMD's files to get first; the player has accepted their license.
+    pub kit: Option<&'static Kit>,
 }
 
 #[derive(Default)]
@@ -1007,6 +1011,27 @@ fn install(
     };
     if stopped() {
         return Err("cancelled".into());
+    }
+
+    if let Some(k) = o.kit {
+        set(0.03, &format!("Downloading {}", k.name), "");
+        log(format!("{} {} from {}", k.name, k.version, k.page()));
+        k.download(
+            &o.location,
+            &|d, t, file| {
+                set(
+                    0.03 + 0.22 * d as f32 / t.max(1) as f32,
+                    "",
+                    &format!(
+                        "{} of {}  ·  {file}",
+                        util::human_bytes(d),
+                        util::human_bytes(t)
+                    ),
+                )
+            },
+            &stopped,
+        )?;
+        log(format!("{} files are complete.", k.name));
     }
 
     // 3. Regenerate, patch and build (the command-line installer).

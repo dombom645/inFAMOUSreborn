@@ -9,6 +9,11 @@ project(inFamousRecomp
 # PORT_SCRUB_PRIVATE (player installs only, set by installer/infamous.toml): removes obsolete files
 # left behind by older setups. Never runs in a source tree (.git or github/ at the root, or no .installer/).
 # ---------------------------------------------------------------------------
+# Which disc the generated code comes from: EU = BCES00220, US = BCUS98119 (ps3emu/region_addr.h)
+set(PORT_REGION EU CACHE STRING "EU or US")
+if(PORT_REGION STREQUAL "US")
+    add_compile_definitions(PORT_REGION_US=1)
+endif()
 option(PORT_SCRUB_PRIVATE "Remove obsolete files left by older setups" OFF)
 get_filename_component(_scrub_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 if(PORT_SCRUB_PRIVATE AND EXISTS "${_scrub_root}/.installer"
