@@ -25,7 +25,9 @@ uint32_t g_sys_mem_bump_ptr = 0;
  * against an RPCS3 boot log of Yakuza: Dead Souls); the window is outside
  * the pre-committed main region, so pages are committed on demand. */
 #define SYS_MEM_ALLOC_BASE  0x40000000u
-#define SYS_MEM_ALLOC_END   0x50000000u
+#define SYS_MEM_ALLOC_END   0x4FE00000u
+#define SYS_MEM_HOST_AREA   0x4FE00000u     /* the last 2 MB: ps3_host_area() */
+#define SYS_MEM_HOST_SIZE   0x00200000u
 
 static uint32_t s_total_allocated = 0;
 
@@ -40,6 +42,17 @@ static pthread_mutex_t s_bump_mtx = PTHREAD_MUTEX_INITIALIZER;
 static void bump_lock(void)   { pthread_mutex_lock(&s_bump_mtx); }
 static void bump_unlock(void) { pthread_mutex_unlock(&s_bump_mtx); }
 #endif
+
+/* local: guest memory for the port's own use (rsx_gfxset.h, CULL_POOL); the game's allocations never reach it. 0 = no room */
+uint32_t ps3_host_area(uint32_t size)
+{
+    static uint32_t used = 0; uint32_t a = 0;
+    size = VM_ALIGN_UP(size, 0x10000u);
+    bump_lock();
+    if (size && size <= SYS_MEM_HOST_SIZE - used && vm_commit(SYS_MEM_HOST_AREA + used, size) == CELL_OK) { a = SYS_MEM_HOST_AREA + used; used += size; }
+    bump_unlock();
+    return a;
+}
 
 static void write_be32(uint32_t addr, uint32_t val)
 {

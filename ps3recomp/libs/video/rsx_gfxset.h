@@ -152,6 +152,31 @@ static void shadow_cull_tick(void)
     if (seen) have = d;
     if (set && logged < 12) { logged++; fprintf(stderr, "[SHADOW] small-triangle test of %u of %u shadow views now at %ux%u%c", set, seen, d, d, 10); }
 }
+/* local CULL_POOL=<KB> (default 0 = the game's 360): room for the lists of visible objects. Every view's list goes into one pool that all
+ * jobs of a frame share (jobmod_50f371dc382d 0x456C). A list that no longer fits is dropped whole, so at a high detail distance other
+ * objects were missing in every frame, by the order the jobs finished in: they blinked. The game needs up to 280 KB at the normal
+ * distance, 629 KB were seen at 3x. The pool: [0x00915000] = next free, +4 = start, +8 = end; the game sets "next" back to the start
+ * every frame. Moved to an own area once, before the first list. */
+static void cull_pool_tick(void)
+{
+    static int st = 0; extern uint8_t* vm_base; extern uint32_t ps3_host_area(uint32_t size);
+    const u32 p = 0x00915000u;
+    if (st || !vm_base) return;
+    const char* e = getenv("CULL_POOL"); const int kb = e ? atoi(e) : 0;
+    if (kb <= 360) { st = 1; return; }
+    const u32 b = lod_be(p + 4u);
+    if (!b) return;                                              /* not made yet */
+    st = 1;
+    if (b < 0x40000000u || b >= 0x4F000000u || lod_be(p + 8u) != b + 0x5A000u || lod_be(p) != b) {
+        fprintf(stderr, "[CULL_POOL] pool not as expected (0x%X 0x%X 0x%X) -- left alone%c", lod_be(p), b, lod_be(p + 8u), 10); return; }
+    const u32 n = (kb > 2048 ? 2048u : (u32)kb) << 10, a = ps3_host_area(n);
+    if (!a) { fprintf(stderr, "[CULL_POOL] no room -- left alone%c", 10); return; }
+    /* the end last: until then a list would be dropped, never written past the old pool */
+    *(volatile u32*)(vm_base + p + 4u) = __builtin_bswap32(a); *(volatile u32*)(vm_base + p) = __builtin_bswap32(a);
+    MemoryBarrier();
+    *(volatile u32*)(vm_base + p + 8u) = __builtin_bswap32(a + n);
+    fprintf(stderr, "[CULL_POOL] lists of visible objects: %u KB at 0x%X (the game's: 360 KB at 0x%X)%c", n >> 10, a, b, 10);
+}
 /* CULLVP (render_frame_exec) knows the normal picture's block at the game's size and at the current scale only: put back
  * the game's size before the scale changes, it sets the new one with the next frame. */
 static void cull_block_reset(void)
@@ -253,7 +278,7 @@ static void gfx_res_apply(void)
 }
 static __declspec(noinline) void gfxset_tick(void)
 {
-    shadow_dist_tick(); shadow_cull_tick();
+    shadow_dist_tick(); shadow_cull_tick(); cull_pool_tick();
     LONG p = s_gs_pend;
     if (!p || !s_present_this_frame || !s_d3d.device) return;
     if ((p & GS_RES) && GetTickCount64() - s_gs_res_ms < GS_WAIT_MS) p &= ~GS_RES;
