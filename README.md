@@ -177,7 +177,6 @@ Good to know:
 
 - With other button prompts, the lines on the game's Controls page keep their places from the PlayStation 3 controller, so a
   few of them point at the wrong part.
-- Mods that paint the lightning black do not show: the game draws its lightning as light, and black adds no light.
 - Mods that replace whole `.xpp` files (new models, for example) do not work.
 
 ## DLSS and FSR (optional)
