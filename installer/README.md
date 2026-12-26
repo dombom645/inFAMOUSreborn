@@ -82,8 +82,10 @@ One program, `src/bin/infamous-launch.rs`:
   them) → Install location → progress bar. The download carries the whole publishable tree inside itself, extracts it to
   the chosen folder, copies the game out of the disc image, runs `infamous-installer install` there, puts itself into
   the folder as `inFamous.exe` and creates desktop/Start-menu shortcuts.
-* **Installed:** the launcher, with **Play**, **Settings** (`settings.ini`, the same rows as the in-game menu) and
-  **Updates** (update, repair, install somewhere else).
+* **Installed:** the launcher, with **Play**, **Settings** (`settings.ini`, the same tabs and rows as the in-game menu),
+  **Mods** (`src/mods.rs`: finds, unpacks and switches picture mods; must name them exactly as `rsx_picmods.h` does),
+  **Saves** (`src/saves.rs`: backups, restore, copy from another install) and **Updates** (update, repair, install
+  somewhere else).
 
 It finds the installed game in its own folder, or in the folder of the last install
 (`%LOCALAPPDATA%\inFamous PC\location.txt`). It never picks a git checkout by itself, and `update` refuses one, because

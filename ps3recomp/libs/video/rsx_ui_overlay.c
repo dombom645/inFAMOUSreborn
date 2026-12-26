@@ -616,8 +616,17 @@ static MItem s_mi[] = {
     /* v243K (from PR #25): game language (dialogue, subtitles, HUD); cellSysutil.c + infamous_lang.h read PS3_LANG */
     { "PS3_LANG",        "Language",           1, 12, { "english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t" },
                                                       { "English (US)", "English (UK)", "French", "German", "Italian", "Spanish", "Dutch", "Polish", "Portuguese", "Russian", "Korean (text)", "Chinese (text)" } },
+    /* local: the Mods tab, filled by menu_init from the mods folder (rsx_picmods.h) */
+#define MOD_ROW { "", "", 0, 2, { "1", "0" }, { "On", "Off" } }
+#define MOD_ROW16 MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW, MOD_ROW
+    MOD_ROW16, MOD_ROW16, MOD_ROW16, MOD_ROW16
 };
 #define MI_N ((int)(sizeof s_mi / sizeof s_mi[0]))
+#define MOD_N 64                  /* PM_UNITS in rsx_picmods.h */
+#define MOD_VIS 13                /* rows of the Mods tab on screen; more of them scroll */
+#define MOD_0 (MI_N - MOD_N)      /* first row of the Mods tab */
+int rsx_pm_count(void); const char* rsx_pm_name(int i); const char* rsx_pm_envkey(int i); void rsx_pm_set(int i, int on);
+int rsx_pm_info(int i, int* total, int* found, int* other); const char* rsx_pm_above(int i, int* n);
 enum { MR_RESET = MI_N, MR_RESUME = MI_N + 1, MR_QUIT = MI_N + 2, MR_N = MI_N + 3 };   /* local: + Reset to Defaults */
 static int s_menu_inited, s_menu_sel, s_menu_confirm, s_menu_csel, s_restart_note;
 static ULONGLONG s_menu_t_open;
@@ -627,9 +636,9 @@ static int s_hint_on, s_menu_quitonly;
 static int s_wm_on; static ULONGLONG s_wm_last;   /* v238 pause watermark */
 static float s_cbtn[2][4];   /* v195: confirm buttons (mouse) */
 /* local: tabs (Q / E, L1 / R1, or click). Video = display and picture size, Graphics = what is drawn and how, Controls = PAD_*. */
-static const char* const s_tab_name[] = { "General", "Video", "Graphics", "Controls" };
-#define TAB_N 4
-enum { TAB_GENERAL, TAB_VIDEO, TAB_GRAPHICS, TAB_CONTROLS };
+static const char* const s_tab_name[] = { "General", "Video", "Graphics", "Controls", "Mods" };
+#define TAB_N 5
+enum { TAB_GENERAL, TAB_VIDEO, TAB_GRAPHICS, TAB_CONTROLS, TAB_MODS };
 static int s_menu_tab;
 static float s_tab_r[TAB_N][4];
 static float s_trk_x0[MR_N], s_trk_x1[MR_N];   /* slider tracks of the last layout (0 = not a slider) */
@@ -643,12 +652,13 @@ static int mi_tab(int i)
 {
     const char* k = s_mi[i].key;
     static const char* const video[] = { "FULLSCREEN", "RES_SCALE", "UPSCALER", "FSR_FG", "PRESENT_VSYNC", "UI_FPS_CAP" };
+    if (i >= MOD_0) return *k ? TAB_MODS : -1;
     if (!strncmp(k, "PAD_", 4)) return TAB_CONTROLS;
     for (int v = 0; v < (int)(sizeof video / sizeof video[0]); v++) if (!strcmp(k, video[v])) return TAB_VIDEO;
     if (mi_live_gfx(k) || strstr(k, "LOD") || !strcmp(k, "CAR_PARK_SCALE")) return TAB_GRAPHICS;
     return TAB_GENERAL;
 }
-static int tab_side(int t) { return t == TAB_VIDEO || t == TAB_GRAPHICS; }
+static int tab_side(int t) { return t == TAB_VIDEO || t == TAB_GRAPHICS || t == TAB_MODS; }
 static int mi_restart(int i)   /* resolution and upscaler wait for the next start while FSR frame generation runs */
 {
     return s_mi[i].restart || ((!strcmp(s_mi[i].key, "RES_SCALE") || !strcmp(s_mi[i].key, "UPSCALER")) && rsx_gfxset_fixed());
@@ -674,7 +684,19 @@ static const char* mi_help(int i)
         { "ANIM_LOD",        "Every 2nd Frame: simple characters move at half the frame rate. Saves CPU time." },
         { "ADAPT_LOD",       "Brings the detail distance down towards the original while the game runs below 60 FPS." },
     };
+    if (s_menu_tab == TAB_MODS && (i < MOD_0 || i >= MI_N))
+        return *s_mi[MOD_0].key ? "" : "No picture mods found. Put a mod's folder into the mods folder of your inFamous install and start the game again.";
     if (i < 0 || i >= MI_N) return "";
+    if (i >= MOD_0) {
+        static char t[320]; int n = 0, f = 0, o = 0, c = 0;
+        if (!rsx_pm_info(i - MOD_0, &n, &f, &o)) return "Looking for the pictures this mod replaces ...";
+        n -= o;   /* for files this version of the game does not have */
+        const char* up = rsx_pm_above(i - MOD_0, &c);
+        if (up) snprintf(t, sizeof t, "%s hidden by \"%s\", which is higher in the list and also on.", f == 1 ? "Its picture is" : c >= f ? "All its pictures are" : "Some of its pictures are", up);
+        else if (f >= n) snprintf(t, sizeof t, "Replaces %d picture%s. With two mods for the same picture the upper one counts.", f, f == 1 ? "" : "s");
+        else snprintf(t, sizeof t, "Replaces %d of the mod's %d pictures; the others were not recognised.", f, n);
+        return t;
+    }
     for (int k = 0; k < (int)(sizeof h / sizeof h[0]); k++) if (!strcmp(s_mi[i].key, h[k][0])) return h[k][1];
     return "";
 }
@@ -704,7 +726,9 @@ static int mi_match(const MItem* m, const char* v)
 static void menu_apply(int i, HWND hwnd)
 {
     const MItem* m = &s_mi[i]; const char* v = m->val[m->cur];
+    if (!*m->key) return;
     _putenv_s(m->key, v);
+    if (i >= MOD_0) { rsx_pm_set(i - MOD_0, atoi(v)); return; }
     if (!strcmp(m->key, "FULLSCREEN")) {
         /* local: never for the hidden bench window (PS3_WINDOW_HIDDEN): F11 shows the window */
         const char* hid = getenv("PS3_WINDOW_HIDDEN");
@@ -733,7 +757,8 @@ static void menu_save(void)
     FILE* f = fopen(settings_path(), "w");
     if (!f) { fprintf(stderr, "[settings] could not write settings.ini\n"); return; }
     fprintf(f, "; inFamous recomp settings (written by the in-game Settings menu, pause menu > Settings). Loaded at startup; overrides the launcher.\n");
-    for (int i = 0; i < MI_N; i++) { const char* own = s_mi_own[i] ? getenv(s_mi[i].key) : NULL;
+    for (int i = 0; i < MI_N; i++) { if (!*s_mi[i].key) continue;
+        const char* own = s_mi_own[i] ? getenv(s_mi[i].key) : NULL;
         fprintf(f, "%s=%s\n", s_mi[i].key, own && *own ? own : s_mi[i].val[s_mi[i].cur]); }
     fclose(f);
     fprintf(stderr, "[settings] saved settings.ini\n");
@@ -750,8 +775,10 @@ static int mi_default(int i)   /* the built-in default's index */
 static void menu_init(HWND hwnd)
 {
     s_menu_inited = 1;
+    for (int i = 0, n = rsx_pm_count(); i < n && i < MOD_N; i++) { s_mi[MOD_0 + i].key = rsx_pm_envkey(i); s_mi[MOD_0 + i].label = rsx_pm_name(i); }
     for (int i = 0; i < MI_N; i++) {
         MItem* m = &s_mi[i];
+        if (!*m->key) continue;
         const char* const ev = getenv(m->key);
         int k = mi_match(m, ev);
         s_mi_own[i] = k < 0 && ((ev && *ev) || mi_live_gfx(m->key) || mi_tab(i) == TAB_GRAPHICS);   /* also: not set at all -- the graphics start as they are */
@@ -1013,7 +1040,16 @@ static void build_menu(void)
     /* v243K: rows shrink when the list grows (720-unit virtual height): 40 units / 26 pt up to 11 rows */
     /* local: no 30-unit floor any more (17 rows with the stick settings): rows end above the footer lines */
     /* local: tabs -- only the current tab's rows; 40-unit rows, smaller only when a tab would run into the footer */
-    int rows[MR_N]; const int nrow = menu_rows(rows);
+    int rows[MR_N]; int nrow = menu_rows(rows);
+    static int s_mod_top; int mod_up = 0, mod_dn = 0;   /* Mods tab: the part of a long list that is on screen */
+    if (s_menu_tab == TAB_MODS && nrow - 3 > MOD_VIS) {
+        const int n = nrow - 3; int at = n - 1; for (int k = 0; k < n; k++) if (rows[k] == s_menu_sel) at = k;
+        if (at <= s_mod_top) s_mod_top = at - 1;                                   /* one row more than the selected one stays in sight */
+        if (at >= s_mod_top + MOD_VIS - 1) s_mod_top = at - MOD_VIS + 2;
+        if (s_mod_top > n - MOD_VIS) s_mod_top = n - MOD_VIS; if (s_mod_top < 0) s_mod_top = 0;
+        mod_up = s_mod_top; mod_dn = n - MOD_VIS - s_mod_top;
+        memmove(rows, rows + s_mod_top, MOD_VIS * sizeof rows[0]); memmove(rows + MOD_VIS, rows + n, 3 * sizeof rows[0]); nrow = MOD_VIS + 3;
+    }
     side_tick();
     const float sd = s_side, sl = sd * sd * (3.0f - 2.0f * sd);   /* 0 centre .. 1 left */
     const float half = mix(400.0f, 246.0f, sl), px0 = mix(0.0f, 14.0f, sl), px1 = mix(s_vw, 14.0f + 2.0f * 270.0f, sl);
@@ -1059,6 +1095,9 @@ static void build_menu(void)
     for (int ri = 0; ri < nrow; ri++) {
         const int r = rows[ri];
         if (r == MR_RESET) y += rh * 0.4f;
+        if (r == MR_RESET && (mod_up || mod_dn)) {
+            char t[64]; if (mod_up && mod_dn) snprintf(t, sizeof t, "%d more above, %d below", mod_up, mod_dn); else snprintf(t, sizeof t, "%d more %s", mod_up + mod_dn, mod_dn ? "below" : "above");
+            text_draw(t, (int)strlen(t), x1 - text_width(t, (int)strlen(t), lsz * 0.8f), y, lsz * 0.8f, gr); }
         const int on = (r == s_menu_sel) && !s_menu_confirm;
         s_row_y0[r] = y - 4.0f; s_row_y1[r] = y + rh - 4.0f;
         if (on) { rgba(c0, BLUE[0], BLUE[1], BLUE[2], 0.0f); rgba(c1, BLUE[0], BLUE[1], BLUE[2], 0.22f);
@@ -1067,7 +1106,11 @@ static void build_menu(void)
         const float* col = on ? wt : gr;
         if (r < MI_N) {
             const MItem* m = &s_mi[r];
-            text_draw(m->label, (int)strlen(m->label), x0, y, lsz, col);
+            int ll = (int)strlen(m->label);
+            if (r >= MOD_0 && text_width(m->label, ll, lsz) > x1 - x0 - lsz * 4.5f) {   /* a mod's name can be any length */
+                while (ll > 1 && text_width(m->label, ll, lsz) > x1 - x0 - lsz * 5.5f) ll--;
+                text_draw("...", 3, x0 + text_width(m->label, ll, lsz), y, lsz, col); }
+            text_draw(m->label, ll, x0, y, lsz, col);
             if (mi_restart(r)) { const char* rs = "(restart)"; float lw = text_width(m->label, (int)strlen(m->label), lsz);
                               float g2[4]; rgba(g2, 0.45f, 0.45f, 0.45f, 1); text_draw(rs, 9, x0 + lw + 12.0f, y + rh * 0.15f, lsz * 0.7f, g2); }   /* v243K: scales with the row */
             if (mi_slider(r)) {   /* local: slider -- track, fill, knob, value on the right */

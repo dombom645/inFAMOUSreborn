@@ -1,41 +1,42 @@
 --- a/infamous-recomp/recompiled/ppu_recomp_000.cpp
 +++ infamous-recomp/recompiled/ppu_recomp_000.cpp
-@@ -2,7 +2,3 @@
+@@ -2,8 +2,4 @@
  #include "ppu_recomp.h"
 -extern "C" int ps3_pad_no_decay(uint32_t site);   /* cellPad.c, pad_hooks.py */
 -extern "C" int ps3_pad_game_dz(uint32_t site, double m, double* out); extern "C" float ps3_pad_cam_accel_k(void);   /* cellPad.c, pad_hooks.py */
 -void func_000A2800_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_001E4408_nat(ppu_context* ctx);   /* main_native.cpp */
 -extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
+ void func_00369698_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_00098090_pause(ppu_context* ctx); void func_000DF220_fast(ppu_context* ctx); void func_000DF220_pause(ppu_context* ctx); void func_000DF220_run(ppu_context* ctx); void func_0016EFF0_fast(ppu_context* ctx); void func_00217760_fast(ppu_context* ctx); void func_00218F30_fast(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
  void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -35,5 +31,2 @@
+@@ -36,5 +32,2 @@
  void func_0014D858_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_000259A0_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00025F30_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_0025E418_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -55,2 +48,5 @@
+@@ -56,2 +49,5 @@
  void func_0041AF30_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_000259A0_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_00025F30_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_002BA8B0_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -87,2 +83,4 @@
+@@ -88,2 +84,4 @@
  void func_00389200_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_000A2800_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_001E4408_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_000CEF88_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -98,2 +96,4 @@
+@@ -99,2 +97,4 @@
  void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
 +extern "C" int ps3_pad_game_dz(uint32_t site, double m, double* out); extern "C" float ps3_pad_cam_accel_k(void);   /* cellPad.c, pad_hooks.py */
 +extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
  void func_001E1B78_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -102,3 +102,2 @@
+@@ -103,3 +103,2 @@
  #include "../anim_par.h"
 -void func_00098090_pause(ppu_context* ctx); void func_000DF220_fast(ppu_context* ctx); void func_000DF220_pause(ppu_context* ctx); void func_000DF220_run(ppu_context* ctx); void func_0016EFF0_fast(ppu_context* ctx); void func_00217760_fast(ppu_context* ctx); void func_00218F30_fast(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
  #include <stdio.h>
-@@ -273,2 +272,52 @@
+@@ -274,2 +273,52 @@
  extern "C" void ps3_hle_call(unsigned int nid, ppu_context* ctx);
 +extern "C" int ps3_pipe_on(void); extern "C" int ps3_pipe_inflight(uint32_t list);   /* PIPE frame pipelining (cellSpurs.c) */
 +extern "C" int ps3_pipe_wait_wid(int wid, double max_ms); extern "C" int ps3_pipe_early(void); extern "C" void ps3_pipe_ph(int ph);
@@ -88,7 +89,7 @@
 +    last = cur; lastpt = pt;
 +}
  extern "C" void ps3_pad_mouse_inject(uint32_t ctrl);   /* v151 */
-@@ -293,2 +342,36 @@
+@@ -294,2 +343,36 @@
  
 +/* PIPE buffer-full flush: the update (U) of a pipelined iteration can fill the command ring and wait (func_001167C4,
 + * usleep loop at 0x116860) for GPU progress that only last frame's deferred drain/present would submit -> deadlock
@@ -125,23 +126,23 @@
 +}
 +
  
-@@ -442204,2 +442287,3 @@
+@@ -442205,2 +442288,3 @@
  loc_00192D48:
 +        ps3_pipe_ph(1); g_pipe_now = ps3_pipe_on() && ps3_pipe_allow(); ps3_pipe_w0wait(4); g_pf_r17 = ctx->gpr[17]; g_pf_r23 = ctx->gpr[23]; g_pf_r24 = ctx->gpr[24]; g_pf_ctx = ctx;
          ctx->gpr[3] = ctx->gpr[26] | ctx->gpr[26];
-@@ -442208,2 +442292,3 @@
+@@ -442209,2 +442293,3 @@
          ctx->gpr[3] = ppc_rldicl(ctx->gpr[18], 0, 32);
 +        ps3_pipe_w0wait(32);
          ctx->lr = 0x00192D5C; func_0010DBE8(ctx); DRAIN_TRAMPOLINE(ctx);
-@@ -442211,2 +442296,3 @@
+@@ -442212,2 +442297,3 @@
          ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];
 +        ps3_pipe_w0wait(64);
          ctx->lr = 0x00192D68; func_00219FF8(ctx); DRAIN_TRAMPOLINE(ctx);
-@@ -442214,2 +442300,3 @@
+@@ -442215,2 +442301,3 @@
          ctx->gpr[3] = ctx->gpr[29] | ctx->gpr[29];
 +        ps3_pipe_w0wait(128);
          ctx->lr = 0x00192D74; func_002C0388(ctx); DRAIN_TRAMPOLINE(ctx);
-@@ -442217,3 +442304,20 @@
+@@ -442218,3 +442305,20 @@
          ctx->gpr[3] = ctx->gpr[29] | ctx->gpr[29];
 +        ps3_pipe_w0wait(256);
          ctx->lr = 0x00192D80; func_0024B2B0(ctx); DRAIN_TRAMPOLINE(ctx);
@@ -162,11 +163,11 @@
 +            }
 +            goto loc_pipe_chk; }   /* PIPE: drain..present runs after the next update */
          /* nop */;
-@@ -442238,2 +442342,3 @@
+@@ -442239,2 +442343,3 @@
          ctx->lr = 0x00192DD0; func_0055D06C(ctx); DRAIN_TRAMPOLINE(ctx);
 +loc_pipe_chk:
          ctx->gpr[2] = 0x0078BFC0ULL; /*TOCFIX ld r2,N(r1)*/
-@@ -442248,3 +442353,12 @@
+@@ -442249,3 +442354,12 @@
          /* nop */;
 +        if (g_pipe_pend) {   /* PIPE: reset every list except the ones last frame's render jobs still run on */
 +            const uint32_t _head = vm_read32(vm_read32((uint32_t)ctx->gpr[2] - 0x7B98) - 0x8000); uint32_t _link = _head;
@@ -179,7 +180,7 @@
          ctx->lr = 0x00192DF8; func_002CF0B0(ctx); DRAIN_TRAMPOLINE(ctx);
 +        }
          /* nop */;
-@@ -442258,3 +442372,6 @@
+@@ -442259,3 +442373,6 @@
          ctx->gpr[4] = (int64_t)(int32_t)(1);
 -        ctx->lr = 0x00192E20; func_000BEFF8(ctx); DRAIN_TRAMPOLINE(ctx);
 +        if (!g_pipe_pend && !g_pipe_began) { ctx->lr = 0x00192E20; func_000BEFF8(ctx); DRAIN_TRAMPOLINE(ctx); }   /* PIPE: a pipelined update never begins here (that would reset the arena half the last frame's render jobs still read: the half only toggles at the deferred present); a normal one skips it when block B already ran it */
@@ -187,11 +188,11 @@
 +        ps3_allocph(0);
 +        ps3_pipe_ph(3); ps3_pipe_w0wait(8);
          /* nop */;
-@@ -442335,2 +442452,3 @@
+@@ -442336,2 +442453,3 @@
          ctx->gpr[4] = (int64_t)(int32_t)(1);
 +        ps3_pipe_ph(4);
          ctx->lr = 0x00192F4C; func_00287058(ctx); DRAIN_TRAMPOLINE(ctx);
-@@ -442338,2 +442456,71 @@
+@@ -442339,2 +442457,71 @@
  loc_00192F50:
 +        ps3_allocph(1);
 +        if (g_pipe_pend) {   /* PIPE: last frame's drain, w1 wait, list reset, present; then this frame's begin */
@@ -263,7 +264,7 @@
 +        ps3_allocph(3);
 +        ps3_pipe_ph(9); ps3_pipe_w0wait(2);
          ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];
-@@ -442366,2 +442553,27 @@
+@@ -442367,2 +442554,27 @@
  loc_00192FB8:
 +        g_pipe_began = 0;
 +        if (g_pipe_pend) {   /* PIPE: loop exit -- run the deferred block as the original did */
@@ -293,35 +294,38 @@
          ctx->gpr[0] = vm_read64(ctx->gpr[1] + 0x120);
 --- a/infamous-recomp/recompiled/ppu_recomp_001.cpp
 +++ infamous-recomp/recompiled/ppu_recomp_001.cpp
-@@ -3,5 +3,3 @@
- extern "C" uint32_t ps3_shadow_view_dim(uint32_t d);   /* rsx_gfxset.h, shadow_hooks.py */
+@@ -2,7 +2,5 @@
+ #include "ppu_recomp.h"
+-extern "C" uint32_t ps3_shadow_view_dim(uint32_t d);   /* rsx_gfxset.h, shadow_hooks.py */
 -void func_0038D220_nat(ppu_context* ctx);   /* main_native.cpp */
 -extern "C" void ps3_comic_wait(ppu_context* ctx);   /* cutscene_skip.cpp */
 -extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
+ void func_00369698_nat(ppu_context* ctx);   /* main_native.cpp */
++extern "C" uint32_t ps3_shadow_view_dim(uint32_t d);   /* rsx_gfxset.h, shadow_hooks.py */
 +void func_00248BF0_fast(ppu_context* ctx); void func_00248BF0_pause(ppu_context* ctx); void func_002507A0_fast(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
  void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -87,2 +85,3 @@
+@@ -88,2 +86,3 @@
  void func_000CEF88_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_0038D220_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_0035DBC0_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -97,2 +96,4 @@
+@@ -98,2 +97,4 @@
  void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
 +extern "C" void ps3_comic_wait(ppu_context* ctx);   /* cutscene_skip.cpp */
 +extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
  void func_001E1B78_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -101,3 +102,2 @@
+@@ -102,3 +103,2 @@
  #include "../anim_par.h"
 -void func_00248BF0_fast(ppu_context* ctx); void func_00248BF0_pause(ppu_context* ctx); void func_002507A0_fast(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
  #include <stdio.h>
-@@ -105,2 +105,3 @@
+@@ -106,2 +106,3 @@
  #include <math.h>
 +extern "C" int ps3_dfree_on(void); extern "C" void ps3_dfree(uint32_t pool, uint32_t obj); extern "C" void ps3_dfree_alloc(uint32_t pool);   /* local DFREE */
  
-@@ -15661,2 +15662,3 @@
+@@ -15662,2 +15663,3 @@
          ctx->gpr[30] = vm_read32(ctx->gpr[2] + -0x7C7C);
 +        if (ps3_dfree_on()) ps3_dfree_alloc(vm_read32((uint32_t)ctx->gpr[30] + -0x8000));   /* local DFREE: release safe frees first */
          vm_write64(ctx->gpr[1] + 0x98, ctx->gpr[31]);
-@@ -16265,5 +16267,6 @@
+@@ -16266,5 +16268,6 @@
          ctx->gpr[11] = ctx->gpr[11] + (int64_t)(-1);
 +        if (ps3_dfree_on()) { vm_write32(ctx->gpr[9] + 0x14C, ctx->gpr[11]); ps3_dfree((uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[29]); } else {   /* local DFREE: delayed free */
          vm_write32(ctx->gpr[9] + 0x130, ctx->gpr[31]);
@@ -329,7 +333,7 @@
 -        vm_write32(ctx->gpr[29] + 0x0, ctx->gpr[0]);
 +        vm_write32(ctx->gpr[29] + 0x0, ctx->gpr[0]); }
  loc_0022C17C:
-@@ -203226,3 +203229,11 @@
+@@ -203227,3 +203230,11 @@
  
 +/* v248 hand patch: the usleep(1) job-completion poll (lr 002D0054) is a CTaskMgr task wait too -- same
 + * func_0041D028 check as func_0041FC38 -- but had no task-wait hooks: no wait attribution, no kick / lane poke of
@@ -341,7 +345,7 @@
  void func_002CFFE0(ppu_context* ctx) {
 +        int v248_tw = 0;
          uint64_t _cs_31 = ctx->gpr[31];
-@@ -203242,4 +203253,5 @@
+@@ -203243,4 +203254,5 @@
          { int64_t a = (int32_t)ctx->gpr[0]; int64_t b = (int32_t)ctx->gpr[9]; uint32_t cr_val = (a < b) ? 8 : (a > b) ? 4 : 2; ctx->cr = (ctx->cr & ~(0xFu << 0)) | (cr_val << 0); }
 -        if (((ctx->cr >> 0) & 2)) goto loc_002D0044;
 +        if (((ctx->cr >> 0) & 2)) { if (ps3_taskwait2_on()) { ps3_taskwait_begin_obj((uint32_t)vm_read32(ctx->gpr[31] + 0x4)); v248_tw = 1; } goto loc_002D0044; }
@@ -350,10 +354,11 @@
          ctx->gpr[0] = (int64_t)(int32_t)(0);
 --- a/infamous-recomp/recompiled/ppu_recomp_002.cpp
 +++ infamous-recomp/recompiled/ppu_recomp_002.cpp
-@@ -2,10 +2,3 @@
+@@ -2,11 +2,4 @@
  #include "ppu_recomp.h"
 -extern "C" int ps3_pad_no_decay(uint32_t site);   /* cellPad.c, pad_hooks.py */
 -extern "C" int ps3_pad_game_dz(uint32_t site, double m, double* out); extern "C" float ps3_pad_cam_accel_k(void);   /* cellPad.c, pad_hooks.py */
+ void func_00369698_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_003559D0_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00219BA8_nat(ppu_context* ctx);   /* main_native.cpp */
@@ -362,19 +367,19 @@
 -void func_00280E28_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_0009D0D8_fast(ppu_context* ctx); void func_0009D0D8_pause(ppu_context* ctx); void func_000A5520_fast(ppu_context* ctx); void func_000A5C58_pause(ppu_context* ctx); void func_000A5F68_fast(ppu_context* ctx); void func_000A6290_pause(ppu_context* ctx); void func_000A84F8_pause(ppu_context* ctx); void func_000E3718_fast(ppu_context* ctx); void func_000E3718_pause(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
  void func_000285A0_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -32,5 +25,2 @@
+@@ -33,5 +26,2 @@
  void func_0014D858_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_000259A0_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00025F30_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_0025E418_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -52,2 +42,5 @@
+@@ -53,2 +43,5 @@
  void func_0041AF30_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_000259A0_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_00025F30_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_002BA8B0_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -93,9 +86,10 @@
+@@ -94,9 +87,10 @@
  void func_0035F460_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_000D12C0_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
@@ -390,41 +395,43 @@
  #include <stdio.h>
 --- a/infamous-recomp/recompiled/ppu_recomp_003.cpp
 +++ infamous-recomp/recompiled/ppu_recomp_003.cpp
-@@ -2,12 +2,4 @@
+@@ -2,13 +2,5 @@
  #include "ppu_recomp.h"
 -extern "C" int heap_nat(ppu_context* ctx, int what);   /* main_heap.h */
 -extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
 -extern "C" void pair_log(ppu_context* ctx);   /* main_native.cpp */
- extern "C" uint32_t ps3_shadow_view_dim(uint32_t d);   /* rsx_gfxset.h, shadow_hooks.py */
+-extern "C" uint32_t ps3_shadow_view_dim(uint32_t d);   /* rsx_gfxset.h, shadow_hooks.py */
+ void func_00369698_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_003559D0_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00219BA8_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00355420_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_003546A0_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00280E28_nat(ppu_context* ctx);   /* main_native.cpp */
++extern "C" uint32_t ps3_shadow_view_dim(uint32_t d);   /* rsx_gfxset.h, shadow_hooks.py */
 +void func_002520E0_pause(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
  void func_000285A0_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -87,2 +79,3 @@
+@@ -88,2 +80,3 @@
  void func_000CEF88_nat(ppu_context* ctx);   /* main_native.cpp */
 +extern "C" int heap_nat(ppu_context* ctx, int what);   /* main_heap.h */
  void func_0035DBC0_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -94,2 +87,3 @@
+@@ -95,2 +88,3 @@
  void func_00369B30_nat(ppu_context* ctx);   /* main_native.cpp */
 +extern "C" void pair_log(ppu_context* ctx);   /* main_native.cpp */
  void func_0035F460_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -97,2 +91,3 @@
+@@ -98,2 +92,3 @@
  void func_00383F48_nat(ppu_context* ctx);   /* main_native.cpp */
 +extern "C" uint32_t ps3_movref(uint32_t ea, int d);   /* zone_load.cpp */
  void func_001E1B78_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -101,3 +96,2 @@
+@@ -102,3 +97,2 @@
  #include "../anim_par.h"
 -void func_002520E0_pause(ppu_context* ctx); extern "C" int g_spawn_on;  /* zone_load.cpp */
  #include <stdio.h>
-@@ -105,2 +99,3 @@
+@@ -106,2 +100,3 @@
  #include <math.h>
 +extern "C" int ps3_dfree_on(void); extern "C" void ps3_dfree(uint32_t pool, uint32_t obj); extern "C" void ps3_dfree_alloc(uint32_t pool);   /* local DFREE */
  
-@@ -37891,3 +37886,10 @@
+@@ -37892,3 +37887,10 @@
  
 +/* v247 hand patch: static-name hash lookup instead of the 646-entry scan (stubs.cpp); the scan is kept below as
 + * func_00195E68_v247scan (SNAME_HASH=0, and SNAME_VERIFY=1 runs both and compares). */
@@ -435,11 +442,11 @@
 +}
 +void func_00195E68_v247scan(ppu_context* ctx) {
          uint64_t _cs_31 = ctx->gpr[31];
-@@ -132855,2 +132857,3 @@
+@@ -132856,2 +132858,3 @@
          ctx->gpr[30] = vm_read32(ctx->gpr[2] + -0x7C7C);
 +        if (ps3_dfree_on()) ps3_dfree_alloc(vm_read32((uint32_t)ctx->gpr[30] + -0x8000));   /* local DFREE: release safe frees first */
          vm_write64(ctx->gpr[1] + 0x98, ctx->gpr[31]);
-@@ -133024,5 +133027,6 @@
+@@ -133025,5 +133028,6 @@
          ctx->gpr[11] = ctx->gpr[11] + (int64_t)(-1);
 +        if (ps3_dfree_on()) { vm_write32(ctx->gpr[9] + 0x14C, ctx->gpr[11]); ps3_dfree((uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[29]); } else {   /* local DFREE: delayed free */
          vm_write32(ctx->gpr[9] + 0x130, ctx->gpr[31]);
@@ -449,21 +456,22 @@
  loc_0022C17C:
 --- a/infamous-recomp/recompiled/ppu_recomp_004.cpp
 +++ infamous-recomp/recompiled/ppu_recomp_004.cpp
-@@ -2,6 +2,4 @@
+@@ -2,7 +2,4 @@
  #include "ppu_recomp.h"
 -void func_00497638_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_004D1288_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_004BBFA8_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_00284BC8_nat(ppu_context* ctx);   /* main_native.cpp */
+-void func_00369698_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_004BA678(ppu_context* ctx);   /* main_native.cpp */
  void func_000C1620_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -12,2 +10,5 @@
+@@ -13,2 +10,5 @@
  void func_00280E28_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_00497638_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_004D1288_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_004BBFA8_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_000285A0_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -37,9 +38,2 @@
+@@ -38,9 +38,2 @@
  void func_00025C88_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_0025E418_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_00260C10_nat(ppu_context* ctx);   /* main_native.cpp */
@@ -473,12 +481,12 @@
 -void func_0025B9C8_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_0025CF00_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_0025B920_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -54,4 +48,2 @@
+@@ -55,4 +48,2 @@
  void func_0041AF30_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_002BA8B0_nat(ppu_context* ctx);   /* main_native.cpp */
 -void func_003305E0_nat(ppu_context* ctx);   /* main_native.cpp */
  void func_0041AA70_nat(ppu_context* ctx);   /* main_native.cpp */
-@@ -100,2 +92,11 @@
+@@ -101,2 +92,11 @@
  void func_00369118_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_0025E418_nat(ppu_context* ctx);   /* main_native.cpp */
 +void func_00260C10_nat(ppu_context* ctx);   /* main_native.cpp */

@@ -66,7 +66,7 @@ static u8* prep_psarc_entry(FILE* f, const u8* toc, u32 nent, const u8* zs, u32 
     const u8* e = toc + (size_t)idx * 30u;
     u32 zi = prep_be(e + 16, 4); const u32 n = prep_be(e + 21, 4);
     const long long off = ((long long)e[25] << 32) | prep_be(e + 26, 4);
-    if (idx >= nent || e[20] || n > (64u << 20) || _fseeki64(f, off, SEEK_SET)) return NULL;
+    if (idx >= nent || e[20] || n > (256u << 20) || _fseeki64(f, off, SEEK_SET)) return NULL;
     u8* out = (u8*)calloc(1, (size_t)n + 8192u); u8* tmp = (u8*)malloc(bs); u32 got = 0;
     while (out && tmp && got < n) {
         if (zi >= nz) break;
@@ -80,26 +80,30 @@ static u8* prep_psarc_entry(FILE* f, const u8* toc, u32 nent, const u8* zs, u32 
     if (got < n) { free(out); return NULL; }
     *len = n; return out;
 }
-static u8* prep_read_shaders(u32* len)
+static u8* prep_read_pack(const char* name, u32* len)   /* a file of the game's two archives, by name */
 {
     extern const char* ppu_vfs_root; const char* root = ppu_vfs_root; if (!root || !*root) return NULL;
-    char path[1024]; snprintf(path, sizeof path, "%s/PS3_GAME/USRDIR/cache/psarc/install1/infamous1.psarc_s", root);
-    FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "[PSO_PREP] cannot open the game's shader archive%c", 10); return NULL; }
-    u8 h[32]; u8* toc = NULL; u8* names = NULL; u8* r = NULL;
-    if (fread(h, 1, 32, f) == 32 && !memcmp(h, "PSAR", 4) && !memcmp(h + 8, "zlib", 4) && prep_be(h + 16, 4) == 30u && prep_be(h + 24, 4) == 65536u) {
-        const u32 tl = prep_be(h + 12, 4), ne = prep_be(h + 20, 4);
-        if (tl > 32u && tl < (16u << 20) && ne && (u64)ne * 30u < tl - 32u && (toc = (u8*)malloc(tl)) && fread(toc, 1, tl - 32u, f) == tl - 32u) {
-            const u8* zs = toc + (size_t)ne * 30u; const u32 nz = (tl - 32u - ne * 30u) / 2u; u32 nl = 0;
-            names = prep_psarc_entry(f, toc, ne, zs, nz, 65536u, 0, &nl);
-            if (names) { u32 idx = 1; char* p = (char*)names;
-                while (*p && idx < ne) { char* q = strchr(p, '\n'); if (q) *q = 0;
-                    if (strstr(p, "all_shaders.xpp")) { r = prep_psarc_entry(f, toc, ne, zs, nz, 65536u, idx, len); break; }
-                    if (!q) break; p = q + 1; idx++; } }
+    u8* r = NULL;
+    for (int a = 1; a <= 2 && !r; a++) {
+        char path[1024]; snprintf(path, sizeof path, "%s/PS3_GAME/USRDIR/cache/psarc/install%d/infamous%d.psarc_s", root, a, a);
+        FILE* f = fopen(path, "rb"); if (!f) { fprintf(stderr, "[PSO_PREP] cannot open the game's archive %d%c", a, 10); continue; }
+        u8 h[32]; u8* toc = NULL; u8* names = NULL;
+        if (fread(h, 1, 32, f) == 32 && !memcmp(h, "PSAR", 4) && !memcmp(h + 8, "zlib", 4) && prep_be(h + 16, 4) == 30u && prep_be(h + 24, 4) == 65536u) {
+            const u32 tl = prep_be(h + 12, 4), ne = prep_be(h + 20, 4);
+            if (tl > 32u && tl < (16u << 20) && ne && (u64)ne * 30u < tl - 32u && (toc = (u8*)malloc(tl)) && fread(toc, 1, tl - 32u, f) == tl - 32u) {
+                const u8* zs = toc + (size_t)ne * 30u; const u32 nz = (tl - 32u - ne * 30u) / 2u; u32 nl = 0;
+                names = prep_psarc_entry(f, toc, ne, zs, nz, 65536u, 0, &nl);
+                if (names) { u32 idx = 1; char* p = (char*)names;
+                    while (*p && idx < ne) { char* q = strchr(p, '\n'); if (q) *q = 0;
+                        const char* b = strrchr(p, '/'); if (!_stricmp(b ? b + 1 : p, name)) { r = prep_psarc_entry(f, toc, ne, zs, nz, 65536u, idx, len); break; }
+                        if (!q) break; p = q + 1; idx++; } }
+            }
         }
+        free(names); free(toc); fclose(f);
     }
-    free(names); free(toc); fclose(f);
     return r;
 }
+static u8* prep_read_shaders(u32* len) { return prep_read_pack("all_shaders.xpp", len); }
 static void prep_screen(int done, int total)
 {
     MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); }

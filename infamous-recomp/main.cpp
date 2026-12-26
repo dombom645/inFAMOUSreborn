@@ -591,6 +591,7 @@ static void load_settings_ini(void)
     while (fgets(line, sizeof line, f)) {
         char* eq = strchr(line, '='); if (!eq || line[0] == ';' || line[0] == '#') continue;
         *eq = 0; char* v = eq + 1; v[strcspn(v, "\r\n")] = 0;
+        if (!strncmp(line, "MOD_", 4)) { _putenv_s(line, v); n++; continue; }   /* local: the Mods tab, a row per picture mod */
         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
             if (!strcmp(line, keys[i])) { _putenv_s(line, v); n++; break; }
     }

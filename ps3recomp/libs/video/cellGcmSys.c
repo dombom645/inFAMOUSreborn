@@ -1948,6 +1948,7 @@ static unsigned long long s_cpv_chunks, s_cpv_draws, s_cpv_bad_entry, s_cpv_bad_
 
 static int cp_threads_start(int n);
 static int s_cp_nthr = 0, s_cp_defer = 1;
+#include "rsx_regop.h"
 static int cp_init(void)
 {
     if (s_cp_on >= 0) return s_cp_on;
@@ -1980,6 +1981,7 @@ static int cp_init(void)
     }
     if (!ok) { s_cp_on = 0; fprintf(stderr, "[CHUNK_PAR] step 3 chunk mode: allocation failed -- off%c", 10); return 0; }
     { const char* d = getenv("CP_DEFER"); s_cp_defer = (d && *d == '0') ? 0 : 1; }
+    rsx_regop_init();   /* before a helper starts */
     if (nthr && cp_threads_start(nthr))
         fprintf(stderr, "[CHUNK_PAR] step 4 chunk mode ON: %d worker threads (CP_WORKERS; 0 = step 3 on the walker)%c", s_cp_nthr, 10);
     else
@@ -2044,7 +2046,7 @@ static void cp_close(const rsx_state* wst)
 }
 static inline void cp_apply(rsx_state* st, const CpEnt* e)
 {
-    if (e->idx < CP_NREG) { rsx_process_method(st, e->idx << 2, e->val); return; }
+    if (e->idx < CP_NREG) { rsx_reg_put(st, e->idx, e->val); return; }
     if (e->idx < CP_NIDX) {
         const u32 l = e->idx - CP_NREG, slot = l >> 2;
         memcpy(&st->vertex_constants[slot][l & 3u], &e->val, 4);
@@ -2788,6 +2790,7 @@ static void cp_flip(int note)
     s_cpst_t_scan = s_cpst_t_rec = s_cpst_t_sync = s_cpst_t_dec = s_cpst_t_wrep = s_cpst_t_ver = 0;
     s_cpv_chunks = s_cpv_draws = s_cpv_bad_entry = s_cpv_bad_draw = s_cpv_bad_count = 0;
 }
+#include "gcm_walkout.h"
 
 static void gcm_rsx_process_fifo_unlocked(void)
 {
@@ -2950,6 +2953,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             break;
         }
         u32 w = vm_read32(ea);
+        if (!(w & 0xA0000003u) && s_cp_on > 0 && wf_outside(&s_state, put)) continue;   /* relay 15: gcm_walkout.h */
         /* Only remember offsets BELOW put -- those are positions in the
          * ring the title is writing. A park in another region is where the
          * walker gave up, not how far it got through the ring. */

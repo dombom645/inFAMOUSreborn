@@ -65,7 +65,7 @@ for n in range(5):
 NAT = ['00369118', '00385F48', '001E1B78', '00383F48', '000D12C0', '0035F460', '00369B30', '000CF3C0', '00372EF0', '00487530', '0035C4D0', '0035E5D8', '0035DBC0', '000CEF88',
        '00389200', '001C0C00', '001C1D18', '001C1EF8', '001C46C8', '001C66B8', '001C5E30', '001B7070', '0015EA48',
        '000D9BE0', '000DA6D8', '002CF5C8', '002235C0', '00222D30', '002601F8',
-       '0021FB90', '0021F4B8', '002223C8', '0021EB68', '0021E880', '0022D2D0', '0035B480', '0035EE70', '00207D10', '00204138', '002078F8', '003E0400', '00114F60', '002AF2F8', '0041AA70', '003305E0', '002BA8B0', '0041AF30', '0041AE60', '0041AD20', '0041AC80', '0041B180', '0041B030', '0041A950', '0025CD40', '0025BB90', '0025B920', '0025CF00', '0025B9C8', '00323E40', '00258278', '0031E090', '00260C10', '0025E418', '00025C88', '00025F30', '000259A0', '0014D858', '00253028', '000C95C8', '000CB050', '000C7C90', '00261910', '00169F90', '0044A5A8', '00447DAC', '00337030', '00026970', '00355188', '00355280', '00353A80', '00355B10', '003582E0', '003814A0', '00202D00', '00202E98', '00354D88', '00114250', '000285A0', '00280E28', '003546A0', '00355420', '00219BA8', '003559D0', '000C1620']
+       '0021FB90', '0021F4B8', '002223C8', '0021EB68', '0021E880', '0022D2D0', '0035B480', '0035EE70', '00207D10', '00204138', '002078F8', '003E0400', '00114F60', '002AF2F8', '0041AA70', '003305E0', '002BA8B0', '0041AF30', '0041AE60', '0041AD20', '0041AC80', '0041B180', '0041B030', '0041A950', '0025CD40', '0025BB90', '0025B920', '0025CF00', '0025B9C8', '00323E40', '00258278', '0031E090', '00260C10', '0025E418', '00025C88', '00025F30', '000259A0', '0014D858', '00253028', '000C95C8', '000CB050', '000C7C90', '00261910', '00169F90', '0044A5A8', '00447DAC', '00337030', '00026970', '00355188', '00355280', '00353A80', '00355B10', '003582E0', '003814A0', '00202D00', '00202E98', '00354D88', '00114250', '000285A0', '00280E28', '003546A0', '00355420', '00219BA8', '003559D0', '000C1620', '00369698']
 for n in range(5):
     fn = 'recompiled/ppu_recomp_%03d.cpp' % n
     s = open(fn, encoding='latin1', newline='').read(); s0 = s; k = 0
@@ -126,6 +126,11 @@ s = open(fn, encoding='latin1', newline='').read(); a = 'ctx->lr = 0x000A2C74; f
 if a in s:
     s = s.replace(a, 'ctx->lr = 0x000A2C74; func_000A2800_nat(ctx);').replace('#include "ppu_recomp.h"', '#include "ppu_recomp.h"\nvoid func_000A2800_nat(ppu_context* ctx);   /* main_native.cpp */', 1)
     open(fn, 'w', encoding='latin1', newline='').write(s); print(fn, 'pointer fixing')
+
+# main_native.cpp SNAP_FIX: the speed Cole keeps after the mover lifted him onto a surface (every call of 002B46B8)
+for fn in ('recompiled/ppu_recomp_000.cpp', 'recompiled/ppu_recomp_001.cpp', 'recompiled/ppu_recomp_003.cpp'):
+    s = open(fn, encoding='latin1', newline='').read(); s2, n = re.subn(r'(ctx->lr = 0x[0-9A-F]{8}; )func_002B46B8\(ctx\);', r'\1{ void func_002B46B8_nat(ppu_context*); func_002B46B8_nat(ctx); }', s)   # declared at the call: no line moves
+    if n: open(fn, 'w', encoding='latin1', newline='').write(s2); print(fn, 'mover', n)
 
 # main_tree.h: the search tree over a zone's objects
 fn = 'recompiled/ppu_recomp_001.cpp'

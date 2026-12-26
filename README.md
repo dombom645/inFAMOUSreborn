@@ -23,8 +23,11 @@ its data files are not included here; the patches quote parts of its translated 
 - **Less CPU work.** Unlimited, that mostly turns into a higher frame rate. With a frame rate limit it means a less
   busy CPU. [How it runs with fewer cores](#fewer-cpu-cores-simulated) is below.
 - **Fewer stutters** while the city loads in, and shaders are prepared before the game starts.
-- **Fixes:** missing map markers and mission icons, missing city blocks, a crash when buying upgrades,
-  "device lost" crashes, chirps and crackling in the sound.
+- **Fixes:** missing map markers and mission icons, a crash when buying upgrades, "device lost" crashes, chirps and
+  crackling in the sound, and Cole being thrown high into the air from the edge of a pillar or wall at high frame rates.
+- **Picture mods** made for the PS3 game, such as Xbox buttons or other clothes for Cole, with a switch for each
+  ([see below](#picture-mods-optional)).
+- **Mods and saves in the launcher:** add mods and switch them before you play, back up saves and go back to an earlier one.
 - **Options:** shadow quality and distance, distance blur, detail distances, frame rate limits up to 240, controller
   dead zones and camera acceleration, skip intro, FSR 1.0 (built in) and DLSS / DLAA (optional,
   [see below](#dlss-and-fsr-optional)). The original supports DLSS too; this version makes it work better in areas
@@ -47,7 +50,7 @@ Known problem: the game froze once in a long session, and the cause has not been
 3. It builds the game on your PC, which took about 8 minutes on the test PC and takes longer on slower ones. If something interrupts it, start it again and
    it continues where it stopped.
 
-From then on **inFamous.exe** is the game's launcher: **Play**, **Settings** and **Updates**. An installation made with
+From then on **inFamous.exe** is the game's launcher: **Play**, **Settings**, **Mods**, **Saves** and **Updates**. An installation made with
 the original version's Setup is separate. Install this version into its own folder.
 
 Without the window: download this repository (**Code**, then **Download ZIP**), unpack it where the game should live and run
@@ -120,8 +123,10 @@ maintainer commands.
 
 ## Playing
 
-Start **inFamous.exe** and press **Play**. Its **Settings** page has the display, graphics, controller and language
-options, saved to `settings.ini`; the same settings are in the game's pause menu under **Settings**.
+Start **inFamous.exe** and press **Play**. Its **Settings** open into Video, Graphics, Controls and Game, saved to
+`settings.ini`; the same settings are in the game's pause menu under **Settings**.
+**Saves** shows how far each save is, makes backups, restores them and copies saves from another install of this port.
+Saves that are replaced are backed up first. Backups are in `infamous-recomp\gamedata\save-backups`.
 `inFamous.exe --play` or `Play inFamous.cmd` starts the game straight away. The first start prepares the shaders,
 so it takes a little longer. Controllers work as on the console, and keyboard and mouse are supported.
 
@@ -135,6 +140,45 @@ details (a graph of the frame times, the slowest 1% and 0.1%, graphics card and 
 **F11** switches full screen. **F3** to **F9** are test keys that are still active:
 F4, F5, F6 and F8 change how the city is drawn, and F3, F7 and F9 write test recordings into the game folder. If part
 of the city disappears after pressing **F4**, press it twice more.
+
+## Picture mods (optional)
+
+Mods for the PS3 game that replace pictures work here: other button prompts, a recoloured HUD, new clothes for Cole. You
+can recognise them by a `texture_patches` folder inside. They belong to their authors and are not included.
+
+1. Open **Mods** in the launcher, press **Add a mod...** and choose the file you downloaded.
+2. Switch it on or off there and press **Play**.
+
+You can also unpack a mod yourself, into a folder of its own in `mods` in your inFamous install folder (**Open mods
+folder** creates it), and press **Refresh**:
+
+```
+inFamous\
+  mods\
+    Some Mod\
+      mod.json
+      texture_patches\
+  infamous-recomp\
+  ps3recomp\
+  ...
+```
+
+In the game, every mod also has a row in the **Mods** tab of the settings (F12 or pause menu > Settings), where you can
+switch it on and off while playing. If two mods replace the same picture, the upper one is shown. No game file is changed.
+
+The mods were made for the digital version of the game, which stores its pictures in a different order. The game therefore
+compares each picture of a mod with its own ones to find out which one it replaces. That works well for recoloured and
+partly redrawn pictures; one that looks nothing like the original can be missed or land in the wrong place. The game's Mods tab
+shows how many were found. If one is wrong, a text file `mods\places.txt` can correct it, one line per picture: the pack,
+the place in the mod's file name and the right place in this version, for example `core.xpp 04ebb080 04f261a0`.
+`shadercache\picmods.txt` in `infamous-recomp` lists what was found.
+
+Good to know:
+
+- With other button prompts, the lines on the game's Controls page keep their places from the PlayStation 3 controller, so a
+  few of them point at the wrong part.
+- Mods that paint the lightning black do not show: the game draws its lightning as light, and black adds no light.
+- Mods that replace whole `.xpp` files (new models, for example) do not work.
 
 ## DLSS and FSR (optional)
 

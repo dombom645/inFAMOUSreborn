@@ -1230,7 +1230,7 @@ static inline void rf_pf(u32 d)
     if (!on || n >= s_rf_count) return;
     const char* r = (const char*)&s_rf_draws[s_rf_map[n]];
     __builtin_prefetch(r, 0, 3); __builtin_prefetch(r + 64, 0, 3);
-    for (u32 o = 11 * 64; o < 16 * 64; o += 64) __builtin_prefetch(r + o, 0, 3);
+    for (u32 o = 11 * 64; o < sizeof(D3D12DrawRecord); o += 64) __builtin_prefetch(r + o, 0, 3);   /* relay 15: to the end (the list fields made it longer) */
 }
 static int s_rf_parity = 0, s_rf_present = 1;
 static u32 s_rf_flip_off = 0;
@@ -6395,6 +6395,13 @@ typedef struct { u32 w, h, fmt, nb, csum; u8 *orig, *kbm; } KgEnt;
 #define KG_MAX 32
 static KgEnt s_kg[KG_MAX]; static int s_kg_n = 0;
 #define KG_CSUM_KBM 0x4B424D31u
+static u64 kg_fnv(const u8* p, u32 nb)
+{
+    u64 h = 0xCBF29CE484222325ULL;
+    for (u32 i = 0; i + 8 <= nb; i += 8) { u64 v; memcpy(&v, p + i, 8); h = (h ^ v) * 0x100000001B3ULL; }
+    return h;
+}
+#include "rsx_picmods.h"   /* picture mods: mods\\ */
 static int kg_add(FILE* f, const u32 h[5])
 {
     if (s_kg_n >= KG_MAX || !h[3] || h[3] > (4u << 20)) return 0;
@@ -6452,6 +6459,12 @@ static inline int kg_hit(u32 w, u32 h, u32 basef, int cube, u32 cs)
     for (int i = 0; i < s_kg_n; i++)
         if (s_kg[i].w == w && s_kg[i].h == h && s_kg[i].fmt == basef && s_kg[i].csum == cs) return i + 1;
     return 0;
+}
+/* local: what a replaced picture adds to the cached checksum: keyboard/mouse prompts, else a picture mod */
+static inline u32 pic_key(int kbm, u32 w, u32 h, u32 basef, int cube, u32 cs)
+{
+    if (kbm && kg_hit(w, h, basef, cube, cs)) return KG_CSUM_KBM;
+    const int i = pm_hit(w, h, basef, cube, cs); return i ? pm_key(i) : 0u;
 }
 /* ---- v228 TEXCS: the frame's texture checksums in parallel at the top of the prepass --------------------------
  * Every cached texture bound in a frame is re-validated once per frame (tex_csum_faces / tex_csum_dense below:
@@ -7086,6 +7099,7 @@ static int mipq_note(const MEMORY_BASIC_INFORMATION* mb)   /* always 1 (used ins
 static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
 {
     const int _kg_k = kg_want_kbm();   /* v193: one read per call (bind check and stored checksum agree) */
+    if (__builtin_expect(s_pm_state != 2, 0)) pm_start();
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
      * tried against the TDR and does not help, because PERF shows the upload
      * path costing 0.01s for 775 calls. Kept because it is the right lever if a
@@ -7228,7 +7242,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
             if (!tcs_take(i, c->off, nb, face_stride, basef == 0x81, &cs))   /* v228 TEXCS: precomputed this frame? */
                 cs = (basef == 0x81) ? tex_csum_dense(vm_base + c->off, nb)
                                      : tex_csum_faces(vm_base + c->off, nb, face_stride);
-            if (_kg_k && kg_hit(w, h, basef, cube, cs)) cs ^= KG_CSUM_KBM;   /* v193: KBM icons are a different image */
+            cs ^= pic_key(_kg_k, w, h, basef, cube, cs);   /* v193: KBM icons are a different image; local: so is a mod's */
             if (cs == c->csum) { c->used = 1; c->lru = s_tex_frame; tex_assoc_note(hh, i, assoc); return i; }
             slot = i; break;                      /* stale: fall through and redo */
         }
@@ -7407,17 +7421,27 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
         const int _e = kg_hit(w, h, basef, cube, tex_csum_faces(vm_base + off, _nb, 0)) - 1;
         if (_e >= 0 && s_kg[_e].nb == _nb && memcmp(vm_base + off, s_kg[_e].orig, _nb) == 0) {
             _kg_src = s_kg[_e].kbm;
-            static int _n = 0; if (_n < 16) { _n++; fprintf(stderr, "[KBMGLYPH] prompt texture %d (%ux%u) -> keyboard/mouse (tex 0x%08X)%c", _e, w, h, off, 10); }
+            static int _n = 0; if (_n < 40) { _n++; fprintf(stderr, "[KBMGLYPH] prompt texture %d (%ux%u) -> keyboard/mouse (tex 0x%08X)%c", _e, w, h, off, 10); }
         }
     }
     { static int _was = -1; if (!_kg_k && _was == 1 && w == 512u && h == 256u && basef == 0x88u) {
         static int _n = 0; if ((_n < 4 && _n++ < 4)) fprintf(stderr, "[KBMGLYPH] prompt icons -> controller%c", 10); }
       if (w == 512u && h == 256u && basef == 0x88u) _was = _kg_k; }
+    /* local: picture mods (rsx_picmods.h): all levels come from the mod */
+    const PmPic* _pm = NULL; int _pmi = 0;
+    if (!_kg_src && dxt && !cube && s_pm_tab) {
+        const u32 _nb = blkrow * blkrows; const int _i = _pmi = pm_hit(w, h, basef, cube, tex_csum_faces(vm_base + off, _nb, 0));
+        if (_i && _nb == pm_bytes(w, h, basef) && kg_fnv(vm_base + off, _nb) == s_pm_pic[_i - 1].fnv) {
+            _pm = &s_pm_pic[_i - 1]; _kg_src = _pm->px;
+            static int _n = 0; if (_n < 400) { _n++; fprintf(stderr, "[PICMODS] %s %08x (%ux%u, %u levels) shown (tex 0x%08X, %s)%c", _pm->pack, _pm->place, w, h, _pm->nlev, off, s_pm_unit[_pm->unit].name, 10); }
+        }
+    }
     u32 _nlev = 1;
-    if (tex_mips_on() && mips > 1 && !(fmt & 0x20u) && !_kg_src) {
+    if (tex_mips_on() && mips > 1 && !(fmt & 0x20u) && (!_kg_src || _pm)) {
         _nlev = rsx_texture_mip_chain(fmt, w, h, mips, 0, _lv);
         if (dxt && ((w & 3u) || (h & 3u))) _nlev = 1;           /* BC top level must be block-aligned */
         if (!dxt && !tl.swizzled) _nlev = 1;
+        if (_pm && _nlev > _pm->nlev) _nlev = _pm->nlev;
         for (u32 _l = 1; _l < _nlev; _l++)                       /* every level must decode to the same host format */
             if (_lv[_l].tl.fmt != tl.fmt) { _nlev = _l; break; }
         if (_nlev < 1) _nlev = 1;
@@ -7872,7 +7896,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     for (u32 _f = 0; _f < _nf && _nlev > 1; _f++)          /* v146: mip levels 1.. */
         for (u32 _l = 1; _l < _nlev; _l++)
             tex_decode_d(_map0 + _mip_off[_f][_l], _mip_pitch[_l],   /* v235D TEX_FAST_DECODE */
-                               vm_base + _off0 + (u64)_f * _face_bytes + _lv[_l].offset,
+                               _pm ? _pm->px + _pm->lofs[_l] : vm_base + _off0 + (u64)_f * _face_bytes + _lv[_l].offset,
                                _lv[_l].w, _lv[_l].h, &_lv[_l].tl, rsx_texture_argb_is_rgba());
     if (!_use_ring) t->up->lpVtbl->Unmap(t->up, 0, NULL);
     s_txs_mip1 = hz_tsc();
@@ -7955,7 +7979,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
       t->csum = ((fmt & 0x9F) == 0x81) ? tex_csum_dense(vm_base + off, nb)
                                        : tex_csum_faces(vm_base + off, nb, face_stride);
       if (s_tww_on > 0) tww_note(slot, off, ((fmt & 0x9F) == 0x81 || !face_stride) ? nb : 5u * face_stride + nb, t->csum, tww_g0);   /* local TEX_WW */
-      if (_kg_k && kg_hit(w, h, basef, cube, t->csum)) t->csum ^= KG_CSUM_KBM; }   /* v193: same rule as the bind check */
+      t->csum ^= _kg_k && kg_hit(w, h, basef, cube, t->csum) ? KG_CSUM_KBM : _pmi ? pm_key(_pmi) : 0u; }   /* v193: same rule as the bind check; the mod as decided for this upload */
     #undef TEX_CSUM
     return slot;
 }
@@ -9760,13 +9784,47 @@ static void srvc_put(u32 w, int i)   /* window slot w := view i */
     s_srvc_src[s_srvc_ns++] = c;
     if (!s_srvc_hold || s_srvc_ns == SRVC_PEND) srvc_flush();
 }
+/* relay 15 SRV_MEMO (default on; SRV_MEMO=0 or LIVE_AB opt 8388608 = off), only used by the prepass:
+ * 1. most of a window's 16 places are units the shader does not read. They hold the empty view; one comparison finds the
+ *    ones that do not hold it yet, instead of a full pass through the unit loop and the view cache for each.
+ * 2. a plain guest texture that was bound before in this prepass keeps its slot until the next one, so format, component
+ *    mapping and view are the same for the same texture words: one comparison instead of the lookups. */
+static int s_srvc_last = -1, s_srvm = -1; static u32 s_srvm_gen; static u64 s_srvm_n[4];
+static struct { u32 k[9]; u32 gen, id; int ix; } s_srvm_t[2048];
+static int srvm_on(void)
+{
+    if (s_srvm < 0) { const char* e = getenv("SRV_MEMO"); s_srvm = (e && *e == '0') ? 0 : 1; }
+    return s_srvm && !(rf_opt() & 8388608) && (s_r11 & 1) && !s_bis_nosrvdd && (s_srvc_state == 1 || (s_srvc_state == 0 && srvc_start()));
+}
+static inline u32 srvm_at(const u32* k) { return ((k[0] ^ k[5] * 0x9E3779B1u ^ k[4] << 20 ^ k[2] << 9) * 2654435761u) >> 21; }
+static __forceinline void srvm_put(u32 w, int i)
+{
+    if (s_srvw[w] == s_srvc[i].id) { if (ps3_telem_enabled()) s_sf_srv_skips++; return; }
+    if (ps3_telem_enabled()) s_sf_srv_writes++;
+    s_srvsh[w].gen = 0; srvc_put(w, i);
+}
+static __forceinline void srvm_empty(u32 w0, u32 un, u32 cube)   /* units `un` of the window at place w0 := the empty view */
+{
+    static int ix[2] = { -1, -1 }; static u32 id[2];
+    for (int c = 0; c < 2; c++)
+        if (ix[c] < 0 || s_srvc[ix[c]].id != id[c] || s_srvc[ix[c]].res || s_srvc[ix[c]].fmt != (u32)DXGI_FORMAT_R8G8B8A8_UNORM) {
+            ix[c] = srvc_get(NULL, (u32)DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, (u32)c); id[c] = s_srvc[ix[c]].id; }
+    const __m256i a = _mm256_loadu_si256((const __m256i*)&s_srvw[w0]), b = _mm256_loadu_si256((const __m256i*)&s_srvw[w0 + 8]);
+#define SRVM_EQ(v) ((u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, v))) | ((u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(b, v))) << 8))
+    u32 have = SRVM_EQ(_mm256_set1_epi32((int)id[0])) & ~cube;
+    if (cube & un) have |= SRVM_EQ(_mm256_set1_epi32((int)id[1])) & cube;
+#undef SRVM_EQ
+    u32 need = un & ~have;
+    if (ps3_telem_enabled()) { s_sf_srv_skips += (u32)__builtin_popcount(un & have); s_sf_srv_writes += (u32)__builtin_popcount(need); }
+    for (; need; need &= need - 1u) { const u32 u = (u32)__builtin_ctz(need); s_srvsh[w0 + u].gen = 0; srvc_put(w0 + u, ix[(cube >> u) & 1u]); }
+}
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
                          UINT mapping, int cube)
 {
     if (heap_slot >= DRAW_SRV_BASE && heap_slot - DRAW_SRV_BASE < (u32)((rf_early_on() ? 2 : 1) * MAX_WIN * RSX_D3D_TEX_UNITS)) {
         const u32 w = heap_slot - DRAW_SRV_BASE;
         if ((s_r11 & 1) && !s_bis_nosrvdd && (s_srvc_state == 1 || (s_srvc_state == 0 && srvc_start()))) {
-            const int i = srvc_get(res, (u32)fmt, (u32)mapping, (u32)(cube != 0));
+            const int i = srvc_get(res, (u32)fmt, (u32)mapping, (u32)(cube != 0)); s_srvc_last = i;
             if (s_srvw[w] == s_srvc[i].id) { if (ps3_telem_enabled()) s_sf_srv_skips++; return; }
             if (ps3_telem_enabled()) s_sf_srv_writes++;
             s_srvsh[w].gen = 0;   /* the old way (LIVE_AB) knows nothing about this slot any more */
@@ -11596,9 +11654,37 @@ static void vbm_prepare(void)
     }
     if (nb) cl_barrier(__LINE__, (UINT)nb, bb);
 }
+/* relay 15 RF_LATEWAIT (default on, needs RF_EARLY's order): the wait for the previous frame moved from the end of the prepass
+ * to just before this frame's list is submitted. Recording a list only writes memory of this frame's own (draw windows, ring
+ * half and upload buffers alternate), so it can run while the GPU still draws the previous frame: until then the card stood
+ * idle during every recording (~1.5 ms a frame). The previous frame is still finished before this one is submitted, so
+ * nothing is queued up deeper than before. What does need an idle card in the middle of the recording (a new DLSS set-up,
+ * captures) calls rsx_late_wait() and gets the old order for that frame.
+ * RF_LATEWAIT=0 = the old order; LIVE_AB opt: 4194304 = the old order. */
+static int s_rf_late, s_rf_late_bp;
+static __declspec(noinline) void rf_late_block(void)
+{
+    s_rf_late = 0;
+    LARGE_INTEGER f, a, b; const int tel = ps3_telem_enabled(); if (tel) QueryPerformanceCounter(&a);
+    wait_for_gpu();
+    if (s_rf_late_bp) black_probe_read();   /* the copy of an earlier frame; one recorded in this frame has not run yet */
+    if (s_rf_gpuidle_ev) SetEvent(s_rf_gpuidle_ev);
+    if (tel) { QueryPerformanceFrequency(&f); QueryPerformanceCounter(&b); s_sf_gpu_ms = (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart; }
+    flush_graveyard_upto(s_rf_grave_mark);
+    tp_flush_frees_upto(s_rf_tp_mark);
+}
+void rsx_late_wait(void) { if (s_rf_late) rf_late_block(); }
+static int rf_late_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("RF_LATEWAIT"); v = !(e && *e == '0');
+        fprintf(stderr, "[RF_LATE] list recorded %s (RF_LATEWAIT)%c", v ? "while the GPU finishes the previous frame" : "after the previous frame", 10); }
+    return v && !(rf_opt() & 4194304);
+}
 static void render_frame_exec(void)
 {
     r11_begin();
+    s_rf_late = 0;
     (void)perf_on(); s_perf_v = (rf_opt() & 4) ? 0 : s_perf_cfg;   /* LIVE_AB opt: 4 = no clock reads in this exec */
     s_rf_map_edited = 0;
     double _rf0 = perf_on() ? perf_now() : 0.0;
@@ -12068,6 +12154,7 @@ static void render_frame_exec(void)
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     srv_alias_barrier();   /* v57: new frame, no descriptor window can cross it */
     s_srvc_hold = 1;       /* relay 11: the window slots are copied together after the loop */
+    const int _srvm = srvm_on(); if (++s_srvm_gen == 0) { memset(s_srvm_t, 0, sizeof s_srvm_t); s_srvm_gen = 1; }
     tcs_prepare(s_rf_draws, s_rf_count);   /* v228 TEXCS: this frame's cached-texture checksums in parallel */
     sd_frame();   /* shadow lists: after the generation of the store flags has moved on */
     pd_frame();   /* the same for the normal picture */
@@ -12239,7 +12326,12 @@ static void render_frame_exec(void)
          * prepared, so share one result across every texture-unit decision and
          * the PSO key instead of recomputing it up to five times per unit. */
         const u32 _cube_mask = _pe ? _pe->cube : dr_cube_mask(dr);
-        for (int _u = 0; !_aliased && _u < RSX_D3D_TEX_UNITS; _u++) {
+        u32 _units = 0xFFFFu;
+        if (_srvm && !_aliased && dr->fp_meta_valid) {   /* relay 15: the units the shader does not read, all at once */
+            _units = dr->fp_tex_mask & 0xFFFFu; memset(dr->tex_rt, 0xFF, sizeof dr->tex_rt);
+            srvm_empty(s_dsrv_base - DRAW_SRV_BASE + (u32)s_win_of[_d] * RSX_D3D_TEX_UNITS, ~_units & 0xFFFFu, _cube_mask);
+        }
+        for (int _u = _units ? (int)__builtin_ctz(_units) : RSX_D3D_TEX_UNITS; !_aliased && _u < RSX_D3D_TEX_UNITS; _u = (_units >> _u) > 1u ? _u + 1 + (int)__builtin_ctz(_units >> (_u + 1)) : RSX_D3D_TEX_UNITS) {
             u32 wslot = s_dsrv_base + (u32)s_win_of[_d] * RSX_D3D_TEX_UNITS + (u32)_u;   /* v225A RF_EARLY halves */
             dr->tex_rt[_u] = -1;
             /* Stale RSX bindings are not dependencies of this fragment shader.
@@ -12419,8 +12511,16 @@ static void render_frame_exec(void)
                 if (dr->tex[_u].off &&
                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B || (_bf == 0x95 && tex95_upload()) /* v42b: DEVICE REMOVED when on -- off by default */ ||
                      (_bf >= 0x86 && _bf <= 0x88))) {
-                    double _tt = perf_on() ? perf_now() : 0.0;
                     int _cube = dr->tex[_u].cube && (_cube_mask & (1u << _u));
+                    u32 _mk[9]; u32 _mi = 0; const int _mm = _srvm && !s_duck_off;   /* relay 15 */
+                    if (_mm) {
+                        memcpy(_mk, &dr->tex[_u], 32); _mk[8] = (u32)_cube | (u32)_decl_cube << 1; _mi = srvm_at(_mk);
+                        const int _ix = s_srvm_t[_mi].ix;
+                        if (s_srvm_t[_mi].gen == s_srvm_gen && !memcmp(s_srvm_t[_mi].k, _mk, sizeof _mk) && s_srvc[_ix].id == s_srvm_t[_mi].id && s_srvc[_ix].res) {
+                            srvm_put(wslot - DRAW_SRV_BASE, _ix); s_srvm_n[0]++; continue; }
+                        s_srvm_n[1]++;
+                    }
+                    double _tt = perf_on() ? perf_now() : 0.0;
                     if (_bf >= 0x86u && ((dr->tex[_u].w | dr->tex[_u].h) & 3u) && !_decl_cube) {
                         ID3D12Resource* tiny = tiny_bc_get(dr->tex[_u].off, dr->tex[_u].w, dr->tex[_u].h, _bf);
                         if (tiny) { srv_write_ex(wslot, tiny, DXGI_FORMAT_R8G8B8A8_UNORM, rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf), 0); continue; }
@@ -12451,6 +12551,8 @@ static void render_frame_exec(void)
                                   (_bf == 0x81) ? 0x1000
                                                 : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
                                   _cube);
+                        if (_mm && s_srvc_last >= 0 && s_srvc[s_srvc_last].res == s_d3d.vp_tex[ts].res && s_d3d.vp_tex[ts].used) {
+                            memcpy(s_srvm_t[_mi].k, _mk, sizeof _mk); s_srvm_t[_mi].gen = s_srvm_gen; s_srvm_t[_mi].ix = s_srvc_last; s_srvm_t[_mi].id = s_srvc[s_srvc_last].id; }
                         continue;
                     }
                 }
@@ -12538,7 +12640,9 @@ static void render_frame_exec(void)
                   (unsigned long long)s_srv_assoc_miss, 10);
           a = f = 0; s_srv_assoc_way0 = s_srv_assoc_extra = s_srv_assoc_miss = 0;
       } }
-    if (s_rf_early_frame) {   /* v225A RF_EARLY: now wait for the previous frame (see the top of render_frame_exec) */
+    if (s_rf_early_frame && rf_late_on() && s_rf_present && !s_cp_pending && s_d3d.dump_frames_left <= 0) {
+        s_rf_late = 1; s_rf_late_bp = s_bp_pending;   /* relay 15: rf_late_block() before the submit */
+    } else if (s_rf_early_frame) {   /* v225A RF_EARLY: now wait for the previous frame (see the top of render_frame_exec) */
         LARGE_INTEGER _e0 = {0}, _e1 = {0}; if (_sf_telem) QueryPerformanceCounter(&_e0);
         wait_for_gpu();
         black_probe_read();
@@ -12777,6 +12881,7 @@ static void render_frame_exec(void)
             int lsk_prev = 0, lsk_prev_zs = -3;    /* v147: previous draw was coarse-world (LOD_SKY_ONLY=2) */
             int last_disp_slot = -1;               /* display buffer (as OffRT) of the last display draw */
             u64 disp_drawn = 0;                    /* v62b: OffRT slots that got real (non-clear) display draws */
+            u32 vs_gw = 0, vs_gh = 0; float vs_tw = 0, vs_th = 0, vs_x = 1, vs_y = 1; int vs_on = 0;   /* relay 15 */
             double _rec0 = perf_on() ? perf_now() : 0.0;
             int seen_small_vp = 0, captured = 0;
             gq_mark(GQ_VPBEGIN);   /* v199 */
@@ -13037,12 +13142,15 @@ static void render_frame_exec(void)
                      * only a guest viewport is scaled -- the full-target fallback already is. */
                     { u32 gw0 = dr->rt_off ? dr->rt_w : s_d3d.width, gh0 = dr->rt_off ? dr->rt_h : s_d3d.height;
                     if (used_guest_vp && gw0 && gh0) {
-                        u32 pw = gw0, ph = gh0;
-                        particle_size(&pw, &ph);
-                        if ((pw != gw0 || ph != gh0) && pw == (u32)tw && ph == (u32)th) {
-                            float sx = (float)pw / gw0, sy = (float)ph / gh0;
-                            dvp.TopLeftX *= sx; dvp.TopLeftY *= sy;
-                            dvp.Width *= sx; dvp.Height *= sy;
+                        if (gw0 != vs_gw || gh0 != vs_gh || tw != vs_tw || th != vs_th) {   /* relay 15: worked out again only for another size */
+                            u32 pw = gw0, ph = gh0;
+                            particle_size(&pw, &ph);
+                            vs_gw = gw0; vs_gh = gh0; vs_tw = tw; vs_th = th;
+                            vs_on = (pw != gw0 || ph != gh0) && pw == (u32)tw && ph == (u32)th; vs_x = (float)pw / gw0; vs_y = (float)ph / gh0;
+                        }
+                        if (vs_on) {
+                            dvp.TopLeftX *= vs_x; dvp.TopLeftY *= vs_y;
+                            dvp.Width *= vs_x; dvp.Height *= vs_y;
                         }
                     } }
                     D3D12_RECT dsc = {(LONG)dvp.TopLeftX, (LONG)dvp.TopLeftY,
@@ -13685,6 +13793,7 @@ skip_dump_consider: ;
     rft_mark(RFT_TAIL1);
     gq_frame_end();   /* v199 GPUPROF */
     cl_fault();
+    if (s_rf_late) { rf_late_block(); rft_mark(RFT_GPU); }   /* relay 15 */
     cl_end();
     rft_mark(RFT_SUBMIT);
 

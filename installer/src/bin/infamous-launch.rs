@@ -1,5 +1,5 @@
 //! `inFamous.exe`: one program for everything. Without an installed game it installs it (Welcome, Requirements,
-//! Your game, Install location, Installing); with one it is the launcher (Play, Settings, Updates).
+//! Your game, Install location, Installing); with one it is the launcher (Play, Settings, Mods, Saves, Updates).
 //! The work itself is in `infamous_installer::setup` and `infamous_installer::launch`.
 //!
 //! `inFamous.exe --play` starts the game straight away, without a window.
@@ -8,7 +8,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use eframe::egui::{self, Color32, RichText, Stroke};
-use infamous_installer::{icon as app_icon, launch, setup, util};
+use infamous_installer::{icon as app_icon, launch, mods, saves, setup, util};
 use setup::{Check, GameInfo, GameProblem, GameSource, Installer, UpdateInfo};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -159,6 +159,22 @@ fn icon(ui: &mut egui::Ui, kind: Icon) {
     }
 }
 
+/// An on/off switch; true when it was clicked.
+fn switch(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(46.0, 24.0), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
+    let t = ui.ctx().animate_bool_responsive(r.id, on);
+    let p = ui.painter();
+    let off = Color32::from_rgb(0x33, 0x3C, 0x4A);
+    p.rect_filled(rect, 12.0_f32, if on { ACCENT } else { off });
+    if r.hovered() || r.has_focus() {
+        p.rect_stroke(rect, 12.0_f32, Stroke::new(1.0_f32, ACCENT_HI));
+    }
+    let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, t);
+    p.circle_filled(egui::pos2(x, rect.center().y), 8.5, Color32::WHITE);
+    r.clicked()
+}
+
 /// The zig-zag bolt, in a `size` box at `origin`.
 fn bolt_points(origin: egui::Pos2, size: f32) -> Vec<egui::Pos2> {
     [(0.64, 0.04), (0.28, 0.52), (0.62, 0.47), (0.34, 0.96)]
@@ -182,6 +198,8 @@ enum Page {
     // the launcher
     Home,
     Settings,
+    Mods,
+    Saves,
     Manage,
     // installing
     Welcome,
@@ -191,9 +209,11 @@ enum Page {
     Installing,
 }
 
-const MENU: [(Page, &str); 3] = [
+const MENU: [(Page, &str); 5] = [
     (Page::Home, "Play"),
     (Page::Settings, "Settings"),
+    (Page::Mods, "Mods"),
+    (Page::Saves, "Saves"),
     (Page::Manage, "Updates"),
 ];
 
@@ -219,14 +239,31 @@ enum UpdState {
     Done(Result<UpdateInfo, String>),
 }
 
+/// Mods being unpacked in the background.
+enum ModsJob {
+    Idle,
+    Busy,
+    Done(Result<String, String>),
+}
+
 struct Reqs {
     python: Check,
     tools: Check,
     log: Vec<String>,
 }
 
+/// What the Saves page shows; looked up when it opens and after every change.
+struct SavesPage {
+    saves: Vec<saves::Save>,
+    backups: Vec<saves::Backup>,
+    /// Asked once more before saves are replaced: from where, and what this is.
+    confirm: Option<(PathBuf, String)>,
+}
+
 struct App {
     page: Page,
+    /// The open sub-tab of Settings.
+    tab: usize,
     source: Option<setup::Source>,
     payload_bytes: u64,
     load_error: Option<String>,
@@ -266,6 +303,14 @@ struct App {
     game_settings: Option<launch::State>,
     features: Arc<Mutex<Option<launch::Features>>>,
     home_error: Option<String>,
+    /// What is in the mods folder; looked up when the Mods page opens and by Refresh.
+    mods: Option<mods::Found>,
+    mods_note: Option<Result<String, String>>,
+    mods_job: Arc<Mutex<ModsJob>>,
+    saves: Option<SavesPage>,
+    saves_note: Option<Result<String, String>>,
+    /// The question or the answer is at the top of the page.
+    saves_top: bool,
     /// Shown under the title once after an install, update or repair.
     notice: Option<String>,
     settings_only: bool,
@@ -287,6 +332,7 @@ impl App {
         let setup_exe = std::env::current_exe().unwrap_or_default();
         let mut app = App {
             page: Page::Welcome,
+            tab: 0,
             source: None,
             payload_bytes: 0,
             load_error: None,
@@ -322,6 +368,12 @@ impl App {
             game_settings: None,
             features: Arc::new(Mutex::new(None)),
             home_error: None,
+            mods: None,
+            mods_note: None,
+            mods_job: Arc::new(Mutex::new(ModsJob::Idle)),
+            saves: None,
+            saves_note: None,
+            saves_top: false,
             notice: None,
             settings_only: false,
         };
@@ -358,6 +410,8 @@ impl App {
             app.page = match pg.as_str() {
                 "home" => Page::Home,
                 "settings" => Page::Settings,
+                "mods" => Page::Mods,
+                "saves" => Page::Saves,
                 "manage" => Page::Manage,
                 "requirements" => Page::Requirements,
                 "game" => Page::Game,
@@ -381,6 +435,10 @@ impl App {
         self.location = util::path_str(&dir);
         self.home_error = None;
         self.game_settings = None;
+        self.mods = None;
+        self.mods_note = None;
+        self.saves = None;
+        self.saves_note = None;
         match launch::Launch::load(&dir) {
             Ok(l) if l.exe.is_file() => self.set_launch(l),
             Ok(l) => self.home_error = Some(format!("{} is missing.", l.exe.display())),
@@ -1329,9 +1387,19 @@ impl App {
     }
 
     fn page_settings(&mut self, ui: &mut egui::Ui) {
+        let groups = self
+            .game_settings
+            .as_ref()
+            .map(|s| s.groups())
+            .unwrap_or_default();
+        self.tab = self.tab.min(groups.len().saturating_sub(1));
+        let (name, rows) = groups
+            .into_iter()
+            .nth(self.tab)
+            .unwrap_or(("Settings", Vec::new()));
         Self::heading(
             ui,
-            "Settings",
+            name,
             "Saved right away, used the next time the game starts. The same settings are in the game's pause menu.",
         );
         if let Some(e) = &self.home_error {
@@ -1342,10 +1410,9 @@ impl App {
             return;
         };
         let mut change: Option<(&'static launch::Row, usize)> = None;
-        for (name, rows) in s.groups() {
+        {
             card(ui, |ui| {
-                ui.label(RichText::new(name).strong().color(ACCENT_HI));
-                for r in rows {
+                for &r in &rows {
                     ui.horizontal(|ui| {
                         let l = ui.label(r.label);
                         if !r.hint.is_empty() {
@@ -1378,12 +1445,374 @@ impl App {
         }
         ui.horizontal(|ui| {
             if ui.add(secondary("Reset to defaults")).clicked() {
-                s.restore_defaults();
+                s.restore_defaults(&rows);
                 r = s.save();
             }
         });
         if let Err(e) = r {
             self.home_error = Some(e);
+        }
+        ui.add_space(8.0);
+    }
+
+    fn page_mods(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Mods",
+            "Picture mods made for the PS3 game: other buttons, HUD colours, clothes. Used the next time the game starts.",
+        );
+        let Some(s) = &mut self.game_settings else {
+            ui.label(RichText::new("Finish the installation first.").color(MUTED));
+            return;
+        };
+        let exe = s.launch.exe.clone();
+        let Some(dir) = mods::folder(&exe) else {
+            return;
+        };
+        let busy = {
+            let mut j = self.mods_job.lock().unwrap();
+            if let ModsJob::Done(r) = &*j {
+                self.mods_note = Some(r.clone());
+                self.mods = None;
+                *j = ModsJob::Idle;
+            }
+            matches!(*j, ModsJob::Busy)
+        };
+        let mut add: Vec<PathBuf> = Vec::new();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, primary("Add a mod...")).clicked() {
+                add = rfd::FileDialog::new()
+                    .set_title("Choose the downloaded mod")
+                    .add_filter("Mods", &["zip", "7z", "rar"])
+                    .pick_files()
+                    .unwrap_or_default();
+            }
+            if ui.add(secondary("Open mods folder")).clicked() {
+                match std::fs::create_dir_all(&dir) {
+                    Ok(()) => setup::open_folder(&dir),
+                    Err(e) => {
+                        self.mods_note =
+                            Some(Err(format!("Could not create {}: {e}", dir.display())))
+                    }
+                }
+            }
+            let r = ui
+                .add_enabled(!busy, secondary("Refresh"))
+                .on_hover_text("Look into the mods folder again");
+            if r.clicked() {
+                let f = mods::find(&exe);
+                let n = f.mods.len();
+                self.mods_note = Some(Ok(match n {
+                    1 => "Refreshed: 1 mod found.".into(),
+                    _ => format!("Refreshed: {n} mods found."),
+                }));
+                self.mods = Some(f);
+            }
+            if busy {
+                icon(ui, Icon::Busy);
+                ui.label(RichText::new("Adding...").color(MUTED));
+            }
+        });
+        match &self.mods_note {
+            Some(Ok(t)) => {
+                ui.label(RichText::new(t).color(OK));
+            }
+            Some(Err(t)) => Self::error_card(ui, t),
+            None => {}
+        }
+        let f = self.mods.get_or_insert_with(|| mods::find(&exe));
+        let mut change = None;
+        card(ui, |ui| {
+            if f.mods.is_empty() {
+                ui.label(RichText::new("No mods yet").strong());
+                ui.label(
+                    RichText::new("Press Add a mod and choose the file you downloaded. Or unpack it into the mods folder yourself and press Refresh.")
+                        .color(MUTED),
+                );
+            }
+            for m in &f.mods {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.set_max_width(ui.available_width() - 70.0);
+                        ui.add(egui::Label::new(RichText::new(&m.name).strong()).truncate());
+                        let n = m.pictures;
+                        let t = if n == 1 {
+                            "1 picture".into()
+                        } else {
+                            format!("{n} pictures")
+                        };
+                        ui.label(RichText::new(t).small().color(MUTED));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let on = s.mod_on(&m.key);
+                        if switch(ui, on, &m.name) {
+                            change = Some((m.key.clone(), !on));
+                        }
+                    });
+                });
+            }
+        });
+        if !f.packed.is_empty() || !f.unusable.is_empty() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("Also in the mods folder")
+                        .strong()
+                        .color(ACCENT_HI),
+                );
+                for p in &f.packed {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.set_max_width(ui.available_width() - 130.0);
+                            let n = p.file_name().unwrap_or_default().to_string_lossy();
+                            ui.add(egui::Label::new(RichText::new(n)).truncate());
+                            ui.label(RichText::new("Still packed").small().color(WARN));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!busy, secondary("Unpack")).clicked() {
+                                add.push(p.clone());
+                            }
+                        });
+                    });
+                }
+                for (n, why) in &f.unusable {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(egui::Label::new(RichText::new(n)).truncate());
+                        ui.label(RichText::new(*why).small().color(MUTED));
+                    });
+                }
+            });
+        }
+        ui.label(
+            RichText::new("If two mods change the same picture, the upper one is shown. The switches are also in the game's settings (F12), where you see the change right away. Mods with new models or other game files do not work.")
+                .small()
+                .color(MUTED),
+        );
+        if let Some((key, on)) = change {
+            if let Err(e) = s.set_mod(&key, on) {
+                self.mods_note = Some(Err(e));
+            }
+        }
+        if !add.is_empty() {
+            *self.mods_job.lock().unwrap() = ModsJob::Busy;
+            self.mods_note = None;
+            let (job, rp) = (self.mods_job.clone(), self.repaint.clone());
+            std::thread::spawn(move || {
+                let n = add.len();
+                let bad: Vec<String> = add
+                    .iter()
+                    .filter_map(|a| mods::add(&dir, a).err())
+                    .collect();
+                *job.lock().unwrap() = ModsJob::Done(match (bad.is_empty(), n) {
+                    (true, 1) => Ok("Added.".into()),
+                    (true, _) => Ok(format!("{n} mods added.")),
+                    _ => Err(bad.join("\n")),
+                });
+                rp();
+            });
+        }
+        ui.add_space(8.0);
+    }
+
+    fn page_saves(&mut self, ui: &mut egui::Ui) {
+        if std::mem::take(&mut self.saves_top) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        Self::heading(
+            ui,
+            "Saves",
+            "Back up your saves, go back to an earlier one, or copy them from another install.",
+        );
+        let Some(s) = &self.game_settings else {
+            ui.label(RichText::new("Finish the installation first.").color(MUTED));
+            return;
+        };
+        let exe = s.launch.exe.clone();
+        let root = s.launch.env_value("SAVEDATA_ROOT");
+        let f = saves::Folders::new(&s.launch.cwd, root.as_deref());
+        let p = self.saves.get_or_insert_with(|| SavesPage {
+            saves: saves::list(&f.saves),
+            backups: saves::backups(&f),
+            confirm: None,
+        });
+        // What the player asked for; done after drawing.
+        let mut result: Option<Result<String, String>> = None;
+        let mut reload = false;
+        const RUNNING: &str = "The game is running. Close it first, otherwise it could write the save at the same moment.";
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!p.saves.is_empty(), primary("Back up now"))
+                .clicked()
+            {
+                result = Some(if saves::running(&exe) {
+                    Err(RUNNING.into())
+                } else {
+                    saves::backup(&f, false).map(|_| "Backed up.".to_string())
+                });
+            }
+            if ui
+                .add(secondary("Copy from another install..."))
+                .on_hover_text("Choose the folder of another install of this port, or a backup")
+                .clicked()
+            {
+                if let Some(d) = rfd::FileDialog::new()
+                    .set_title("Choose the other install's folder")
+                    .pick_folder()
+                {
+                    match saves::look_in(&d) {
+                        Some(from) => {
+                            p.confirm = Some((from, format!("the saves from {}", d.display())));
+                            self.saves_note = None;
+                        }
+                        None => {
+                            result = Some(Err(format!(
+                                "There are no saves of this port in {}.",
+                                d.display()
+                            )))
+                        }
+                    }
+                }
+            }
+            if ui.add(secondary("Open folder")).clicked() {
+                match std::fs::create_dir_all(&f.saves) {
+                    Ok(()) => setup::open_folder(&f.saves),
+                    Err(e) => {
+                        result = Some(Err(format!("Could not open {}: {e}", f.saves.display())))
+                    }
+                }
+            }
+            if ui.add(secondary("Refresh")).clicked() {
+                reload = true;
+                self.saves_note = None;
+            }
+        });
+        match &self.saves_note {
+            Some(Ok(t)) => {
+                ui.label(RichText::new(t).color(OK));
+            }
+            Some(Err(t)) => Self::error_card(ui, t),
+            None => {}
+        }
+        let mut answer = None;
+        if let Some((from, what)) = &p.confirm {
+            let new = saves::list(from);
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icon(ui, Icon::Warn);
+                    ui.label(RichText::new(format!("Use {what}?")).strong());
+                });
+                for s in &new {
+                    let now = p.saves.iter().find(|c| c.slot == s.slot);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(save_name(s));
+                        let t = match now {
+                            Some(n) => format!("replaces {}", save_name(n)),
+                            None => "replaces nothing, this slot is empty now".into(),
+                        };
+                        ui.label(RichText::new(t).small().color(MUTED));
+                    });
+                }
+                ui.label(
+                    RichText::new("Your current saves are backed up first.")
+                        .small()
+                        .color(MUTED),
+                );
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Yes, use them")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(secondary("Cancel")).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        }
+        if let Some(yes) = answer {
+            let (from, _) = p.confirm.take().unwrap_or_default();
+            if yes {
+                result = Some(if saves::running(&exe) {
+                    Err(RUNNING.into())
+                } else {
+                    saves::put(&f, &from).map(|n| match n {
+                        1 => "1 save is in place. The ones from before are in the backups below.".into(),
+                        n => format!("{n} saves are in place. The ones from before are in the backups below."),
+                    })
+                });
+            }
+        }
+
+        card(ui, |ui| {
+            ui.label(RichText::new("Your saves").strong().color(ACCENT_HI));
+            if p.saves.is_empty() {
+                ui.label(
+                    RichText::new("No saves yet. The game saves by itself while you play.")
+                        .color(MUTED),
+                );
+            }
+            for s in &p.saves {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&s.title).strong());
+                        if s.auto {
+                            ui.label(RichText::new("Autosave").small().color(MUTED));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(s.when.map(saves::date).unwrap_or_default())
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        });
+                    });
+                    ui.label(RichText::new(s.details.join(", ")).small().color(MUTED));
+                });
+            }
+        });
+        card(ui, |ui| {
+            ui.label(RichText::new("Backups").strong().color(ACCENT_HI));
+            if p.backups.is_empty() {
+                ui.label(RichText::new("No backups yet.").color(MUTED));
+            }
+            for b in &p.backups {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.set_max_width(ui.available_width() - 130.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&b.when).strong());
+                            if b.automatic {
+                                ui.label(
+                                    RichText::new("made before saves were replaced")
+                                        .small()
+                                        .color(MUTED),
+                                );
+                            }
+                        });
+                        for s in &b.saves {
+                            ui.label(RichText::new(save_name(s)).small().color(MUTED));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(secondary("Restore")).clicked() {
+                            p.confirm = Some((b.path.clone(), format!("the backup of {}", b.when)));
+                            self.saves_note = None;
+                            self.saves_top = true;
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(r) = result {
+            self.saves_note = Some(r);
+            self.saves_top = true;
+            reload = true;
+        }
+        if reload {
+            self.saves = None;
         }
         ui.add_space(8.0);
     }
@@ -1440,6 +1869,13 @@ impl App {
     }
 }
 
+/// "13. Nemesis Revealed (autosave), 25 Dec 2026, 03:29"
+fn save_name(s: &saves::Save) -> String {
+    let auto = if s.auto { " (autosave)" } else { "" };
+    let when = s.when.map(saves::date).unwrap_or_default();
+    format!("{}{auto}, {when}", s.title)
+}
+
 fn log_box(ui: &mut egui::Ui, text: &str, h: f32) {
     egui::Frame::none()
         .fill(Color32::from_rgb(0x0B, 0x0D, 0x12))
@@ -1462,6 +1898,11 @@ fn log_box(ui: &mut egui::Ui, text: &str, h: f32) {
 }
 
 impl eframe::App for App {
+    #[cfg(feature = "shots")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        test_click(raw);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(feature = "shots")]
         test_shot(ctx);
@@ -1500,10 +1941,11 @@ impl eframe::App for App {
                 let launcher = self.page <= Page::Manage
                     || (self.page == Page::Installing && (self.updating || self.repairing));
                 if launcher {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     let busy = self.page == Page::Installing;
                     let on = if busy { Page::Manage } else { self.page };
                     for (p, name) in MENU {
-                        if self.settings_only && p != Page::Settings {
+                        if self.settings_only && matches!(p, Page::Home | Page::Manage) {
                             continue;
                         }
                         let t = RichText::new(name).size(16.0);
@@ -1514,7 +1956,60 @@ impl eframe::App for App {
                                 .rounding(8.0_f32)
                                 .min_size(egui::vec2(ui.available_width(), 38.0));
                         if ui.add_enabled(!busy, b).clicked() {
+                            if p == Page::Mods && self.page != p {
+                                self.mods = None; // look again
+                                self.mods_note = None;
+                            }
+                            if p == Page::Saves && self.page != p {
+                                self.saves = None;
+                                self.saves_note = None;
+                            }
                             self.page = p;
+                        }
+                        // Settings opens into its groups.
+                        if p == Page::Settings && on == p {
+                            let names: Vec<&str> = match &self.game_settings {
+                                Some(s) => s.groups().iter().map(|g| g.0).collect(),
+                                None => Vec::new(),
+                            };
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.spacing_mut().interact_size.y = 26.0;
+                                ui.spacing_mut().button_padding.y = 3.0;
+                                let sub = egui::Frame::none().inner_margin(egui::Margin {
+                                    left: 16.0,
+                                    ..Default::default()
+                                });
+                                for (i, n) in names.into_iter().enumerate() {
+                                    sub.show(ui, |ui| {
+                                        let sel = i == self.tab;
+                                        let t = RichText::new(n).size(14.5);
+                                        let b = egui::Button::new(if sel {
+                                            t.color(ACCENT_HI)
+                                        } else {
+                                            t.color(MUTED)
+                                        })
+                                        .fill(SIDE)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(6.0_f32)
+                                        .min_size(egui::vec2(ui.available_width(), 26.0));
+                                        let r = ui.add(b);
+                                        if sel {
+                                            let l = r.rect.left();
+                                            ui.painter().line_segment(
+                                                [
+                                                    egui::pos2(l, r.rect.top() + 4.0),
+                                                    egui::pos2(l, r.rect.bottom() - 4.0),
+                                                ],
+                                                Stroke::new(2.0_f32, ACCENT),
+                                            );
+                                        }
+                                        if r.clicked() {
+                                            self.tab = i;
+                                        }
+                                    });
+                                }
+                            });
                         }
                     }
                 }
@@ -1588,7 +2083,7 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match self.page {
                         Page::Home => {}
-                        Page::Settings | Page::Manage => {
+                        Page::Settings | Page::Mods | Page::Saves | Page::Manage => {
                             if self.game_settings.is_some() && ui.add(primary("Play")).clicked() {
                                 self.play(ctx);
                             }
@@ -1692,6 +2187,8 @@ impl eframe::App for App {
                     .show(ui, |ui| match self.page {
                         Page::Home => self.page_home(ui),
                         Page::Settings => self.page_settings(ui),
+                        Page::Mods => self.page_mods(ui),
+                        Page::Saves => self.page_saves(ui),
                         Page::Manage => self.page_manage(ui),
                         Page::Welcome => self.page_welcome(ui),
                         Page::Requirements => self.page_requirements(ui),
@@ -1743,6 +2240,33 @@ fn test_shot(ctx: &egui::Context) {
         let mut d = format!("P6 {} {} 255\n", img.size[0], img.size[1]).into_bytes();
         d.extend(img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]));
         let _ = std::fs::write(&out, d);
+    }
+}
+
+/// Tests only: "x y" (in points) in the file named by INFAMOUS_UI_SHOT + ".click" is a click there.
+#[cfg(feature = "shots")]
+fn test_click(raw: &mut egui::RawInput) {
+    let Ok(out) = std::env::var("INFAMOUS_UI_SHOT") else {
+        return;
+    };
+    let file = format!("{out}.click");
+    let Ok(t) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    let mut it = t.split_whitespace().filter_map(|v| v.parse::<f32>().ok());
+    let (Some(x), Some(y)) = (it.next(), it.next()) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&file);
+    let pos = egui::pos2(x, y);
+    raw.events.push(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
     }
 }
 

@@ -112,7 +112,7 @@ impl Launch {
         }
     }
 
-    fn env_value(&self, key: &str) -> Option<String> {
+    pub fn env_value(&self, key: &str) -> Option<String> {
         self.env
             .iter()
             .rev()
@@ -791,6 +791,27 @@ impl State {
         self.save()
     }
 
+    /// A picture mod's switch (see mods.rs): on unless settings.ini or the launch file says 0, as in the game.
+    pub fn mod_on(&self, key: &str) -> bool {
+        let v = self
+            .ini
+            .get(key)
+            .cloned()
+            .or_else(|| self.launch.env_value(key));
+        !v.is_some_and(|v| v.starts_with('0'))
+    }
+
+    pub fn set_mod(&mut self, key: &str, on: bool) -> Result<(), String> {
+        let v = if on { "1" } else { "0" };
+        let old = self.ini.insert(key.to_string(), v.to_string());
+        self.save().inspect_err(|_| {
+            match old {
+                Some(o) => self.ini.insert(key.to_string(), o),
+                None => self.ini.remove(key),
+            };
+        })
+    }
+
     fn default_index(&self, r: &Row) -> usize {
         self.launch
             .env_value(r.key)
@@ -855,8 +876,9 @@ impl State {
         Ok(())
     }
 
-    pub fn restore_defaults(&mut self) {
-        for r in self.rows() {
+    /// Back to the defaults, only for these rows (the page's, as in the game's menu).
+    pub fn restore_defaults(&mut self, rows: &[&'static Row]) {
+        for r in rows {
             let d = self.default_index(r);
             self.cur.insert(r.key, d);
         }

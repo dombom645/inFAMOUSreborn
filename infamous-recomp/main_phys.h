@@ -180,6 +180,25 @@ static void n_487530(ppu_context* ctx)
     stg(d + 48, d == s ? withw(_mm_setzero_ps(), one) : withw(ldg(s + 48), one));
     ctx->gpr[3] = d;
 }
+/* ---- 00369698: a segment (vr2, vr3; world) against the plane tree of an object that is turned and moved. r4: the object's place, r5: its inverse.
+ * The tree (00369118) works in the object's own space; what it finds (count r3, 70 bytes each at the word r1 + 7C) comes back into the world:
+ * two points (+0, +10) and the planes there (+20, +30). */
+static void n_369698(ppu_context* ctx)
+{
+    const uint32_t sp = (uint32_t)ctx->gpr[1], G = rd32((uint32_t)ctx->gpr[2] - 0x7AA0), at = rd32(sp + 0x7C), place = (uint32_t)ctx->gpr[4]; const __m128 one = _mm_set1_ps(rdf(rd32(G - 0x7F7C) & ~15u));
+    const __m128i sw = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12); const Mat in = mat_get((uint32_t)ctx->gpr[5]);
+    for (int k = 2; k < 4; k++) {
+        const __m128 v = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)&ctx->vr[k]), sw));
+        _mm_storeu_si128((__m128i*)&ctx->vr[k], _mm_shuffle_epi8(_mm_castps_si128(_mm_add_ps(xf3(in, v), in.r[3])), sw));
+    }
+    ctx->gpr[4] = ctx->gpr[6]; ctx->gpr[9] = (uint64_t)(int64_t)(int32_t)rd32(sp + 0x74); ctx->gpr[10] = at; n_369118(ctx);
+    const int32_t n = (int32_t)ctx->gpr[3]; ctx->gpr[3] = (uint64_t)(int64_t)n; if (n <= 0) return;
+    const Mat m = mat_get(place); Mat iw = mat_invt(m, ldg(rd32(rd32((uint32_t)ctx->gpr[2] - 0x7E88) - 0x7FA8))); iw.r[3] = withw(iw.r[3], one); const PlaneK K = { one, ldg(rd32(G - 0x7F78)), rdf(G - 0x7FA0) };
+    for (uint32_t c = at, e = at + (uint32_t)n * 0x70; c != e; c += 0x70) {
+        stg(c, _mm_add_ps(xf3(m, ldg(c)), m.r[3])); stg(c + 0x10, _mm_add_ps(xf3(m, ldg(c + 0x10)), m.r[3]));
+        stg(c + 0x20, pl_norm(K, pl_move(iw, ldg(c + 0x20)))); stg(c + 0x30, pl_norm(K, pl_move(iw, ldg(c + 0x30))));
+    }
+}
 
 namespace {
 /* ---- 000CEF88: a contact's row, "a push here changes the speed at every contact by this much".

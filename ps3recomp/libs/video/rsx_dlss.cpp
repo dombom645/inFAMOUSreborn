@@ -243,7 +243,7 @@ float s_prev_cam[16]; int s_prev_cam_valid = 0;
  * Objects are matched across frames by program, material, vertex count and orientation (c256..c258); the shift
  * most of them agree on wins, so moving cars and people do not disturb it. */
 struct CamVote { uint64_t h; uint32_t n; float raw[16]; float m[16]; float zs, zo; };   /* raw = c263..c266 as they were */
-struct ObjT { uint64_t h; float t[3]; uint32_t n; };
+#include "rsx_dlss_cam.h"   /* ObjT, ObjTab, cam_move */
 
 /* What one recording thread saw. The FIFO walker and the chunk workers (CHUNK_PAR) translate draws at the same time,
  * each into its own RecT; rsx_dlss_handoff joins them on the walker's thread while every worker is idle. */
@@ -264,27 +264,6 @@ inline RecT& rec_here()
     return *t_rec;
 }
 
-/* one frame's objects by hash (open addressing; emptied by walking its own list) */
-struct ObjTab {
-    static const uint32_t N = 1u << 16;
-    std::vector<uint32_t> idx = std::vector<uint32_t>(N, 0u);   /* position in list + 1 */
-    std::vector<uint32_t> at; std::vector<ObjT> list;
-    uint32_t slot(uint64_t h) const
-    {
-        uint32_t i = (uint32_t)((h ^ (h >> 29)) & (N - 1));
-        while (idx[i] && list[idx[i] - 1].h != h) i = (i + 1) & (N - 1);
-        return i;
-    }
-    const ObjT* find(uint64_t h) const { const uint32_t i = slot(h); return idx[i] ? &list[idx[i] - 1] : nullptr; }
-    void add(const ObjT& o)
-    {
-        const uint32_t i = slot(o.h);
-        if (idx[i]) { list[idx[i] - 1].n += o.n; return; }
-        if (list.size() >= N / 2) return;
-        list.push_back(o); at.push_back(i); idx[i] = (uint32_t)list.size();
-    }
-    void clear() { for (uint32_t i : at) idx[i] = 0; at.clear(); list.clear(); }
-};
 ObjTab s_obj_a, s_obj_b; ObjTab *s_obj_cur = &s_obj_a, *s_obj_prev = &s_obj_b;
 int s_obj_prev_valid = 0;
 
@@ -357,38 +336,14 @@ void cam_finish(Batch& b)
         b.cam_valid = 1;
     }
     if (s_obj_prev_valid) {
-        std::vector<std::array<float, 3>> d;
-        for (const ObjT& o : s_obj_cur->list) {
-            if (o.n != 1) continue;                            /* instanced copies are ambiguous */
-            const ObjT* q = s_obj_prev->find(o.h);
-            if (!q || q->n != 1) continue;
-            d.push_back({ q->t[0] - o.t[0], q->t[1] - o.t[1], q->t[2] - o.t[2] });
-        }
-        if (d.size() >= 8) {   /* the shift most matched objects agree on (within 0.5 cm) */
-            /* 64 candidates against at most ~1000 objects: the winner must hold a third of them, so a sample finds it */
-            size_t bi = 0, bn = 0, nv = 0;
-            const size_t ci = d.size() / 64 + 1, cv = d.size() / 1000 + 1;
-            for (size_t j = 0; j < d.size(); j += cv) nv++;
-            for (size_t i = 0; i < d.size(); i += ci) {
-                size_t n = 0;
-                for (size_t j = 0; j < d.size(); j += cv) { const auto& e = d[j];
-                    if (fabsf(e[0] - d[i][0]) < 0.5f && fabsf(e[1] - d[i][1]) < 0.5f && fabsf(e[2] - d[i][2]) < 0.5f) n++; }
-                if (n > bn) { bn = n; bi = i; }
-                if (bn * 2 > nv) break;                        /* more than half: no other can have more */
-            }
-            if (bn >= 6 && bn * 3 >= nv) {
-                double s[3] = {0, 0, 0}; size_t n = 0;
-                for (const auto& e : d)
-                    if (fabsf(e[0] - d[bi][0]) < 0.5f && fabsf(e[1] - d[bi][1]) < 0.5f && fabsf(e[2] - d[bi][2]) < 0.5f) {
-                        s[0] += e[0]; s[1] += e[1]; s[2] += e[2]; n++; }
-                for (int k = 0; k < 3; k++) b.delta[k] = (float)(s[k] / (double)n);
-                b.delta_valid = 1;
-            }
+        const CamMove v = cam_move(*s_obj_cur, *s_obj_prev);
+        if (v.of) {
+            if (v.ok) { memcpy(b.delta, v.d, sizeof b.delta); b.delta_valid = 1; }
             static int nlog = 0;
             if (nlog < 12 || (nlog % 600) == 0)
                 fprintf(stderr, "[DLSS] camera: %s, moved %s (%.2f %.2f %.2f cm; %zu of %zu matched objects agree)%c",
                         b.cam_valid ? "found" : "NOT found", b.delta_valid ? "ok" : "UNKNOWN",
-                        b.delta[0], b.delta[1], b.delta[2], bn, nv, 10);
+                        b.delta[0], b.delta[1], b.delta[2], v.agree, v.of, 10);
             nlog++;
         }
     }
@@ -471,6 +426,7 @@ ID3D12PipelineState *s_pso_mv = nullptr, *s_pso_dbg = nullptr, *s_pso_merge = nu
 ID3D12Resource* s_mid = nullptr;           /* FSR 1.0: EASU's result, RCAS's input (output size) */
 D3D12_RESOURCE_STATES s_mid_st;
 
+extern "C" void rsx_late_wait(void);   /* rsx_d3d12_backend.c: until the GPU has finished the previous frame (RF_LATEWAIT) */
 void release(ID3D12Resource*& r) { if (r) { r->Release(); r = nullptr; } }
 
 ID3D12Resource* make_tex(DXGI_FORMAT fmt, uint32_t w, uint32_t h, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st)
@@ -711,6 +667,7 @@ int ensure_resources()
     const uint32_t w = s_render_w, h = s_render_h, ow = s_out_w, oh = s_out_h;
     if (!w || !h || !ow || !oh) return 0;
     if (s_in && s_res_w == w && s_res_h == h && s_res_ow == ow && s_res_oh == oh) return 1;
+    rsx_late_wait();   /* the previous frame may still use the old ones (RF_LATEWAIT) */
     release(s_in); release(s_out); release(s_mv); release(s_dz); release(s_hud); release(s_prev); release(s_pdz);
     s_csnap = 0;
     if (g.debug_mv == 3 || g.debug_mv == 4) {
@@ -837,7 +794,7 @@ int ffx_create()
 {
     const int mode = upscaling() ? (g.up ? g.up : 1) : 0;
     if (s_ffx && s_feat_w == s_render_w && s_feat_h == s_render_h && s_feat_mode == mode) return 1;
-    if (s_ffx) { p_ffxDestroy(&s_ffx, nullptr); s_ffx = nullptr; }
+    if (s_ffx) { rsx_late_wait(); p_ffxDestroy(&s_ffx, nullptr); s_ffx = nullptr; }
     ffxCreateBackendDX12Desc be = {};
     be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = s_dev;
     ffxCreateContextDescUpscaleVersion ver = {};
@@ -891,6 +848,7 @@ int ngx_create(ID3D12GraphicsCommandList* cl)
 {
     const int mode = upscaling() ? (g.up ? g.up : 1) : 0;
     if (s_feature && s_feat_w == s_render_w && s_feat_h == s_render_h && s_feat_mode == mode) return 1;
+    rsx_late_wait();
     if (s_feature) { NVSDK_NGX_D3D12_ReleaseFeature(s_feature); s_feature = nullptr; }
     static const NVSDK_NGX_PerfQuality_Value pq[5] = { NVSDK_NGX_PerfQuality_Value_DLAA, NVSDK_NGX_PerfQuality_Value_MaxQuality,
         NVSDK_NGX_PerfQuality_Value_Balanced, NVSDK_NGX_PerfQuality_Value_MaxPerf, NVSDK_NGX_PerfQuality_Value_UltraPerformance };
@@ -1223,6 +1181,7 @@ void rsx_dlss_capture_depth(ID3D12GraphicsCommandList* cl, ID3D12Resource* z, ui
     if (!rsx_dlss_active() || !cl || !z || !zstate) return;
     const D3D12_RESOURCE_DESC d = z->GetDesc();
     if (!s_zcopy || s_zc_w != (uint32_t)d.Width || s_zc_h != d.Height) {
+        if (s_zcopy) rsx_late_wait();
         release(s_zcopy); s_srv_for = nullptr;
         s_zcopy = make_tex(DXGI_FORMAT_R24G8_TYPELESS, (uint32_t)d.Width, d.Height, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                            D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -1377,6 +1336,7 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     barrier(cl, s_dz, s_dz_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {   /* the previous frame's command list may still read this descriptor: rewrite it only for a new surface */
         if (s_srv_for != zs) {
+            rsx_late_wait();
             D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
             sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
@@ -1682,7 +1642,7 @@ extern "C" void rsx_dlss_reload(void)
     if (s_feature) { NVSDK_NGX_D3D12_ReleaseFeature(s_feature); s_feature = nullptr; }
 #endif
 #ifdef PS3RECOMP_FFX
-    if (s_ffx && p_ffxDestroy) { p_ffxDestroy(&s_ffx, nullptr); s_ffx = nullptr; }
+    if (s_ffx && p_ffxDestroy) { rsx_late_wait(); p_ffxDestroy(&s_ffx, nullptr); s_ffx = nullptr; }
 #endif
     s_feat_w = s_feat_h = 0; s_feat_mode = 0;
     release(s_zcopy); s_srv_for = nullptr; s_zc_w = s_zc_h = 0;

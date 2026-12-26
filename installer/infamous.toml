@@ -286,7 +286,7 @@ configure = ["{cmake}", "-S", "{port}", "-B", "{port}/build-install", "-G", "Nin
              "-DPORT_PPU_MEMLEAN=ALL",
              # PGO profile written by LLVM 19 (Visual Studio 2022's clang-cl). CMakeLists.txt probes the
              # compiler with it at configure time and builds without PGO if it cannot read the profile.
-             "-DPORT_PGO=USE", "-DPORT_PGO_PROFILE={installer}/pgo/performance-r15.profdata",
+             "-DPORT_PGO=USE", "-DPORT_PGO_PROFILE={installer}/pgo/performance-r16.profdata",
              "-DPORT_PGO_BASENAMES=ON",
              "-DPORT_LTO=ON", "-DPORT_SPU_MERGE=ON",
              "-DPORT_PPU_VR=ALL", "-DPORT_PPU_MEMLEAN_LIST={port}/tools/v300_mem_all.txt",
@@ -370,7 +370,7 @@ exclude = [
   "installer/launcher-preview.png",
 ]
 keep = [
-  "installer/pgo/performance-r15.profdata",
+  "installer/pgo/performance-r16.profdata",
   # Published for self-update: mapped to installer/infamous-installer.exe and inFamous.exe.
   "installer/bin/infamous-installer.exe", "installer/bin/infamous-launch.exe",
   # only the build files the tree needs ("**/CMakeLists.txt" also pulled in excluded folders that have one)

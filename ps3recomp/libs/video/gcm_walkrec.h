@@ -135,6 +135,8 @@ static LONG WINAPI wr_crash(EXCEPTION_POINTERS* ep)
     const ULONG_PTR ad = ep->ExceptionRecord->NumberParameters > 1 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
     fprintf(stderr, "[WALK] CRASH %08lX at rva %llX, address %llX (guest %llX), stack:", ep->ExceptionRecord->ExceptionCode, (unsigned long long)(ep->ContextRecord->Rip - b),
             (unsigned long long)ad, (unsigned long long)(ad - (uintptr_t)vm_base));
+    { HMODULE h = NULL; char mn[260] = "?"; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (const char*)ep->ContextRecord->Rip, &h); if (h) GetModuleFileNameA(h, mn, sizeof mn);
+      fprintf(stderr, " in %s+%llX, thread %lu, rcx %llX rdx %llX r8 %llX;", mn, (unsigned long long)(ep->ContextRecord->Rip - (uintptr_t)h), GetCurrentThreadId(), ep->ContextRecord->Rcx, ep->ContextRecord->Rdx, ep->ContextRecord->R8); }
     for (int i = 0, n = 0; i < 600 && n < 14; i++) if (sp[i] > b && sp[i] - b < 0x8000000u) { fprintf(stderr, " %llX", (unsigned long long)(sp[i] - b)); n++; }
     fprintf(stderr, "%c", 10); fflush(stderr);
     TerminateProcess(GetCurrentProcess(), 9); return 0;
@@ -148,6 +150,7 @@ int gcm_walk_replay_main(void)
     const char* ps = getenv("WALK_REPLAY_PAIRS"); LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     if (rsx_d3d12_backend_init(1280, 720, "walk replay")) return 2;
     ps3_prof_main_start();
+    if (getenv("REGOP_TEST")) { extern int rsx_regop_test(void); const int bad = rsx_regop_test(); fflush(NULL); TerminateProcess(GetCurrentProcess(), bad ? 5 : 0); }
     { extern void rsx_d3d12_backend_present(void); rsx_d3d12_backend_present(); rsx_d3d12_backend_present(); }   /* as during the boot: the first one sets the record buffer up */
     for (int p = 0; p < 8; p++) {
         if (ps && !strchr(ps, '0' + p)) continue;
@@ -157,6 +160,7 @@ int gcm_walk_replay_main(void)
             const u64 e = (u64)((u8*)mi.BaseAddress - vm_base) + mi.RegionSize; if (e <= a) break; a = e; }
         if (!wr_load(dir, 2 * p, listed, NULL, NULL) || !wr_load(dir, 2 * p + 1, listed, &df, &ndf)) { free(listed); if (!p) return 3; break; }
         fprintf(stderr, "[WALK] pair %d: %u pages differ between its frames%c", p, ndf, 10);
+        LARGE_INTEGER w0; QueryPerformanceCounter(&w0);
         for (int r = 0; r < rounds; r++) {
             for (int v = 0; v < 2; v++) {
                 cp_wait_all(); if (g_rsx_vtx_sync) g_rsx_vtx_sync();   /* nobody may still read the memory that is swapped now */
@@ -168,10 +172,12 @@ int gcm_walk_replay_main(void)
                 if (g_wr_frame_hook) g_wr_frame_hook(2 * p + v, r);
                 rsx_d3d12_backend_pump_messages();
             }
-            if (r == rounds / 4) { s_wr_t[0] = s_wr_t[1] = 0; s_wr_frames = 0; s_cpst_t_scan = s_cpst_t_rec = s_cpst_t_wait = s_cpst_t_wrep = 0;
+            if (r == rounds / 4) { QueryPerformanceCounter(&w0); s_wr_t[0] = s_wr_t[1] = 0; s_wr_frames = 0; s_cpst_t_scan = s_cpst_t_rec = s_cpst_t_wait = s_cpst_t_wrep = 0;
                 for (int i = 0; i < s_cp_nthr; i++) s_cp_thr[i]->t_dec = s_cp_thr[i]->t_sync = 0; s_cpst_frames = 0x80000000u; }
         }
+        LARGE_INTEGER w1; QueryPerformanceCounter(&w1);
         const double ms = 1000.0 / (double)f.QuadPart / s_wr_frames; long long dec = 0, syn = 0;
+        fprintf(stderr, "[WALK] pair %d: %.3f ms from frame to frame%c", p, (double)(w1.QuadPart - w0.QuadPart) * ms, 10);
         cp_wait_all(); for (int i = 0; i < s_cp_nthr; i++) { dec += s_cp_thr[i]->t_dec; syn += s_cp_thr[i]->t_sync; }
         fprintf(stderr, "[WALK] pair %d, %u frames: walk %.3f ms (%.2f Mcycles) | scan %.3f record %.3f catch-up %.3f waits %.3f | helpers: decode %.3f sync %.3f%c",
                 p, s_wr_frames, s_wr_t[0] * ms, s_wr_t[1] / 1e6 / s_wr_frames, s_cpst_t_scan * ms, s_cpst_t_rec * ms, s_cpst_t_wrep * ms, s_cpst_t_wait * ms, dec * ms, syn * ms, 10);
@@ -179,6 +185,7 @@ int gcm_walk_replay_main(void)
         { extern void rsx_wf_report(void); rsx_wf_report(); }
         for (u32 i = 0; i < ndf; i++) { free(df[i].a); free(df[i].b); } free(df); free(listed);
     }
+    { extern void rsx_wfo_report(void); rsx_wfo_report(); }
     fprintf(stderr, "[WALK] DONE%c", 10); fflush(NULL);
 #ifdef PORT_PGO_GEN
     { extern int __llvm_profile_write_file(void); __llvm_profile_write_file(); }

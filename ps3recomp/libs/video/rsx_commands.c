@@ -1184,6 +1184,112 @@ int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size)
 /* v39: last NV4097_SET_ANTI_ALIASING_CONTROL value (see the 0x1D7C handler). */
 u32 g_rsx_aa_control = 0xFFFF0000u;
 
+/* ---- relay 15: the register table (rsx_regop.h) ---- */
+#include "rsx_regop.h"
+#include <stddef.h>
+RsxRegOp g_rsx_regop[0x800];
+int g_rsx_regop_ready = 0;
+#define RO_AT(f) ((u16)(offsetof(rsx_state, f) / 4u))
+static void ro_set(u32 m, u32 op, u32 at, u32 at2, u32 dirty) { RsxRegOp* const o = &g_rsx_regop[m >> 2]; o->op = (u8)op; o->at = (u16)at; o->at2 = (u16)at2; o->dirty = (u16)dirty; }
+void rsx_regop_init(void)
+{
+    if (g_rsx_regop_ready) return;
+    static const char* const dbg[] = { "RSX_MHIST", "RSX_TRACE", "IMM_MTRACE", "RTT_DUMP", "SURFDBG", "LOAD_DBG", "SEQ_DBG" };
+    for (size_t i = 0; i < sizeof dbg / sizeof dbg[0]; i++) if (getenv(dbg[i])) { g_rsx_regop_ready = 1; return; }   /* they want to see every write: all RO_SLOW */
+    { const char* e = getenv("RSX_REGOP"); if (e && *e == '0') { g_rsx_regop_ready = 1; return; } }
+    const u32 sf = RO_AT(surface_dirty), vp = RO_AT(viewport_dirty), bl = RO_AT(blend_dirty), de = RO_AT(depth_dirty), st = RO_AT(stencil_dirty),
+              tx = RO_AT(texture_dirty), vx = RO_AT(vertex_dirty), cm = RO_AT(color_mask_dirty), al = RO_AT(alpha_dirty), sh = RO_AT(shader_dirty);
+    ro_set(NV4097_SET_SURFACE_FORMAT, RO_PUT, RO_AT(surface_format), 0, sf);
+    ro_set(NV4097_SET_SURFACE_CLIP_HORIZONTAL, RO_HALF, RO_AT(surface_clip_x), RO_AT(surface_clip_w), sf);
+    ro_set(NV4097_SET_SURFACE_CLIP_VERTICAL, RO_HALF, RO_AT(surface_clip_y), RO_AT(surface_clip_h), sf);
+    ro_set(NV4097_SET_SURFACE_COLOR_AOFFSET, RO_PUT, RO_AT(surface_color_offset) + 0, 0, sf);
+    ro_set(NV4097_SET_SURFACE_COLOR_BOFFSET, RO_PUT, RO_AT(surface_color_offset) + 1, 0, sf);
+    ro_set(NV4097_SET_SURFACE_COLOR_COFFSET, RO_PUT, RO_AT(surface_color_offset) + 2, 0, sf);
+    ro_set(NV4097_SET_SURFACE_COLOR_DOFFSET, RO_PUT, RO_AT(surface_color_offset) + 3, 0, sf);
+    ro_set(NV4097_SET_SURFACE_ZETA_OFFSET, RO_PUT, RO_AT(surface_zeta_offset), 0, sf);
+    ro_set(NV4097_SET_SURFACE_COLOR_TARGET, RO_PUT, RO_AT(color_target), 0, sf);
+    ro_set(NV4097_SET_SURFACE_PITCH_A, RO_PUT, RO_AT(surface_color_pitch) + 0, 0, 0);
+    ro_set(NV4097_SET_SURFACE_PITCH_B, RO_PUT, RO_AT(surface_color_pitch) + 1, 0, 0);
+    ro_set(NV4097_SET_SURFACE_PITCH_C, RO_PUT, RO_AT(surface_color_pitch) + 2, 0, 0);
+    ro_set(NV4097_SET_SURFACE_PITCH_D, RO_PUT, RO_AT(surface_color_pitch) + 3, 0, 0);
+    ro_set(NV4097_SET_SURFACE_PITCH_Z, RO_PUT, RO_AT(surface_zeta_pitch), 0, 0);
+    for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
+        const u32 t = RO_AT(textures) + u * (u32)(sizeof(rsx_texture_state) / 4u), d = t + offsetof(rsx_texture_state, dirty) / 4u;
+        for (u32 k = 0; k < 8; k++) ro_set(NV4097_SET_TEXTURE_OFFSET + u * 0x20u + k * 4u, RO_TEX, t + k, d, tx);   /* the first eight fields are in register order */
+        ro_set(NV4097_SET_TEXTURE_CONTROL3 + u * 4u, RO_TEX, t + offsetof(rsx_texture_state, control3) / 4u, d, tx);
+    }
+    for (u32 u = 0; u < RSX_MAX_VERTEX_TEXTURES; u++) {
+        const u32 t = RO_AT(vertex_textures) + u * (u32)(sizeof(rsx_texture_state) / 4u), d = t + offsetof(rsx_texture_state, dirty) / 4u;
+        for (u32 k = 0; k < 8; k++) ro_set(NV4097_SET_VERTEX_TEXTURE_OFFSET + u * 0x20u + k * 4u, RO_TEX, t + (k == 4u ? (u32)(offsetof(rsx_texture_state, control3) / 4u) : k), d, tx);
+    }
+    for (u32 a = 0; a < RSX_MAX_VERTEX_ATTRIBS; a++) {
+        const u32 v = RO_AT(vertex_attribs) + a * (u32)(sizeof(rsx_vertex_attrib) / 4u);
+        ro_set(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + a * 4u, RO_FMT, v, 0, vx);
+        ro_set(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + a * 4u, RO_PUT, v + offsetof(rsx_vertex_attrib, offset) / 4u, 0, vx);
+    }
+    for (u32 k = 0; k < 4; k++) { ro_set(0x0A20u + 4u * k, RO_PUT, RO_AT(viewport_offset) + k, 0, 0); ro_set(0x0A30u + 4u * k, RO_PUT, RO_AT(viewport_scale) + k, 0, 0); }
+    ro_set(NV4097_SET_VIEWPORT_HORIZONTAL, RO_HALF, RO_AT(viewport_x), RO_AT(viewport_w), vp);
+    ro_set(NV4097_SET_VIEWPORT_VERTICAL, RO_HALF, RO_AT(viewport_y), RO_AT(viewport_h), vp);
+    ro_set(NV4097_SET_SCISSOR_HORIZONTAL, RO_HALF, RO_AT(scissor_x), RO_AT(scissor_w), 0);
+    ro_set(NV4097_SET_SCISSOR_VERTICAL, RO_HALF, RO_AT(scissor_y), RO_AT(scissor_h), 0);
+    ro_set(0x1D7Cu, RO_AA, 0, 0, 0);
+    ro_set(NV4097_SET_COLOR_MASK, RO_PUT, RO_AT(color_mask), 0, cm);
+    ro_set(NV4097_SET_ALPHA_TEST_ENABLE, RO_BOOL, RO_AT(alpha_test_enable), 0, al);
+    ro_set(NV4097_SET_ALPHA_FUNC, RO_PUT, RO_AT(alpha_func), 0, al); ro_set(NV4097_SET_ALPHA_REF, RO_PUT, RO_AT(alpha_ref), 0, al);
+    ro_set(NV4097_SET_COLOR_CLEAR_VALUE, RO_PUT, RO_AT(color_clear_value), 0, 0); ro_set(NV4097_SET_ZSTENCIL_CLEAR_VALUE, RO_PUT, RO_AT(zstencil_clear_value), 0, 0);
+    ro_set(NV4097_SET_BLEND_ENABLE, RO_BOOL, RO_AT(blend_enable), 0, bl); ro_set(NV4097_SET_BLEND_FUNC_SFACTOR, RO_PUT, RO_AT(blend_sfactor), 0, bl);
+    ro_set(NV4097_SET_BLEND_FUNC_DFACTOR, RO_PUT, RO_AT(blend_dfactor), 0, bl); ro_set(NV4097_SET_BLEND_EQUATION, RO_PUT, RO_AT(blend_equation), 0, bl);
+    ro_set(NV4097_SET_DEPTH_TEST_ENABLE, RO_BOOL, RO_AT(depth_test_enable), 0, de); ro_set(NV4097_SET_DEPTH_FUNC, RO_PUT, RO_AT(depth_func), 0, de);
+    ro_set(NV4097_SET_DEPTH_MASK, RO_BOOL, RO_AT(depth_mask), 0, de);
+    ro_set(NV4097_SET_CLIP_MIN, RO_PUT, RO_AT(clip_min), 0, 0);
+    ro_set(NV4097_SET_STENCIL_TEST_ENABLE, RO_BOOL, RO_AT(stencil_test_enable), 0, st); ro_set(0x032Cu, RO_PUT, RO_AT(stencil_wmask), 0, st);
+    ro_set(NV4097_SET_STENCIL_FUNC, RO_PUT, RO_AT(stencil_func), 0, st); ro_set(NV4097_SET_STENCIL_FUNC_REF, RO_PUT, RO_AT(stencil_ref), 0, st);
+    ro_set(NV4097_SET_STENCIL_FUNC_MASK, RO_PUT, RO_AT(stencil_mask), 0, st); ro_set(NV4097_SET_STENCIL_OP_FAIL, RO_PUT, RO_AT(stencil_op_fail), 0, st);
+    ro_set(NV4097_SET_STENCIL_OP_ZFAIL, RO_PUT, RO_AT(stencil_op_zfail), 0, st); ro_set(NV4097_SET_STENCIL_OP_ZPASS, RO_PUT, RO_AT(stencil_op_zpass), 0, st);
+    ro_set(0x0348u, RO_BOOL, RO_AT(stencil2_enable), 0, st); ro_set(0x034Cu, RO_PUT, RO_AT(bstencil_wmask), 0, st);
+    ro_set(0x0350u, RO_PUT, RO_AT(bstencil_func), 0, st); ro_set(0x0354u, RO_PUT, RO_AT(bstencil_ref), 0, st);
+    ro_set(0x0358u, RO_PUT, RO_AT(bstencil_mask), 0, st); ro_set(0x035Cu, RO_PUT, RO_AT(bstencil_op_fail), 0, st);
+    ro_set(0x0360u, RO_PUT, RO_AT(bstencil_op_zfail), 0, st); ro_set(0x0364u, RO_PUT, RO_AT(bstencil_op_zpass), 0, st);
+    ro_set(NV4097_SET_CULL_FACE_ENABLE, RO_BOOL, RO_AT(cull_face_enable), 0, 0); ro_set(NV4097_SET_CULL_FACE, RO_PUT, RO_AT(cull_face), 0, 0);
+    ro_set(NV4097_SET_FRONT_FACE, RO_PUT, RO_AT(front_face), 0, 0);
+    ro_set(NV4097_SET_SHADER_PROGRAM, RO_FP, 0, 0, sh); ro_set(NV4097_SET_SHADER_CONTROL, RO_PUT, RO_AT(shader_control), 0, sh);
+    ro_set(NV4097_SET_TRANSFORM_PROGRAM_LOAD, RO_VPLOAD, 0, 0, sh); ro_set(NV4097_SET_TRANSFORM_PROGRAM_START, RO_VPSTART, 0, 0, sh);
+    ro_set(NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK, RO_PUT, RO_AT(vertex_attrib_output_mask), 0, 0);
+    ro_set(NV4097_SET_TRANSFORM_CONSTANT_LOAD, RO_PUT, RO_AT(transform_constant_load), 0, 0);
+    ro_set(0x1FC0u, RO_PUT, RO_AT(frequency_divider_op), 0, 0);
+    ro_set(NV4097_SET_INDEX_ARRAY_ADDRESS, RO_PUT, RO_AT(index_array_offset), 0, 0); ro_set(NV4097_SET_INDEX_ARRAY_DMA, RO_PUT, RO_AT(index_array_dma), 0, 0);
+    g_rsx_regop_ready = 1;
+}
+_Static_assert(offsetof(rsx_state, aa_control) / 4u < 65536u && sizeof(rsx_texture_state) == 40, "rsx_regop.h: places fit in 16 bits");
+__attribute__((noinline)) void rsx_reg_slow(rsx_state* st, u32 r, u32 d)
+{
+    if (rsx_process_method(st, r << 2, d) < 0 && r != (0x0100u >> 2) && g_rsx_regop_ready == 1 && g_rsx_regop[NV4097_SET_COLOR_MASK >> 2].op) g_rsx_regop[r].op = RO_NOP;
+}
+/* offline test: [differences] */
+int rsx_regop_test(void)
+{
+    rsx_regop_init();
+    const size_t nw = sizeof(rsx_state) / 4u; u32* const a = (u32*)malloc(sizeof(rsx_state)); u32* const b = (u32*)malloc(sizeof(rsx_state)); u32* const c = (u32*)malloc(sizeof(rsx_state));
+    u64 x = 0x123456789ABCDEFull; int bad = 0; u32 nf = 0, ns = 0, nn = 0; if (!a || !b || !c) return -1;
+#define RND() (x ^= x << 13, x ^= x >> 7, x ^= x << 17, (u32)(x >> 16))
+    for (u32 r = 0; r < 0x800u; r++) {
+        const u32 m = r << 2, op0 = g_rsx_regop[r].op;
+        if (m == 0x1808u || m == 0x1814u || m == 0x1824u || m == 0x1D94u || m == 0x0100u || m == 0x0050u || (m >= 0x1D6Cu && m <= 0x1D74u)) { ns++; continue; }
+        for (int t = 0; t < (op0 == RO_SLOW ? 24 : 1500); t++) {
+            if (!(t & 255)) { for (size_t i = 0; i < nw; i++) c[i] = RND(); ((rsx_state*)c)->in_begin_end = 0; ((rsx_state*)c)->imm_count = 0; }
+            u32 d = RND(); if (t % 5 == 0) d = 0; if (t % 7 == 0) d &= 0xFFu; if (t % 11 == 0) d = ((rsx_state*)c)->aa_control; if (t % 13 == 0) d = ((rsx_state*)c)->transform_program_start;
+            memcpy(a, c, sizeof(rsx_state)); memcpy(b, c, sizeof(rsx_state));
+            const u32 g0 = g_rsx_vp_gen, aa0 = g_rsx_aa_control; rsx_process_method((rsx_state*)a, m, d); const u32 g1 = g_rsx_vp_gen, aa1 = g_rsx_aa_control;
+            g_rsx_vp_gen = g0; g_rsx_aa_control = aa0; rsx_reg_put((rsx_state*)b, r, d);
+            if (memcmp(a, b, sizeof(rsx_state)) || g1 != g_rsx_vp_gen || aa1 != g_rsx_aa_control) { if (bad++ < 20) { size_t i = 0; while (i < nw && a[i] == b[i]) i++; fprintf(stderr, "[REGOP] %04X op %u data %08X: word %u is %08X, should be %08X%c", m, op0, d, (u32)i, i < nw ? b[i] : 0, i < nw ? a[i] : 0, 10); } }
+        }
+        if (op0 != RO_SLOW) nf++; else if (g_rsx_regop[r].op == RO_NOP) nn++; else ns++;
+    }
+#undef RND
+    fprintf(stderr, "[REGOP] test: %u registers by table, %u nobody handles, %u go to rsx_process_method; %d differences%c", nf, nn, ns, bad, 10);
+    free(a); free(b); free(c); return bad;
+}
+
 /* ---- shadow lists on the word-by-word path, and as normal draws (ps3emu/ps3_statdraw.h) ---- */
 #include "ps3emu/ps3_statdraw.h"
 static __attribute__((noinline)) void sd_row4(const unsigned char* view, const float* m, int pull, u32* out) { SdView v; __m128 o[4]; sd_view(&v, view); sd_mvp(&v, m, pull, o); memcpy(out, o, 64); }

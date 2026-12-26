@@ -314,7 +314,7 @@ static void wf_decode(rsx_state* st, u32 tgt)
             case WO_SD: if (type == 2) { wf_sd(st, p, count, touched, same, &nbeg, &nvert); if (wf_sd_n(p, count) || wf_pd_n(p, count)) touched = 0; i = count; } break;
             case WO_IXA: st->index_array_offset = d; break;
             case WO_IXD: st->index_array_dma = d; break;
-            default: *same = 0; rsx_process_method(st, r << 2, d); break;
+            default: *same = 0; rsx_reg_put(st, r, d); break;
             }
         }
     }
